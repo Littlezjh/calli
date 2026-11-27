@@ -365,6 +365,10 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
 
   const outgoingImages = images.map(({ data, mimeType }) => ({ data, mimeType }));
   let id = args.selectedId;
+  // Recover cleanly if a stale optimistic id is somehow still selected after its creation settled.
+  if (id && isOptimisticThreadId(id) && !pendingCreations.current.has(id) && !selected) {
+    id = null;
+  }
 
   // Demo mode throws DemoError from API write calls; avoid flashing an optimistic thread first.
   if (api.demo) {
@@ -407,6 +411,7 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
     setThreads(prev => [optThread, ...prev]);
     optimistic.add(optTurn);
     stickToBottom.current = true;
+    shownThread.current = tempId;
     setSelectedId(tempId);
     setView('thread');
     try {
@@ -414,7 +419,10 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
       pinnedThreadIds.current.add(task.threadId);
       setThreads(prev => prev.map(item => (item.id === tempId ? { ...item, id: task.threadId } : item)));
       optimistic.migrateThread(tempId, task.threadId);
-      if (shownThread.current === tempId) setSelectedId(task.threadId);
+      if (shownThread.current === tempId) {
+        shownThread.current = task.threadId;
+        setSelectedId(task.threadId);
+      }
       setDraftTeam(null);
       setDraftSectionId(null);
       refreshThreads();
@@ -422,7 +430,10 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
     } catch (error) {
       optimistic.remove(optTurn.localId);
       setThreads(prev => prev.filter(item => item.id !== tempId));
-      if (shownThread.current === tempId) setSelectedId(null);
+      if (shownThread.current === tempId) {
+        shownThread.current = null;
+        setSelectedId(null);
+      }
       throw error;
     }
   }
@@ -447,6 +458,7 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
     setThreads(prev => [optThread, ...prev]);
     optimistic.add(optTurn);
     stickToBottom.current = true;
+    shownThread.current = tempId;
     setSelectedId(tempId);
     setView('thread');
 
@@ -467,7 +479,10 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
       if (entry.cancelled) {
         optimistic.remove(optTurn.localId);
         setThreads(prev => prev.filter(item => item.id !== tempId && item.id !== created!.id));
-        if (shownThread.current === tempId) setSelectedId(null);
+        if (shownThread.current === tempId) {
+          shownThread.current = null;
+          setSelectedId(null);
+        }
         void api.deleteThread(created.id, { worktree: Boolean(created.worktree) }).catch(() => undefined);
         rejectCreated(new Error('cancelled'));
         return;
@@ -481,7 +496,10 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
       };
       setThreads(prev => [shownCreated, ...prev.filter(item => item.id !== tempId && item.id !== created!.id)]);
       optimistic.migrateThread(tempId, created.id);
-      if (shownThread.current === tempId) setSelectedId(created.id);
+      if (shownThread.current === tempId) {
+        shownThread.current = created.id;
+        setSelectedId(created.id);
+      }
       setDraftSectionId(null);
       setDraftWorktree(false);
       resolveCreated(created.id);
@@ -514,7 +532,10 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
       }
       const createdId = created?.id;
       setThreads(prev => prev.filter(item => item.id !== tempId && item.id !== createdId));
-      if (shownThread.current === tempId || (createdId && shownThread.current === createdId)) setSelectedId(null);
+      if (shownThread.current === tempId || (createdId && shownThread.current === createdId)) {
+        shownThread.current = null;
+        setSelectedId(null);
+      }
       throw error;
     } finally {
       pendingCreations.current.delete(tempId);

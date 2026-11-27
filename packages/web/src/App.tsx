@@ -595,8 +595,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const startupPending = useRef(!demo && !showcase && start === undefined && !window.location.hash);
   const [startupSettings, setStartupSettings] = useState<GeneralSettings | null>(null);
   const [selectedId, setSelectedIdState] = useState<string | null>(typeof start === 'object' && 'thread' in start ? start.thread : showcase?.initialThreadId ?? null);
+  // The thread on screen, kept in sync both on render and synchronously inside setSelectedId so
+  // fast async flows (e.g. optimistic creation settling before React commits) never read stale ids.
+  const shownThread = useRef<string | null>(selectedId);
+  shownThread.current = selectedId;
   const setSelectedId = useCallback((id: string | null) => {
     startupPending.current = false;
+    shownThread.current = id;
     setSelectedIdState(id);
   }, []);
   useEffect(() => {
@@ -1135,7 +1140,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     if (startupSettings.startupPage === 'recent-thread') {
       const recent = topLevelThreads.filter(thread => !thread.archivedAt)
         .reduce<Thread | null>((latest, thread) => !latest || thread.updatedAt > latest.updatedAt ? thread : latest, null);
-      if (recent) { setSelectedIdState(recent.id); setDrawer(false); }
+      if (recent) { shownThread.current = recent.id; setSelectedIdState(recent.id); setDrawer(false); }
     }
   }, [startupSettings, observedAt, topLevelThreads]);
 
@@ -1164,9 +1169,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const stickToBottom = useRef(true);
   const [jump, setJump] = useState<{ threadId: string; turnId: string } | null>(null);
   const readingPosition = useReadingPosition(scrollerRef, stickToBottom, selectedId, events, `${historyEpoch}:${onSettings}`, Boolean(jump));
-  // The thread on screen, for answers that arrive after the user has moved on.
-  const shownThread = useRef<string | null>(null);
-  shownThread.current = selectedId;
   const shownApi = useRef(api);
   shownApi.current = api;
   // Whether the user has a hand on the scroller, and when they last did.
