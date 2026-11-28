@@ -11,7 +11,7 @@ import { AutoHandoverNotice, HandoverSettingsDialog } from './components/AutoHan
 import { useWorkSources, WorkSummary } from './extensions/work';
 import { HostIcon } from './extensions/ui';
 import { historyPage, mergeHistory, mergeHistoryPage, peekCachedPage, prependHistory, refreshHistoryPage, watchHistory } from './history';
-import { isOptimisticThreadId, mergeOptimisticEvents, mergeServerThreads, runOptimisticMainSend, useOptimisticTurns, type PendingThreadCreation } from './optimistic';
+import { isOptimisticThreadId, mergeOptimisticEvents, mergeServerThreads, OptimisticSendCancelledError, runOptimisticMainSend, useOptimisticTurns, type PendingThreadCreation } from './optimistic';
 import { cachedRouterThreadId, rememberRouterThreadId } from './history-cache';
 import { useReadingPosition } from './use-reading-position';
 import type { WorkMode, WritingStage } from './api';
@@ -1973,6 +1973,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         pinnedThreadIds, shownThread, stickToBottom, optimistic, pendingCreations, refreshThreads: () => { void refreshThreads(); },
       });
     } catch (e) {
+      if (e instanceof OptimisticSendCancelledError) throw e;
       if (e instanceof DemoError) { if (showcase) showcase.onInstall(); else setConnectAsk({ reason: t('app.connectToSend') }); }
       else handleError(e);
       throw e;

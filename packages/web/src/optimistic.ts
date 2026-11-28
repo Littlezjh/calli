@@ -8,6 +8,14 @@ import { isPlayable, type PreparedVideo } from './videos';
 
 export const OPTIMISTIC_THREAD_PREFIX = 'optimistic:';
 
+/** Thrown when the user deliberately stops an optimistic thread before creation completes. */
+export class OptimisticSendCancelledError extends Error {
+  constructor() {
+    super('cancelled');
+    this.name = 'OptimisticSendCancelledError';
+  }
+}
+
 let optimisticSeq = 0;
 
 export function isOptimisticThreadId(id: string | null | undefined): boolean {
@@ -477,15 +485,9 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
         ...(draftScratch ? { scratch: true } : besideThreadId ? { besideThread: besideThreadId } : draftWorktree && hasWorktreeOffer ? { worktree: true } : {}),
       });
       if (entry.cancelled) {
-        optimistic.remove(optTurn.localId);
-        setThreads(prev => prev.filter(item => item.id !== tempId && item.id !== created!.id));
-        if (shownThread.current === tempId) {
-          shownThread.current = null;
-          setSelectedId(null);
-        }
-        void api.deleteThread(created.id, { worktree: Boolean(created.worktree) }).catch(() => undefined);
-        rejectCreated(new Error('cancelled'));
-        return;
+        const cancelErr = new OptimisticSendCancelledError();
+        rejectCreated(cancelErr);
+        throw cancelErr;
       }
       pinnedThreadIds.current.add(created.id);
       const shownCreated: Thread = {
