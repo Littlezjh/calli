@@ -74,8 +74,8 @@ test('an exhausted Codex account auto-forks to a lightweight continuation on the
   } finally { await manager.shutdown(); store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('taking over by hand via POST /takeover still copies a Claude session for legacy callers', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'calli-resume-handover-'));
+test('cross-account native fork copies a Claude session into another account', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'calli-cross-fork-'));
   mkdirSync(join(dir, 'account-two'));
   const store = new Store(dir);
   const loads = join(dir, 'loads.log');
@@ -97,16 +97,13 @@ test('taking over by hand via POST /takeover still copies a Claude session for l
   try {
     const thread = await manager.createThread({ agent: 'claude', cwd: dir });
     await manager.startTurn(thread.id, { text: 'warm up' }); await done(thread.id);
-    await manager.startTurn(thread.id, { text: 'out of plan: finish the report' }); await done(thread.id);
-    assert.equal(manager.listThreads().filter(t => t.handover).length, 0, 'automatic continuation is off');
-    const res = await api(`/api/threads/${thread.id}/takeover`, 'POST', { agent: 'claude2', note: 'keep it short' });
+    const res = await api(`/api/threads/${thread.id}/fork`, 'POST', { agent: 'claude2' });
     assert.equal(res.status, 201);
-    await wait(() => manager.listThreads().some(t => t.handover?.sourceId === thread.id));
-    const next = manager.listThreads().find(t => t.handover?.sourceId === thread.id)!;
-    await wait(() => store.listEvents(next.id, 0, -1).some(e => e.type === 'turn.done' || e.type === 'turn.error'));
-    assert.equal(next.handover?.mode, 'continue');
+    const next = await res.json() as { id: string; agent: string; agentSessionId: string; forkedFrom: string };
+    assert.equal(next.agent, 'claude2');
+    assert.equal(next.forkedFrom, thread.id);
+    assert.ok(next.agentSessionId);
+    await manager.startTurn(next.id, { text: 'continue here' }); await done(next.id);
     assert.ok(readFileSync(loads, 'utf8').includes(`${accounts.claude2}\t${next.agentSessionId}\n`));
-    const start = store.listEvents(next.id, 0, -1).find(e => e.type === 'turn.started')!;
-    assert.match(String(start.data.text), /^out of plan: finish the report\n\nkeep it short\n\n<calli-handover>/);
   } finally { await manager.shutdown(); await new Promise<void>(r => server.close(() => r())); store.close(); rmSync(dir, { recursive: true, force: true }); }
 });

@@ -77,9 +77,9 @@ test('handover CLI reads ancestors without collaboration, pages safely and rejec
       h.store.appendEvent(source.id, turn, i === 3 ? 'turn.error' : 'turn.done', i === 3 ? { message: 'usage exhausted', code: 'plan_exhausted' } : {});
     }
     const before = h.store.listEvents(source.id, 0, -1);
-    const middle = await h.manager.createHandoverThread(source.id, 'claude');
-    const last = await h.manager.createHandoverThread(middle.id, 'codex');
-    const sibling = await h.manager.createHandoverThread(source.id, 'agy');
+    const middle = await h.manager.forkThread(source.id, { agent: 'claude', lightweight: true });
+    const last = await h.manager.forkThread(middle.id, { agent: 'codex', lightweight: true });
+    const sibling = await h.manager.forkThread(source.id, { agent: 'agy', lightweight: true });
     const unrelated = await h.manager.createThread({ agent: 'pi', cwd: h.dir });
     h.store.updateThread(source.id, { agentSessionId: 'source-session', archivedAt: new Date().toISOString() });
     const env = h.coordination.environment(last.id)!;
@@ -152,7 +152,7 @@ test('handover CLI reads ancestors without collaboration, pages safely and rejec
       assert.equal(await post(h.socket, '/command', env.CALLI_HANDOVER_KEY, { op }), 401);
     }
     assert.deepEqual(h.store.listEvents(source.id, 0, -1), before, 'reads do not append events');
-    const summary = await h.manager.handoverSummary(source.id, null, { carryFailed: true });
+    const summary = await h.manager.handoverSummary(source.id, { carryFailed: true });
     assert.ok('summary' in summary);
     // The same clean brief the auto handover sends: where to look, a few lines of progress.
     assert.match(summary.summary, /# 接手/);
@@ -185,7 +185,7 @@ test('hundreds of deltas stay in one complete round and turn cursors reach the b
       h.store.appendEvent(source.id, turn, 'tool.end', { id: 'read', status: 'completed', output: 'not returned' });
       h.store.appendEvent(source.id, turn, 'turn.done', { stopReason: i === 10 ? 'cancelled' : 'end_turn' });
     }
-    const next = await h.manager.createHandoverThread(source.id, 'pi');
+    const next = await h.manager.forkThread(source.id, { agent: 'pi', lightweight: true });
     const env = h.coordination.environment(next.id)!;
     const recent = await runCli(['history', source.id], env);
     assert.equal(recent.value.turns.length, 10);
@@ -218,7 +218,7 @@ test('truncated answers advertise their length and full text can be reconstructe
     for (const text of fragments) h.store.appendEvent(source.id, turnId, 'message.delta', { text });
     h.store.appendEvent(source.id, turnId, 'message.replace', { previous: fragments.at(-1), text: '修订结尾🙂' });
     const expected = fragments.slice(0, -1).join('') + '修订结尾🙂';
-    const next = await h.manager.createHandoverThread(source.id, 'pi');
+    const next = await h.manager.forkThread(source.id, { agent: 'pi', lightweight: true });
     const env = h.coordination.environment(next.id)!;
     const page = await runCli(['history', source.id], env);
     const turn = page.value.turns[0];
@@ -253,8 +253,7 @@ test('truncated answers advertise their length and full text can be reconstructe
     assert.equal(reconstructed, expected);
     const after = await runCli(['history', source.id, '--turn', turnId], env);
     assert.equal(after.code, 0);
-    // The route froze at the hand-over point: live edits after it never shift the boundary a reader sees.
-    assert.equal(after.value.snapshotSeq, page.value.snapshotSeq);
+    assert.ok(after.value.snapshotSeq > page.value.snapshotSeq, 'a fresh read without --snapshot sees newer live edits');
     assert.equal(after.value.nextOffset, 16000);
     for (const flags of [
       ['--offset', String(turn.answer.length + 1), '--snapshot', String(page.value.snapshotSeq)],
@@ -276,7 +275,7 @@ test('round previews cap answers at 4000 characters and list only the latest 30 
       }
       h.store.appendEvent(source.id, turnId, 'turn.done', {});
     }
-    const next = await h.manager.createHandoverThread(source.id, 'pi');
+    const next = await h.manager.forkThread(source.id, { agent: 'pi', lightweight: true });
     const env = h.coordination.environment(next.id)!;
     const page = await runCli(['history', source.id], env);
     const [exact, over] = page.value.turns;
@@ -306,7 +305,7 @@ test('all adapters inject handover credentials and run calli in their fake agent
   try {
     const source = await h.manager.createThread({ agent: 'pi', cwd: h.dir });
     for (const agent of ['pi', 'claude', 'codex', 'agy', 'traex', 'zcode', 'doubao']) {
-      const next = await h.manager.createHandoverThread(source.id, agent);
+      const next = await h.manager.forkThread(source.id, { agent, lightweight: true });
       await h.manager.startTurn(next.id, { text: 'CALLI_HANDOVER_ENV' });
       await waitIdle(h.manager, next.id);
       const events = h.store.listEvents(next.id, 0, -1);
@@ -317,7 +316,7 @@ test('all adapters inject handover credentials and run calli in their fake agent
       assert.ok(answer.includes(next.id), agent);
       assert.equal(h.coordination.metadata(next.id), undefined, agent);
     }
-    const combined = await h.manager.createHandoverThread(source.id, 'pi');
+    const combined = await h.manager.forkThread(source.id, { agent: 'pi', lightweight: true });
     await h.coordination.enable(combined.id);
     const env = h.coordination.environment(combined.id)!;
     assert.ok(env.CALLI_TEAM_KEY && env.CALLI_HANDOVER_KEY);

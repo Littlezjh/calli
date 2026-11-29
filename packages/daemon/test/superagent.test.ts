@@ -114,9 +114,8 @@ test('task ledger auto-captures direct user sessions, normalizes worktree repoKe
     assert.equal(linked[0].capture?.repoKey, h.repo);
     assert.equal(h.manager.personal.supervision.activeGrant(linked[0].id), null, 'auto-capture never grants autonomous execution');
 
-    // Handover successor automatically inherits the same matter and becomes activeSegmentId.
-    const successor = await h.manager.createThread({ agent: 'pi', cwd: h.worktreeDir, title: '修支付导出（接手）' });
-    h.store.setHandover(successor.id, { sourceId: direct.id, title: direct.title, agent: 'pi', mode: 'continue' });
+    // Continuation fork automatically inherits the same matter and becomes activeSegmentId.
+    const successor = await h.manager.forkThread(direct.id, { agent: 'pi', grouped: true, lightweight: true, forkKind: 'handoff' });
     await h.manager.startTurn(successor.id, { text: '接着修导出编码', fromUser: true });
     await wait(() => h.store.getThread(successor.id)?.status === 'idle');
     assert.deepEqual(h.manager.personal.ledger.linkedTodos(successor.id).map(t => t.id), [linked[0].id]);
@@ -371,7 +370,7 @@ test('superagent triage filters superseded/casual/stale noise, caps at top 5 by 
     const oldSeg = await h.manager.createThread({ agent: 'pi', cwd: h.repo, title: '旧交接段' });
     h.store.setThreadProgress(oldSeg.id, { report: { stage: 'blocked', note: '旧段等你确认', at: oldIso } });
     const oldMatter = h.manager.personal.ledger.captureThread(oldSeg.id, { kind: 'direct' })!;
-    const newSeg = await h.manager.createHandoverThread(oldSeg.id, 'pi', undefined, 'continue', undefined, true, false);
+    const newSeg = await h.manager.forkThread(oldSeg.id, { agent: 'pi', grouped: true, lightweight: true, forkKind: 'handoff' });
     h.store.setThreadProgress(newSeg.id, { report: { stage: 'doing', note: '正在推进', at: now.toISOString() } });
     assert.ok(oldMatter);
 

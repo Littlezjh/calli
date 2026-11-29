@@ -284,15 +284,20 @@ export class TaskLedger {
     return [...this.store.listThreads({ archived: false }), ...this.store.listThreads({ archived: true })];
   }
 
-  /** Resolves a thread to the active segment at the tip of its automatic handover chain. */
+  /** Resolves a thread to the active segment at the tip of its continuation lineage. */
   activeSegmentId(threadId: string): string {
     const all = this.allKnownThreads();
     const bySource = new Map<string, ThreadRecord[]>();
     for (const t of all) {
-      if (t.handover && !t.handover.detached && (t.handover.mode ?? 'continue') === 'continue') {
-        const list = bySource.get(t.handover.sourceId) ?? [];
+      const sourceId = t.forkKind === 'handoff' && t.forkedFrom
+        ? t.forkedFrom
+        : t.handover && !t.handover.detached
+          ? t.handover.sourceId
+          : null;
+      if (sourceId) {
+        const list = bySource.get(sourceId) ?? [];
         list.push(t);
-        bySource.set(t.handover.sourceId, list);
+        bySource.set(sourceId, list);
       }
     }
     let current = threadId;
@@ -387,9 +392,10 @@ export class TaskLedger {
       return this.store.getTodo(existing[0].id);
     }
 
-    // 3. Handover chain inheritance: attach successor segment to source thread's matter.
-    if (thread.handover?.sourceId) {
-      const inherited = this.linkedTodos(thread.handover.sourceId);
+    // 3. Continuation inheritance: attach successor segment to source thread's matter.
+    const parentId = thread.forkKind === 'handoff' ? thread.forkedFrom : thread.handover?.sourceId ?? null;
+    if (parentId) {
+      const inherited = this.linkedTodos(parentId);
       if (inherited.length) {
         for (const todo of inherited) {
           this.attachThreadToTodo(todo, thread, todo.capture?.kind ?? trigger.kind ?? 'direct', repoKey, ref);
@@ -526,12 +532,13 @@ export class TaskLedger {
       else views.push(this.manager.threadView(id));
     }
 
-    // Identify handover-superseded segments within this matter's linked threads.
+    // Identify continuation-superseded segments within this matter's linked threads.
     const linkedSet = new Set(views.map(v => v.id));
     const superseded = new Set<string>();
     for (const v of views) {
-      if (v.handover && !v.handover.detached && v.handover.automatic && linkedSet.has(v.handover.sourceId)) {
-        superseded.add(v.handover.sourceId);
+      const parentId = v.forkKind === 'handoff' && v.forkedFrom ? v.forkedFrom : v.handover && !v.handover.detached ? v.handover.sourceId : null;
+      if (parentId && linkedSet.has(parentId)) {
+        superseded.add(parentId);
       }
     }
 

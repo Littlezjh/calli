@@ -73,7 +73,6 @@ interface Props {
   /** Where a matter waiting for confirmation is looked at, when not the plans page: her desk's new finds. */
   onOpenFinds?: () => void;
   beforeItems?: ReactNode;
-  chain?: boolean;
   observeOlder?: boolean;
   olderLabel?: string;
   olderError?: string;
@@ -160,7 +159,7 @@ const NEAR_TOP_PX = 600;
 /** Nearest scrollable container for a thread: panel scrollers first, falling back to the main page scroller. */
 const THREAD_SCROLLER = '.chat-flow, .agent-panel-body, .thread-peek-body, .side-chat-body, .scroller';
 
-export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, advance, memberThreadId, onOpenMemberThread, threads, onOpenThread }: Props) {
+export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, advance, memberThreadId, onOpenMemberThread, threads, onOpenThread }: Props) {
   const machineId = useReferenceMachine(historyApi?.demo ? null : historyApi);
   const sourceTitle = historyTitle ?? threads?.find(thread => thread.id === historyThreadId)?.title ?? historyThreadId ?? '';
   const [selection, setSelection] = useState<{ text: string; turnId: string } | null>(null);
@@ -198,9 +197,9 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
     if (!historyApi || !historyThreadId) return undefined;
     const client = new HistoryClient(historyApi, historyThreadId, (ref, work) => {
       if (work.files) setLoadedFiles(previous => ({ client, files: new Map(previous.client === client ? previous.files : []).set(`${ref.turnId}:e${ref.id}`, work.files!) }));
-    }, chain);
+    });
     return client;
-  }, [historyApi, historyThreadId, chain]);
+  }, [historyApi, historyThreadId]);
   const items = useMemo(() => loadedFiles.client === historyClient ? hydrateHistoryFiles(originalItems, loadedFiles.files) : originalItems, [originalItems, loadedFiles, historyClient]);
   type LightboxState = { url: string; name?: string; gallery?: { images: ImageRef[]; index: number; failed?: boolean } };
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
@@ -412,7 +411,7 @@ export function ThreadView({ onOpenFinds, chain = false, observeOlder = true, be
       scroller.removeEventListener('keydown', onKeyDown);
       scroller.removeEventListener('pointerdown', onPointerDown);
     };
-  }, [chain]);
+  }, []);
   // A fork from the last answer copies the whole thread (or starts a lightweight branch while a
   // newer turn is running). Where the agent can end a copy at an earlier turn, every answer offers one.
   const lastActionsKey = [...items].reverse().find((it) => it.kind === 'actions')?.key ?? null;

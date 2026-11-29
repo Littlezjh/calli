@@ -10,7 +10,6 @@ import { DRAFTS_KEY, hasDraftContent, readDrafts, storedDraftKeys, writeDraft, t
 import { isOptimisticThreadId } from '../optimistic';
 import { sizeLabel } from '../files';
 import { mentionAt } from '../mentions';
-import { takeoverMention } from '../handover';
 import { MAX_IMAGES, prepareImage, restoreImage, type PreparedImage } from '../images';
 import { channelRows, withNotes, type Note, type NoteSource } from '../timeline';
 import { pastedQuote } from '../clipboard';
@@ -90,6 +89,15 @@ const SUPPORTS_FIELD_SIZING = typeof CSS !== 'undefined' && typeof CSS.supports 
 /** Safari may report composition as ended on the Enter keydown that still belongs to the IME. */
 export const isImeComposing = (event: Pick<KeyboardEvent<HTMLElement>, 'nativeEvent'>): boolean =>
   event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
+
+/**
+ * While the thread's own agent is out of plan, bringing one other local instance in with @ hands it
+ * the thread instead of asking the stranded agent to send it work.
+ */
+export function takeoverMention(mentions: AgentMention[], exhausted: boolean, current?: string): AgentMention | null {
+  const [only] = mentions;
+  return exhausted && mentions.length === 1 && only.kind === 'agent' && !only.host && only.id !== current ? only : null;
+}
 
 let noteSeq = 0;
 const noteId = () => `note-${Date.now()}-${++noteSeq}`;
@@ -258,8 +266,6 @@ interface Props {
   takeover?: { from: string; current: string; go: (agent: string, note: string, references: string[]) => Promise<void> };
   /** Controls at the left of the bottom bar, after the add menu. */
   left: ReactNode;
-  /** A quiet mark beside the add menu that stays when the bar is folded: where this message goes, when that is not the usual place. */
-  marker?: ReactNode;
   /** Controls at the right of the bottom bar, before the send button. */
   right: ReactNode;
   /** Host-owned extension actions stay reachable when the phone composer is collapsed. */
@@ -341,7 +347,6 @@ export function Composer({
   banner,
   takeover,
   left,
-  marker,
   right,
   composerActions,
   voiceControls,
@@ -1570,7 +1575,6 @@ export function Composer({
                 onPending={value => { if (scopeRef.current === scope) setPickerPending(value); }}
                 onAgent={agent => { close(); chooseMention(agent); }} onPick={reference => { if (scopeRef.current !== scope) return; close(); chooseReference(reference); }} />}
             </Popover>}
-            {marker}
             {!collapsed && left}
             {/* Only active modes take space; their compact marks can turn them off. */}
             {planMode?.active && (

@@ -1241,8 +1241,7 @@ export function createHttpServer(deps: HttpDeps): Server {
           return n;
         };
         if (!parts[4] && url.searchParams.get('head') === '1') return sendJson(res, 200, { snapshotSeq: history.latest(threadId) });
-        if (!parts[4]) return sendJson(res, 200, await history.page(threadId, positive(url.searchParams.get('before'), true), positive(url.searchParams.get('after'), true), url.searchParams.get('chain') === '1', url.searchParams.get('forward') === '1', url.searchParams.get('part') === 'before' ? 'before' : undefined));
-        if (parts[4] === 'handover') return sendJson(res, 200, history.handoverInfo(threadId, url.searchParams.get('text') === '1', url.searchParams.get('part') === 'before' ? 'before' : undefined));
+        if (!parts[4]) return sendJson(res, 200, await history.page(threadId, positive(url.searchParams.get('before'), true), positive(url.searchParams.get('after'), true), url.searchParams.get('forward') === '1'));
         if (parts[4] === 'voice') return sendJson(res, 200, history.voiceText(threadId, url.searchParams.get('session') ?? '', positive(url.searchParams.get('cursor'), true)));
         const turn = url.searchParams.get('turn');
         if (!turn) throw new HttpError(400, 'turn is required');
@@ -1251,7 +1250,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         const cursor = positive(url.searchParams.get('cursor'), true);
         const version = positive(url.searchParams.get('version'), true);
         if (cursor !== undefined && version === undefined) throw new HttpError(400, 'version is required to continue');
-        if (parts[4] === 'work') return sendJson(res, 200, await history.work(threadId, turn, id, cursor, version, url.searchParams.get('chain') === '1'));
+        if (parts[4] === 'work') return sendJson(res, 200, await history.work(threadId, turn, id, cursor, version));
         if (parts[4] === 'detail') {
           const detail = await history.detail(threadId, turn, id, cursor, version, url.searchParams.get('path') ?? undefined) as Record<string, unknown>;
           detail.fullAvailable = manager.canReadToolOutput(threadId);
@@ -1304,15 +1303,15 @@ export function createHttpServer(deps: HttpDeps): Server {
           const off = manager.subscribe(ev => {
             if (ev.threadId !== threadId) return;
             if (buffer) buffer.push(ev);
-            else writeEvent(res, url.searchParams.get('chain') === '1' ? history.handoverEvent(history.summaryEvent(ev)) : history.summaryEvent(ev));
+            else writeEvent(res, history.summaryEvent(ev));
           });
           res.once('close', off);
           try {
-            const backlog = await history.since(threadId, after, url.searchParams.get('chain') === '1');
+            const backlog = await history.since(threadId, after);
             if (res.destroyed) return off();
             openSse(res);
             writeEvent(res, { threadId, turnId: null, type: 'history.reset', seq: backlog.snapshotSeq, ts: new Date().toISOString(), data: backlog });
-            for (const ev of buffer) if (ev.seq > backlog.snapshotSeq) writeEvent(res, url.searchParams.get('chain') === '1' ? history.handoverEvent(history.summaryEvent(ev)) : history.summaryEvent(ev));
+            for (const ev of buffer) if (ev.seq > backlog.snapshotSeq) writeEvent(res, history.summaryEvent(ev));
             buffer = null;
             return finishStream(req, res, off);
           } catch (err) { off(); throw err; }
@@ -1333,7 +1332,7 @@ export function createHttpServer(deps: HttpDeps): Server {
 
       if (sub === 'auto-handover') {
         manager.getThread(threadId);
-        if (method === 'GET') return sendJson(res, 200, { ...manager.autoHandover.view(threadId), resume: manager.quotaResume.view(threadId), targets: await manager.autoHandover.targets(threadId), returns: await manager.autoHandover.returnTargets(threadId) });
+        if (method === 'GET') return sendJson(res, 200, { ...manager.autoHandover.view(threadId), resume: manager.quotaResume.view(threadId), targets: await manager.autoHandover.targets(threadId) });
         if (method === 'PATCH') {
           const body = await readJson(req);
           if (body.resume !== undefined) return sendJson(res, 200, await manager.setResume(threadId, body.resume));
@@ -1345,11 +1344,6 @@ export function createHttpServer(deps: HttpDeps): Server {
         return sendJson(res, 200, manager.coordination?.setAutoHandover(threadId, (await readJson(req)).enabled));
       }
 
-      if (method === 'POST' && sub === 'handover-thread') {
-        const body = await readJson(req);
-        // `takeTeam` (default true) moves a collaboration's members to the successor with the conversation.
-        return sendJson(res, 201, await manager.createHandoverThread(threadId, body.agent, body.model, body.mode, undefined, body?.takeTeam !== false));
-      }
       // POST /api/threads/:id/autotitle: the person's 「重新取名」, through the 自动取名 extension.
       if (method === 'POST' && sub === 'autotitle') {
         if (!autotitle) throw new HttpError(501, '此 daemon 没有自动取名扩展');
@@ -1377,29 +1371,15 @@ export function createHttpServer(deps: HttpDeps): Server {
         manager.autoAdvance.drop(threadId);
         return sendJson(res, 200, { advance: manager.autoAdvance.view(threadId) });
       }
-      if (method === 'POST' && sub === 'takeover') {
-        const body = await readJson(req);
-        return sendJson(res, 201, await manager.takeOver(threadId, body.agent, body.model, body.note, body.summary, body.returnTo, body.references, true));
-      }
-      if (method === 'DELETE' && sub === 'handover-link') {
-        return sendJson(res, 200, manager.detachHandover(threadId));
-      }
       if (method === 'POST' && sub === 'handback') {
         return sendJson(res, 200, manager.handbackAutomaticHandover(threadId));
       }
 
-      if (method === 'POST' && sub === 'handover') {
-        // Asks the thread's agent to write a summary for another agent; the GET reads it back.
-        const body = await readJson(req);
-        return sendJson(res, 202, await manager.startHandover(threadId, String(body.target ?? '')));
-      }
       if (method === 'GET' && sub === 'handover') {
         return sendJson(
           res,
           200,
-          // The clean brief of the auto handover: where to look with `calli`, a few lines of progress,
-          // and the interrupted ask when the thread ends on a failure.
-          await manager.handoverSummary(threadId, url.searchParams.get('turn'), { carryFailed: true }),
+          await manager.handoverSummary(threadId, { carryFailed: true }),
         );
       }
 

@@ -135,7 +135,8 @@ export class PersonalRouter {
     let cursor: string | null = sourceId;
     while (cursor && ids.length < 6 && !ids.includes(cursor)) {
       ids.push(cursor);
-      cursor = this.store.getThread(cursor)?.handover?.sourceId ?? null;
+      const current = this.store.getThread(cursor);
+      cursor = current?.forkedFrom ?? current?.handover?.sourceId ?? null;
     }
     return ids;
   }

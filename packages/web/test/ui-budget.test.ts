@@ -14,19 +14,19 @@ const read = (path: string) => readFileSync(join(src, path), 'utf8');
 const lines = (text: string) => text.split('\n').length;
 
 const BUDGET = {
-  'App.tsx': 3900,
-  'styles.css': 15600,
+  'App.tsx': 3800,
+  'styles.css': 15500,
 };
 
 const RATCHET = {
   /** `font-size: 12.5px` and the like instead of a size variable. */
-  rawFontSizes: 921,
+  rawFontSizes: 907,
   /** How many different raw font sizes there are; a type scale needs only a handful. */
   distinctFontSizes: 27,
   /** `border-radius: 8px` and the like instead of a --radius variable. */
   rawRadii: 147,
   /** `z-index: 60` and the like instead of a --z variable. */
-  rawZIndexes: 63,
+  rawZIndexes: 62,
   /** Colours written outside a custom property's definition (masks included). */
   rawColours: 21,
 };

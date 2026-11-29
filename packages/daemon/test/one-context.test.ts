@@ -210,127 +210,21 @@ test('a programmatic team dispatch cannot authorize attachments by claiming a we
   } finally { await h.close(); }
 });
 
-test('takeover note: a visible attachment grants only the successor and keeps only the human note in user inputs', async () => {
-  const h = await setup();
-  try {
-    h.manager.autoHandover.configure({ enabled: false, threshold: 90, orders: {}, method: 'summary' });
-    const source = await h.mk('Work being handed over');
-    await h.send(source.id, { text: 'HANDOVER_ORIGINAL_REQUEST' });
-    const other = await h.mk('Note source');
-    await h.send(other.id, { text: 'NOTE_SOURCE_REQUIREMENT' });
-    const reference = await h.accepted('/api/context-references', { kind: 'thread', sourceId: other.id, pointer: true });
-    const note = `<calli-references>\n${JSON.stringify([reference])}\n</calli-references>\n\nCONTEXT_READ PERSON_HANDOVER_NOTE`;
-    const successor = await h.accepted(`/api/threads/${source.id}/takeover`, { agent: 'pi-b', note, references: [reference.id] });
-    await h.idle(successor.id);
-    const start = h.store.listEventsOfType(successor.id, 'turn.started')[0];
-    const answer = h.store.listTurnEvents(successor.id, start.turnId!).filter(event => event.type === 'message.delta').map(event => event.data.text).join('');
-    const reads = JSON.parse(answer).reads;
-    assert.ok(reads.length);
-    for (const read of reads) assert.equal(read.code, 0, JSON.stringify(read));
-    assert.match(JSON.stringify(reads), /NOTE_SOURCE_REQUIREMENT/);
-    assert.equal(h.manager.references.granted(successor.id, reference.id), true);
-    assert.equal(h.manager.references.granted(source.id, reference.id), false, 'a note is sent to the successor, not to its predecessor');
-    const users = await h.manager.references.command(successor.id, { op: 'history', target: successor.id, userInputs: true });
-    assert.match(JSON.stringify(users), /PERSON_HANDOVER_NOTE/);
-    assert.doesNotMatch(JSON.stringify(users), /# 接手|最近的要求|calli-references/);
-  } finally { await h.close(); }
-});
-
-test('handover freezes reference grants at the same boundary as the outgoing route', async () => {
-  const h = await setup();
-  try {
-    const source = await h.mk('Boundary source');
-    const first = await h.accepted('/api/context-references', { kind: 'message', title: 'Before', path: '', text: 'BEFORE_HANDOVER' });
-    const late = await h.accepted('/api/context-references', { kind: 'message', title: 'After', path: '', text: 'AFTER_HANDOVER' });
-    await h.send(source.id, { text: 'First attachment', references: [first.id] });
-    const create = h.manager.createThread.bind(h.manager);
-    let release!: () => void;
-    let entered!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    const waiting = new Promise<void>(resolve => { entered = resolve; });
-    h.manager.createThread = async (...args) => { entered(); await gate; return create(...args); };
-    const pending = h.manager.createHandoverThread(source.id, 'pi-b', undefined, 'continue');
-    await waiting;
-    await h.send(source.id, { text: 'Later independent attachment', references: [late.id] });
-    release();
-    const successor = await pending;
-    const inherited = h.manager.references.ids(successor.id);
-    assert.deepEqual(inherited, [first.id]);
-    const result = await h.send(successor.id, { text: `CONTEXT_READ \`calli references ${first.id}\``, references: [] });
-    for (const read of JSON.parse(result.answer).reads) assert.equal(read.code, 0, JSON.stringify(read));
-    assert.throws(() => h.manager.references.read(successor.id, { id: late.id }), /not attached/);
-  } finally { await h.close(); }
-});
-
-test('a failed successor acceptance leaves no inherited references or readable handover route', async () => {
-  const h = await setup();
-  try {
-    const source = await h.mk('Failed handover source');
-    const reference = await h.accepted('/api/context-references', { kind: 'message', title: 'Inherited', path: '', text: 'DO_NOT_LEAK_ON_FAILURE' });
-    await h.send(source.id, { text: 'HANDOVER_SOURCE', references: [reference.id] });
-    const start = h.manager.startTurn.bind(h.manager);
-    h.manager.startTurn = async () => { throw new Error('fixture rejected acceptance'); };
-    await assert.rejects(h.manager.executeAutoHandover(source.id, { agent: 'pi-b' }, 'Continue', null), /fixture rejected acceptance/);
-    h.manager.startTurn = start;
-    const successor = h.store.listThreads().find(thread => thread.id !== source.id)!;
-    assert.ok(successor);
-    assert.equal(h.manager.references.granted(successor.id, reference.id), false);
-    await assert.rejects(h.manager.references.command(successor.id, { op: 'history', target: source.id }), /outside handover chain/);
-    assert.equal(h.manager.references.granted(source.id, reference.id), true, 'the predecessor keeps its accepted grant');
-  } finally { await h.close(); }
-});
-
-test('a return rejected before acceptance does not install a new route when an attachment is missing', async () => {
-  const h = await setup();
-  try {
-    const a = await h.mk('Return target');
-    await h.send(a.id, { text: 'ORIGINAL_REQUEST' });
-    const b = await h.manager.createHandoverThread(a.id, 'pi-b', undefined, 'continue');
-    await h.send(b.id, { text: 'CONTINUED_REQUEST' });
-    const failed = 'missing-attachment-fixture';
-    h.store.appendEvent(b.id, failed, 'turn.started', { text: 'Real request with unavailable attachment', userOrigin: 'person', images: [{ id: 'missing-fixture' }] });
-    h.store.appendEvent(b.id, failed, 'turn.error', { message: 'fixture' });
-    await assert.rejects(h.manager.executeReturnHandover(b.id, a.id, 'Return brief', failed), /attachment unavailable/);
-    assert.equal(h.manager.getThread(a.id).handback, null);
-    await assert.rejects(h.manager.references.command(a.id, { op: 'history', target: b.id }), /outside handover chain/);
-  } finally { await h.close(); }
-});
-
-test('handback: the original surviving process reads the segment present in the chain outline without new credentials', async () => {
-  const h = await setup();
-  try {
-    const a = await h.mk('A');
-    const first = JSON.parse((await h.send(a.id, { text: 'CONTEXT_BOOT A_USER_REQUIREMENT' })).answer);
-    const b = await h.manager.createHandoverThread(a.id, 'pi-b', undefined, 'continue');
-    await h.send(b.id, { text: 'B_USER_REQUIREMENT' });
-    await h.manager.executeReturnHandover(b.id, a.id, `CONTEXT_READ\n\nRead the returned segment: \`calli history ${b.id}\``, null);
-    await h.idle(a.id);
-    const events = h.store.listTurnEvents(a.id, h.store.listTurns(a.id).at(-1)!.turnId);
-    const executed = JSON.parse(events.filter(event => event.type === 'message.delta').map(event => event.data.text).join(''));
-    assert.equal(executed.pid, first.pid, 'the original agent process remains alive');
-    assert.ok(h.manager.handoverChain(a).some(segment => segment.id === b.id));
-    for (const read of executed.reads) assert.equal(read.code, 0, JSON.stringify(read));
-    assert.match(JSON.stringify(executed.reads), /B_USER_REQUIREMENT/);
-  } finally { await h.close(); }
-});
-
-test('a pointer covers the prior handover chain and exposes source grants exactly one level deep', async () => {
+test('a pointer covers the prior fork lineage and exposes source grants exactly one level deep', async () => {
   const h = await setup();
   try {
     const a = await h.mk('Chain start');
     await h.send(a.id, { text: 'CHAIN_A_REQUIREMENT' });
-    const b = await h.manager.createHandoverThread(a.id, 'pi-b', undefined, 'continue');
+    const b = await h.manager.forkThread(a.id, { agent: 'pi-b', lightweight: true });
     await h.send(b.id, { text: 'CHAIN_B_REQUIREMENT' });
-    // Activity after the hand-over point, an unrelated branch and a later successor must stay out.
-    await h.send(a.id, { text: 'A_FOLLOWUP_AFTER_HANDOVER' });
-    const fork = await h.manager.createHandoverThread(a.id, 'pi-c', undefined, 'branch');
+    const fork = await h.manager.forkThread(a.id, { agent: 'pi-c', lightweight: true });
     await h.send(fork.id, { text: 'FORK_HIDDEN_REQUIREMENT' });
     const leaf = await h.mk('Leaf source');
     await h.send(leaf.id, { text: 'LEAF_REQUIREMENT' });
     const leafReference = await h.accepted('/api/context-references', { kind: 'thread', sourceId: leaf.id, pointer: true });
     await h.send(b.id, { text: 'B attaches the leaf', references: [leafReference.id] });
     const pointer = await h.accepted('/api/context-references', { kind: 'thread', sourceId: b.id, pointer: true });
-    const successor = await h.manager.createHandoverThread(b.id, 'pi-c', undefined, 'continue');
+    const successor = await h.manager.forkThread(b.id, { agent: 'pi-c', lightweight: true });
     await h.send(successor.id, { text: 'SUCCESSOR_HIDDEN_REQUIREMENT' });
     const recipient = await h.mk('Chain reader');
     await h.send(recipient.id, { text: 'CONTEXT_BOOT', references: [pointer.id] });
@@ -338,7 +232,7 @@ test('a pointer covers the prior handover chain and exposes source grants exactl
     const flat = JSON.stringify(users);
     assert.match(flat, /CHAIN_A_REQUIREMENT/);
     assert.match(flat, /CHAIN_B_REQUIREMENT/);
-    assert.doesNotMatch(flat, /A_FOLLOWUP_AFTER_HANDOVER|FORK_HIDDEN_REQUIREMENT|SUCCESSOR_HIDDEN_REQUIREMENT/);
+    assert.doesNotMatch(flat, /FORK_HIDDEN_REQUIREMENT|SUCCESSOR_HIDDEN_REQUIREMENT/);
     const listed = users.references.filter((entry: any) => entry.id === leafReference.id);
     assert.equal(listed.length, 1, 'the source\'s own grant is listed exactly one level deep');
     const via = h.manager.references.read(recipient.id, { id: pointer.id, via: leafReference.id, parentSnapshot: users.snapshot, userInputs: true, turns: 50 }) as any;

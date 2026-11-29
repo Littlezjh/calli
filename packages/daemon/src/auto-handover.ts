@@ -5,18 +5,12 @@ import type { ResumeView } from './quota-resume.js';
 import { HttpError } from './errors.js';
 
 export interface HandoverTarget { agent: string; model?: string }
-/** An earlier conversation of a legacy handover chain that could take the work back. */
-export interface ReturnTarget { threadId: string; title: string; agent: string }
-/** Legacy compatibility type retained for manual handover callers. */
-export type HandoverMethod = 'resume' | 'summary';
 export interface HandoverSettings {
   enabled: boolean;
   /** Used by candidate health filtering and QuotaResume recovery checks (default 90). */
   threshold: number;
   orders: Record<string, HandoverTarget[]>;
   resume: boolean;
-  /** Legacy field preserved for backward-compatible manual takeover reads. */
-  method?: HandoverMethod;
 }
 export interface AutoHandoverView {
   enabled: boolean;
@@ -33,7 +27,7 @@ export interface AutoHandoverView {
 }
 type Attempt = { turnId: string; cancelled: boolean; view: Partial<AutoHandoverView> };
 type Block = HandoverTarget & { at: string; used?: number; resetsAt?: string };
-const defaults = (): HandoverSettings => ({ enabled: false, threshold: 90, orders: {}, resume: false, method: 'resume' });
+const defaults = (): HandoverSettings => ({ enabled: false, threshold: 90, orders: {}, resume: false });
 /** What `settled` did with an exhausted turn: moved the work, parked it, or nothing to do. */
 export type SettledOutcome = 'moved' | 'parked' | 'none';
 
@@ -69,11 +63,10 @@ export class AutoHandover {
   settings(): HandoverSettings {
     const stored = this.store.hubSetting<Partial<HandoverSettings>>('handover.settings', defaults());
     return {
-      ...defaults(),
-      ...stored,
+      enabled: stored.enabled === true,
       threshold: typeof stored.threshold === 'number' && Number.isFinite(stored.threshold) ? stored.threshold : 90,
+      orders: stored.orders && typeof stored.orders === 'object' && !Array.isArray(stored.orders) ? stored.orders : {},
       resume: stored.resume === true,
-      method: stored.method === 'summary' ? 'summary' : 'resume',
     };
   }
 
@@ -84,7 +77,6 @@ export class AutoHandover {
     if (typeof v.enabled !== 'boolean'
       || !Number.isFinite(threshold) || threshold < 1 || threshold > 99
       || v.resume !== undefined && typeof v.resume !== 'boolean'
-      || v.method !== undefined && v.method !== 'resume' && v.method !== 'summary'
       || !v.orders || typeof v.orders !== 'object' || Array.isArray(v.orders)) {
       throw new HttpError(400, 'invalid handover settings');
     }
@@ -106,7 +98,6 @@ export class AutoHandover {
       threshold,
       orders,
       resume: v.resume === true,
-      method: v.method ?? this.settings().method,
     };
     this.store.saveHubSetting('handover.settings', settings);
     for (const id of this.attempts.keys()) if (!this.view(id).enabled) this.cancel(id);
@@ -251,34 +242,6 @@ export class AutoHandover {
     return out;
   }
 
-  /** Retained for manual legacy `POST /takeover { returnTo }` compatibility only. */
-  async returnTargets(id: string): Promise<ReturnTarget[]> {
-    const thread = this.manager.getThread(id);
-    const agents = await this.manager.listAgents();
-    const seen = new Set<string>([id]);
-    const out: ReturnTarget[] = [];
-    for (const segment of [...this.manager.handoverChain(thread)].reverse()) {
-      if (seen.has(segment.id)) continue;
-      seen.add(segment.id);
-      let old;
-      try { old = this.manager.getThread(segment.id); } catch { continue; }
-      if (old.archivedAt || old.handback || !old.agentSessionId || old.agent === thread.agent || old.status === 'running' || this.manager.threadView(old.id).waiting) continue;
-      const agent = agents.find(a => a.id === old.agent && a.available && !a.hidden);
-      if (!agent) continue;
-      if (thread.permissionMode !== 'full_access' && !agent.capabilities.permissionModes.includes(thread.permissionMode as 'ask' | 'auto_edit')) continue;
-      const model = await this.manager.handoverModel(old.agent, old.model);
-      const concrete = { agent: old.agent, ...(model ? { model } : {}) };
-      const { quota, fresh } = await this.candidateQuota(old.agent);
-      if (!quota || !fresh) continue;
-      this.recover(concrete, quota);
-      if (this.isBlocked(concrete)) continue;
-      const windows = instanceWindows(quota, model);
-      if (!windows.length || windows.some(w => w.usedPercent >= this.settings().threshold)) continue;
-      out.push({ threadId: old.id, title: old.title, agent: old.agent });
-    }
-    return out;
-  }
-
   async settled(id: string, turnId: string): Promise<SettledOutcome> {
     const attempt = this.attempts.get(id);
     if (!attempt || attempt.turnId !== turnId) return 'none';
@@ -309,6 +272,9 @@ export class AutoHandover {
       this.block(poolKnown ? source : { agent: thread.agent }, quota);
       if (attempt.cancelled || !this.view(id).enabled || this.closed) return 'parked';
       const target = (await this.targets(id))[0];
+      // Re-check authorization after the async target probe so a disable/cancel during lookup
+      // never launches a fork or starts a turn on the fallback target.
+      if (attempt.cancelled || !this.view(id).enabled || this.closed || this.manager.threadView(id).waiting || this.manager.getThread(id).archivedAt) return 'parked';
       if (!target) {
         this.notices.set(id, { state: 'stopped', reason: 'exhausted' });
         return 'parked';

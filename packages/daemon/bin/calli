@@ -43,13 +43,12 @@ Do not combine --turn with --before or --turns. If calli is not on PATH, use "$C
 Handover commands are read-only and use CALLI_HANDOVER_SOCKET / CALLI_HANDOVER_KEY; collaboration is not required.
 calli team ls
 calli team run NAME|ID [--cwd DIR] --task-file FILE|-
-calli autohandover THREAD [cancel|off|on|inherit|members off|on|detach|giveback]
-  Shows the thread's automatic handover state; cancel calls off an in-flight one; off/on/inherit
+calli autohandover THREAD [cancel|off|on|inherit|members off|on|giveback]
+  Shows the thread's automatic continuation state; cancel calls off an in-flight one; off/on/inherit
   override it for that thread (inherit clears the override); members off|on turns member migration
-  off or on for the thread's collaboration (given on its root thread); detach undoes this thread's
-  automatic handover chain, restoring the source as an independent conversation; giveback returns
-  the collaboration the handover moved (root or member seat) to that source thread, which then
-  leads it again.
+  off or on for the thread's collaboration (given on its root thread); giveback returns the
+  collaboration moved by automatic continuation (root or member seat) to that source thread, which
+  then leads it again.
 Team and autohandover commands use CALLI_URL (or CALLI_HOST and CALLI_PORT) and CALLI_TOKEN.
 calli ask --text-file FILE|- [--timeout SECONDS]
   Says the text to the personal assistant (Router) and waits for its reply, default 300 seconds.
@@ -151,7 +150,7 @@ try {
       if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
       return value;
     };
-    const usage = 'Use calli autohandover THREAD [cancel|off|on|inherit|members off|on|detach].';
+    const usage = 'Use calli autohandover THREAD [cancel|off|on|inherit|members off|on|giveback].';
     const [id, action, value] = args.slice(1);
     if (!id || id.startsWith('--') || value !== undefined && action !== 'members') throw new Error(usage);
     const thread = encodeURIComponent(id);
@@ -161,7 +160,6 @@ try {
       console.log(JSON.stringify(await api(`/api/threads/${thread}/auto-handover`, 'PATCH', { enabled: action === 'off' ? false : action === 'on' ? true : null })));
     else if (action === 'members' && (value === 'off' || value === 'on'))
       console.log(JSON.stringify(await api(`/api/threads/${thread}/collaboration-handover`, 'PATCH', { enabled: value === 'on' })));
-    else if (action === 'detach') console.log(JSON.stringify(await api(`/api/threads/${thread}/handover-link`, 'DELETE')));
     else if (action === 'giveback') console.log(JSON.stringify(await api(`/api/threads/${thread}/handback`, 'POST', {})));
     else throw new Error(usage);
     process.exit(0);

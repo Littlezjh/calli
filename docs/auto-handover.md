@@ -1,6 +1,12 @@
-# 自动交接（第三阶段）
+# 自动续跑与额度恢复
 
-交接由 daemon 在轮次之间执行，浏览器不在线也生效。本阶段不加入 `/handoff`。
+> **2026-11-28 更新（统一到分叉机制）**：旧版「交接链 / 摘要轮 / 5 秒倒计时 / 交回老对话 / 合并多段阅读」已完整下线，历史非脱离交接链在数据库启动时幂等迁移至 `fork_group` + `forked_from`（`fork_kind = 'handoff'`）。当前仅保留：
+> 1. **套餐耗尽（`plan_exhausted`）后台自动轻量分叉（`executeAutoFork`）**：健康轮次即使接近阈值也绝不打断；真正遇到 `plan_exhausted` 时，按备选顺序挑首个健康目标，0-token 携带 `<calli-fork-anchor>` 进度锚点、失败提问、附件、待办、上下文引用与排队消息在后台继续。
+> 2. **协作席位原子迁移**：协作主控或成员耗尽时，`executeAutoFork` 自动通过 `claimCollaboration` + `coordination.replaceHandoverMember` 迁移席位（含回滚检查点、成员结果回传主控、主控重挂子分叉组），并用 `calli autohandover <threadId> giveback` 支持归还。
+> 3. **原地额度恢复（`QuotaResume`）**：无备选或未开启自动续跑时，原地守候额度重置并重发失败轮次。
+> 4. **0-token 只读交接简报（`GET /api/threads/:id/handover`）与 `calli history`**：保留「复制交接信息」与按需回读父分支历史，不再支持 `POST /handover-thread`、`POST /takeover`、`DELETE /handover-link`、`GET /history/handover` 或 `calli autohandover detach`。
+
+以下为历史背景与仍保留的额度读数 / 恢复机制说明：
 
 ## 行为
 

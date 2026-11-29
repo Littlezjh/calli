@@ -71,7 +71,7 @@ test('settings pages preserve navigation, guard drafts and load details on entry
       await page.screenshot({ path: `${shots}/push-${mobile ? 'phone' : 'desktop'}-${theme}.png`, animations: 'disabled' });
       await navigate(page, '#/settings/handover');
       const auto = page.getByRole('region', { name: '自动续跑', exact: true });
-      const autoToggle = auto.getByRole('switch', { name: '额度用完时自动轻量分叉继续', exact: true });
+      const autoToggle = auto.getByRole('switch', { name: '额度用完时自动分叉继续', exact: true });
       await autoToggle.waitFor();
       const initialAuto = await autoToggle.getAttribute('aria-checked');
       await autoToggle.click();

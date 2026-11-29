@@ -114,16 +114,13 @@ import { machineSummaries, threadMachine, parseThreadLink } from './extensions/p
 import { createThreadFeed } from './extensions/thread-feed';
 import { cachedAgentMarks, cachedThreads, rememberAgentMarks, rememberThreads } from './thread-cache';
 import { cachedAgents, cachedDraft, cachedModels, cachedPet, rememberAgents, rememberDraft, rememberModels, rememberPetBust, rememberPetStatus, type BesideDraft } from './host-cache';
-import { clampSidebarWidth, defaultSidebarWidth, forkGroupsByRoot, handoverGroups, ownRows, projectDir, savedSidebarWidth, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, type HostSource } from './sidebar';
+import { clampSidebarWidth, defaultSidebarWidth, forkGroupsByRoot, ownRows, projectDir, savedSidebarWidth, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, type HostSource } from './sidebar';
 import { enabledViews, extensionHash, looksLikeExtensionRoute, resolveExtensionRoute } from './extensions/routes';
 import { AgentPicker, type DiscoveredAccount, type DiscoveredAgent, effortsForModel, imagesBlocked, imagesNote, modelName, resolveModel, speedsForModel, ModelPicker, PermissionPicker, UsageMeter, WorkspacePicker } from './components/Pickers';
 import { Sidebar, SIDEBAR_SHORTCUT } from './components/Sidebar';
-import { MergedHistory } from './components/MergedHistory';
+import { ThreadView } from './components/ThreadView';
 import { currentPlan, PlanButton } from './components/PlanPanel';
-import { HandoverComposer, SendTargetMark } from './components/HandoverComposer';
 import { WritingBar } from './components/WritingBar';
-import { handoverHistoryKey, laterSegment, latestHandoverThread } from './handover';
-import type { ChainFocus } from './components/MergedHistory';
 import { TurnRuler } from './components/TurnRuler';
 import { NewProjectDialog, ProjectPicker, RootsDialog } from './components/Projects';
 import { NoteMarks, type NoteMark } from './components/NoteMarks';
@@ -609,7 +606,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       .catch(() => { if (live) setStartupSettings({ startupPage: 'new-thread', autoArchiveDays: null }); });
     return () => { live = false; };
   }, [api]);
-  const [singleSegmentId, setSingleSegmentId] = useState<string | null>(null);
   const [coordination, setCoordination] = useState<Coordination | null>(null);
   const memberDefaultsKey = hostId ? `${MEMBER_DEFAULTS_KEY}:${hostId}` : MEMBER_DEFAULTS_KEY;
   const [memberDefaults, setMemberDefaults] = useState(() => savedMemberDefaults(memberDefaultsKey));
@@ -925,27 +921,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const routerTitle = portraitAway && petBust
     ? <span className="topbar-pet"><PetBustImage bust={petBust} height={22} slot={22} /><span>{t('pet.name')}</span></span>
     : t('pet.name');
-  const latestSegment = selected ? latestHandoverThread(selected, threads) : null;
-  const viewingEarlier = Boolean(selected && latestSegment && latestSegment.id !== selected.id);
-  // Any thread that continues another one by a live link reads as one conversation, its ancestors
-  // folded in above — a relay made by hand reads the same way as an automatic one.
-  const mergedHandover = !api.demo && singleSegmentId !== selectedId && Boolean((selected?.handover && !selected.handover.detached) || selected?.handback || viewingEarlier);
-  // Reading a chain, a message goes to the segment the reading is at; the one the page is on otherwise.
-  const [chainFocus, setChainFocus] = useState<ChainFocus | null>(null);
-  useEffect(() => { setChainFocus(null); }, [selectedId, mergedHandover]);
-  const focusedThread = mergedHandover && chainFocus && chainFocus.threadId !== selectedId ? threads.find(item => item.id === chainFocus.threadId) ?? null : null;
-  const inputThread = focusedThread ?? selected;
-  // The segment a message is aimed at is not the chain's latest: say so, quietly, beside the input.
-  const aimedAtEarlier = Boolean(mergedHandover && latestSegment && inputThread && inputThread.id !== latestSegment.id);
-  const [latestSignal, setLatestSignal] = useState(0);
-  const goLatest = () => {
-    if (!latestSegment) return;
-    if (latestSegment.id !== selectedId) { pick(latestSegment.id); return; }
-    setLatestSignal(n => n + 1);
-    stickToBottom.current = true;
-    const scroller = scrollerRef.current;
-    if (scroller) scroller.scrollTo({ top: scroller.scrollHeight });
-  };
   const selectDraftAgent = (id: string, list = agents) => {
     const caps = list.find(item => item.id === id)?.capabilities;
     setDraftAgent(id);
@@ -1188,7 +1163,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const [agentsStart, setAgentsStart] = useState<string | null>(null);
   const stickToBottom = useRef(true);
   const [jump, setJump] = useState<{ threadId: string; turnId: string } | null>(null);
-  const readingPosition = useReadingPosition(scrollerRef, stickToBottom, selectedId, events, `${mergedHandover}:${historyEpoch}:${onSettings}`, Boolean(jump));
+  const readingPosition = useReadingPosition(scrollerRef, stickToBottom, selectedId, events, `${historyEpoch}:${onSettings}`, Boolean(jump));
   // The thread on screen, for answers that arrive after the user has moved on.
   const shownThread = useRef<string | null>(null);
   shownThread.current = selectedId;
@@ -1406,7 +1381,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       setHistoryReady(true); setEventsLoading(false); historyCursor.current = null; olderRequest.current = null;
       return;
     }
-    const cached = api && selectedId ? peekCachedPage(api, selectedId, undefined, undefined, mergedHandover)?.page ?? null : null;
+    const cached = api && selectedId ? peekCachedPage(api, selectedId)?.page ?? null : null;
     if (cached) {
       setEvents(cached.events); setHistoryTurnIds(cached.turnIds ?? []); setHasOlder(cached.hasOlder);
       setLoadingOlder(false); setHistoryReady(true); setEventsLoading(false);
@@ -1420,7 +1395,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     const ctrl = new AbortController();
     stickToBottom.current = true; setAtBottom(true);
     void watchHistory(api, selectedId, ctrl.signal, {
-      chain: mergedHandover,
       pinned: selectedId === routerThreadId,
       page: page => {
         setEvents(page.events); optimistic.reconcile(selectedId, page.events);
@@ -1443,7 +1417,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     });
     return () => ctrl.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, selectedId, mergedHandover, historyEpoch]);
+  }, [api, selectedId, historyEpoch]);
 
   /** Prepends the page of turns before the loaded ones, keeping the scroll position on the same content. */
   const loadOlder = async () => {
@@ -1455,7 +1429,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     stickToBottom.current = false;
     setLoadingOlder(true);
     try {
-      const page = await historyPage(api, id, first, undefined, mergedHandover);
+      const page = await historyPage(api, id, first);
       const older = page.events;
       // The answer is for the thread that asked; another one may be open by now.
       if (shownThread.current !== id || olderRequest.current !== request) return;
@@ -1494,7 +1468,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // scroller is watched too: a phone keyboard shrinks it and would hide the newest lines.
   useEffect(() => {
     const el = scrollerRef.current;
-    const content = el?.querySelector('.merged-history, .thread');
+    const content = el?.querySelector('.thread');
     if (!el || !content) return;
     const ro = new ResizeObserver(() => {
       if (stickToBottom.current) { readingPosition.capture(); el.scrollTop = el.scrollHeight; }
@@ -1509,7 +1483,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     ro.observe(content);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [selected?.id, eventsLoading, mergedHandover, onSettings]);
+  }, [selected?.id, eventsLoading, onSettings]);
 
   // A phone keyboard does not resize the page: it covers the bottom of it, and the browser pans
   // what is left (the visual viewport) over the page to keep the focused field in sight. So the
@@ -1889,7 +1863,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const openThread = (thread: Thread, draft?: string) => {
     if (draft !== undefined) prefillComposerDraft(hostId ? `host:${hostId}:${thread.id}` : thread.id, draft);
     setThreads((prev) => [thread, ...prev.filter((t) => t.id !== thread.id)]);
-    setSingleSegmentId(null);
     setSelectedId(thread.id);
     setView('thread');
     setDrawer(false);
@@ -1958,19 +1931,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     onError: handleError,
     onBusy: setBusyLine,
     onArchived: (thread) => setArchivedUndo({ thread, nonce: Date.now() }),
-    // The handover chain record lives in the thread menu, not as chrome above the conversation.
-    chain: api.demo ? undefined : {
-      threads,
-      isMerged: (thread) => (thread.id === selectedId ? mergedHandover : singleSegmentId !== thread.id),
-      onToggle: (thread) => {
-        setSingleSegmentId((thread.id === selectedId ? mergedHandover : singleSegmentId !== thread.id) ? thread.id : null);
-        setSelectedId(thread.id);
-        setView('thread');
-        setDrawer(false);
-      },
-      onSelect: (id) => pick(id),
-      onRefresh: () => { setSingleSegmentId(null); void refreshThreads(); },
-    },
     // The open thread is already in memory; copying it straight away keeps the browser's
     // "this came from a click" window, which the plain-http copy fallback depends on.
     // Only when all of it is: a long thread has older turns that were never loaded, and the copy
@@ -2064,7 +2024,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     const body = optionId === null ? { cancel: true as const } : { optionId };
     const reconcile = async () => {
       if (!id || api.demo) return false;
-      const page = await refreshHistoryPage(api, id, mergedHandover);
+      const page = await refreshHistoryPage(api, id);
       if (shownThread.current === id && shownApi.current === api) {
         setEvents(previous => shownThread.current === id && shownApi.current === api ? mergeHistoryPage(previous, page) : previous);
         setHistoryRevision(revision => Math.max(revision, page.snapshotSeq));
@@ -2086,7 +2046,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   };
 
   const pick = (id: string) => navigate(() => {
-    setSingleSegmentId(null); setView('thread'); setSelectedId(id); setDrawer(false);
+    setView('thread'); setSelectedId(id); setDrawer(false);
   });
 
   const openSettings = (path = '') => {
@@ -2544,9 +2504,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             : []),
           { id: 'rename', label: t('actions.rename'), hint: t('app.cmd.rename'), keywords: ['rename', 'name'] },
           { id: 'pin', label: selected.pinned ? t('actions.unpin') : t('actions.pin'), hint: t('app.cmd.pin'), keywords: ['pin'] },
-          ...(threadActions.inChain(selected)
-            ? [{ id: 'chain', label: t('handover.trail.title'), hint: t('app.cmd.chain'), keywords: ['chain', 'trail', 'history', '交接链', '接力'] }]
-            : []),
           { id: 'export', label: t('app.cmd.exportLabel'), hint: t('app.cmd.export'), keywords: ['export', 'copy'] },
           { id: 'archive', label: t('actions.archive'), hint: t('app.cmd.archive'), keywords: ['archive'] },
         ]
@@ -2575,7 +2532,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
     if (id === 'appearance') return openSettings('appearance');
     if (selected && (id === 'rename' || id === 'pin' || id === 'done' || id === 'fork' || id === 'handoff' || id === 'archive')) threadActions.run(id, selected);
     if (selected && id === 'new-beside') return newThread({ beside: selected });
-    if (selected && id === 'chain') return threadActions.chain(selected);
   };
 
   // The hub has its own controls for these; going through the agent would leave them out of sync.
@@ -2850,18 +2806,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   ];
   // The same body in both shapes: the standing panel beside the conversation, and the popover a
   // narrow window still gets. Only the standing one keeps itself open behind its own rows.
-  // The conversations of the handover chain this one is in, the latest first; only a chain of two or more has a group.
-  const overviewChain = selected && latestSegment && !demo ? (() => {
-    const members = handoverGroups(threads).find(group => group.members.some(item => item.id === selected.id))?.members ?? [];
-    if (members.length < 2) return undefined;
-    return { rows: [latestSegment, ...members.filter(item => item.id !== latestSegment.id)], latestId: latestSegment.id, viewingId: inputThread?.id ?? selected.id, onOpen: (id: string) => { setOverviewDetail(d => d && d.section === 'chain' && !compact ? { ...d, threadId: id } : d); pick(id); } };
-  })() : undefined;
   const overviewBody = (close: () => void, persistent: boolean, detail?: OverviewSection) => selected && !isOptimisticThreadId(selected.id) && api && (
     <ThreadOverview key={`${hostId ?? ''}:${selected.id}:${detail ?? 'preview'}`}
       detail={detail} onLoadingChange={setOverviewLoading}
       onViewAll={(section, returnToPreview = true) => setOverviewDetail({ api, threadId: selected.id, section, returnToPreview })}
       api={api} threadId={selected.id} updatedAt={selected.updatedAt} active={selected.status === 'running'}
-      chain={overviewChain}
       team={overviewTeam} agents={agents} plan={topPlan} roots={threadRoots}
       loadFile={loadFile} persistent={persistent}
       onOpenMember={(member) => { setAgentsStart(member ?? null); setAgentsOpen(true); setFiles(null); }}
@@ -3066,7 +3015,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             {!selected && !threadPending && host && hostUp && <div className="topbar-sub">{host.label}</div>}
             <div className="topbar-chips">
               {selected?.coordination?.team && <div className={`topbar-chip team-task-status${['awaiting_confirm', 'needs_attention'].includes(selected.coordination.team.status) ? ' attention' : ''}`}><span className="team-task-name">{selected.coordination.team.name}</span><span> · {t(`teams.${selected.coordination.team.status}`)}</span></div>}
-              {mergedHandover && chainFocus?.index && chainFocus.total && chainFocus.index < chainFocus.total && <div className="topbar-chip topbar-sub topbar-segment">{agentLabel((focusedThread ?? selected!).agent)} · {t('handover.chain.position', chainFocus.index, chainFocus.total)}</div>}
               {busyLine && busyLine.threadId === selected?.id && <div className="topbar-chip topbar-sub topbar-busy">{busyLine.message}</div>}
               {atMember && (
                 <button className="topbar-chip topbar-sub topbar-lead-link" title={t('app.backToLead')} onClick={() => pick(selected!.coordination!.rootId)}>
@@ -3357,38 +3305,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           {selected && eventsLoading ? (
             <ConversationSkeleton />
           ) : selected ? (
-            <MergedHistory
-              key={`${handoverHistoryKey(selected, threads)}:${mergedHandover}`}
-              api={api} thread={selected} chainThreads={threads} merged={mergedHandover} ready={historyReady} agentLabel={agentLabel} latestSignal={latestSignal}
-              laterOf={latestSegment ? entry => laterSegment(entry.thread, latestSegment, threads, entry.part) : undefined}
-              latest={latestSegment ?? undefined}
-              agentIcon={id => agents.find(a => a.id === id)?.icon}
-              onOpenSegment={thread => { if (thread.id !== selected.id) pick(thread.id); }}
-              onFocus={setChainFocus}
+            <ThreadView
+              key={selected.id}
               onOpenFinds={onRouterThread ? () => openDesk(true) : undefined}
-              onBrowseOlder={() => { stickToBottom.current = false; setAtBottom(false); }}
-              canFork={thread => ({ enabled: Boolean(thread.agentSessionId), any: Boolean(capsOf(thread.agent)?.forkAt) })}
-              onSegmentFork={(thread, turn) => threadActions.forkAt(thread, turn)}
-              onSegmentFile={async (thread, raw) => {
-                const ref = fileRef(raw);
-                let file;
-                try {
-                  file = await api.threadText(thread.id, ref.path);
-                } catch (error) {
-                  if (error instanceof ApiError && error.status === 404) {
-                    try {
-                      const listing = await api.threadTree(thread.id, ref.path);
-                      setAgentsOpen(false); setFilesThreadId(thread.id);
-                      setFiles({ path: null, folder: listing.path, seq: ++filesSeq.current });
-                      return;
-                    } catch { /* Not a folder either. */ }
-                  }
-                  throw error;
-                }
-                setAgentsOpen(false); setFilesThreadId(thread.id);
-                setFiles({ path: file.path, line: ref.line, file, seq: ++filesSeq.current });
-              }}
-              onSegmentPreview={(thread, path) => setPreview({ threadId: thread.id, path })}
               historyApi={api ?? undefined}
               onQuote={(quote, turnId, threadId) => {
                 const id = `note-${Date.now()}`;
@@ -3443,7 +3362,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               forkAnyTurn={Boolean(activeCaps?.forkAt)}
               revision={historyRevision}
               onEdit={
-                selected.agentSessionId && activeCaps?.editMessage && !mergedHandover
+                selected.agentSessionId && activeCaps?.editMessage
                   ? async (turnId, edit) => {
                       stickToBottom.current = true;
                       await api.editTurn(selected.id, turnId, edit);
@@ -3528,12 +3447,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           }} />}
         {showcase ? showcase.composer(selectedId) : <>
         {selected?.coordination?.team && selected.coordination.rootId === selected.id && ['awaiting_confirm', 'needs_attention'].includes(selected.coordination.team.status) && <div className="team-task-notice">{selected.coordination.team.status === 'needs_attention' && <span>{selected.coordination.team.error}</span>}{selected.coordination.team.status === 'awaiting_confirm' && <button className="ghost" onClick={() => void api.configureCoordination(selected.id, { action: 'confirm' }).then(value => { setCoordination(value); void refreshThreads(); }).catch(handleError)}>{t('teams.confirm')}</button>}</div>}
-        {voice.state.error ? <div className="voice-reconnect-row"><button className="voice-reconnect" onClick={() => void voice.start()}>{t('voice.reconnect')}</button><VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={voice.dismissError} /></div> : focusedThread ? <HandoverComposer
-          key={focusedThread.id} api={api} thread={focusedThread} mark={<SendTargetMark label={agentLabel(focusedThread.agent)} title={focusedThread.title} icon={agents.find(a => a.id === focusedThread.agent)?.icon} onBack={goLatest} />} hostId={hostId}
-          attachBlocked={capsOf(focusedThread.agent)?.images ? null : t('app.noImages', agentLabel(focusedThread.agent))}
-          onRefresh={() => { void refreshThreads(); }} onError={handleError}
-          note={noteSignal?.draftKey === composerDraftKey ? noteSignal.note : null} onNotesChange={onNotesChange}
-        /> : sessionInUse && selected ? <SessionInUseNotice key={selected.id}
+        {voice.state.error ? <div className="voice-reconnect-row"><button className="voice-reconnect" onClick={() => void voice.start()}>{t('voice.reconnect')}</button><VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={voice.dismissError} /></div> : sessionInUse && selected ? <SessionInUseNotice key={selected.id}
           onRetry={async () => { await api.retryThread(selected.id); await refreshThreads(); }}
           onFork={!selected.archivedAt ? () => threadActions.forkSubchat(selected) : undefined}
           onError={handleError}
@@ -3544,12 +3458,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           running={voice.state.active ? false : running}
           disabled={modeBusy}
           sendDisabled={!selected && ((!draftCwd && !draftScratch) || modelPreferences.status !== 'ready')}
-          placeholder={voice.state.active ? t('app.placeholder.continue') : onRouterThread && !running ? t('pet.threadPlaceholder') : demo ? t('app.placeholder.demo') : workMode === 'plan' && !running ? t('composerMenu.planOn') : writing && !running ? t('writing.placeholder') : selected ? (running ? t('sideChat.queuePlaceholder') : aimedAtEarlier ? t('handover.chain.continueShort') : t('app.placeholder.continue')) : draftScratch ? t('app.placeholder.scratch') : t('app.placeholder.startIn', folderName(beside?.worktree ? beside.project : draftCwd))}
+          placeholder={voice.state.active ? t('app.placeholder.continue') : onRouterThread && !running ? t('pet.threadPlaceholder') : demo ? t('app.placeholder.demo') : workMode === 'plan' && !running ? t('composerMenu.planOn') : writing && !running ? t('writing.placeholder') : selected ? (running ? t('sideChat.queuePlaceholder') : t('app.placeholder.continue')) : draftScratch ? t('app.placeholder.scratch') : t('app.placeholder.startIn', folderName(beside?.worktree ? beside.project : draftCwd))}
           onSend={voice.state.active ? async (text, images, _mentions, videos = []) => {
             try { await voice.appendText(text, images.map(img => ({ data: img.data, mimeType: img.mimeType })), await Promise.all(videos.map(async video => (await api.uploadVideo(selectedId!, video.file)).id))); }
             catch (error) { handleError(error); throw error; }
           } : send}
-          referenceSource={!demo && !voice.state.active ? { api, cwd: activeCwd, threadId: selected?.id, sourceId: selected?.handover?.sourceId ?? beside?.threadId } : undefined}
+          referenceSource={!demo && !voice.state.active ? { api, cwd: activeCwd, threadId: selected?.id, sourceId: selected?.forkedFrom ?? selected?.handover?.sourceId ?? beside?.threadId } : undefined}
           reference={messageReference?.scope === composerScope ? messageReference : null}
           onReferenceConsumed={id => setMessageReference(current => current?.value.id === id ? null : current)}
           mentionOptions={collaborationOptions}
@@ -3575,7 +3489,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
             onOpenHabits={path => void openFileLink(path).catch(handleError)} />}
           planMode={!draftTeam && activeCaps?.workModes?.includes('plan') ? { active: workMode === 'plan', disabled: running || modeBusy, onChange: active => void changeWorkMode(active ? 'plan' : 'execute') } : undefined}
           left={draftTeam ? undefined : left}
-          marker={aimedAtEarlier && selected && inputThread?.id === selected.id ? <SendTargetMark label={agentLabel(selected.agent)} title={selected.title} icon={agents.find(a => a.id === selected.agent)?.icon} onBack={goLatest} /> : undefined}
           right={draftTeam ? undefined : right}
           composerActions={(canVoice || canVoiceDraft) && !voice.state.active && (
             <button
@@ -3614,7 +3527,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         />}
         </>}
         {/* Guided demos replace the composer, but use the same approval and question sheets. */}
-        {!focusedThread && waitingOn && selected && (!showcase || waitingOn.target.kind !== 'hub-plan') && (
+        {waitingOn && selected && (!showcase || waitingOn.target.kind !== 'hub-plan') && (
           <ActionSheet
             key={waitingOn.target.item.key}
             target={waitingOn.target}
@@ -3837,8 +3750,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           const startEl = startNode instanceof Element ? startNode : startNode?.parentElement ?? null;
           const targetEl = startEl?.closest<HTMLElement>('[data-note-target]');
           const targetDraftKey = targetEl?.dataset.noteTarget || (file && filesDraftKey) || composerDraftKey;
-          const receiver = targetEl ? (targetEl.dataset.noteThread || undefined) : (file && filesThreadId) || inputThread?.id || selectedId;
-          // Messages go to the chain's latest conversation; a passage from another one says where it is.
+          const receiver = targetEl ? (targetEl.dataset.noteThread || undefined) : (file && filesThreadId) || selectedId;
+          // A passage quoted from another conversation says where it came from.
           const source = noteSource(range, receiver);
           setNoteSignal({ draftKey: targetDraftKey, note: { id, quote, comment, nonce: Date.now(), ...(file ? { file } : {}), ...(source ? { source } : {}) } });
           if (file) setFilesNotePulse((v) => v + 1);

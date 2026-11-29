@@ -167,27 +167,16 @@ export class PersonalService {
       }
       const hasTurns = this.store.listTurns(thread.id).length > 0;
       const desiredPermission = assistantPermissionMode(adapter);
-      let successorId: string;
-      let successorModel: string | null;
-      if (hasTurns) {
-        const successor = await this.manager.createHandoverThread(thread.id, agent, model, 'continue', undefined, false, false);
-        await this.manager.updateThread(successor.id, {
-          title: '助手',
-          ...(desiredPermission ? { permissionMode: desiredPermission } : {}),
-        });
-        successorId = successor.id;
-        successorModel = successor.model ?? null;
-      } else {
-        const fresh = await this.manager.createThread({
-          agent,
-          cwd: thread.cwd,
-          title: '助手',
-          permissionMode: desiredPermission,
-          ...(model ? { model } : {}),
-        });
-        successorId = fresh.id;
-        successorModel = fresh.model ?? null;
-      }
+      const fresh = await this.manager.createThread({
+        agent,
+        cwd: thread.cwd,
+        title: '助手',
+        permissionMode: desiredPermission,
+        ...(model ? { model } : {}),
+        ...(hasTurns ? { forkedFrom: thread.id } : {}),
+      });
+      const successorId = fresh.id;
+      const successorModel = fresh.model ?? null;
       this.router.adopt(successorId, hasTurns ? thread.id : null);
       this.putSettings({ agent, model: successorModel });
       return { threadId: successorId, settings: this.settings() };

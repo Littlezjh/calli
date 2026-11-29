@@ -1,4 +1,8 @@
-# 自动接力与手动交接
+# 自动接力与手动交接（已归档 — 2026-11-28 下线）
+
+> **状态：已废弃。** 旧版多段交接链（`handover-mode.ts`、`MergedHistory`、`segmentGate`、`HandoverTrail`、`HandoverComposer`、`handback` 交回老对话、侧栏链折叠与合并分页）已全部移除，统一由「话题内分叉（`docs/fork-design.md`）」与「套餐耗尽自动分叉 / 原地额度恢复（`docs/auto-handover.md`）」替代。已有历史链会在数据库打开时自动一次性幂等迁移进 `fork_group` / `forked_from`。
+
+---
 
 交接关系保存在 hub 数据库的线程 `handover` 中，使用 `mode: continue | branch`。不改 agent 的原生会话或配置，不迁移旧数据。
 

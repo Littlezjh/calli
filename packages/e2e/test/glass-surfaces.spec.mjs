@@ -156,19 +156,18 @@ test('focusing the composer keeps its glass edge, and floating buttons share the
   }
 });
 
-test('the phone edges wash only where text scrolls out, and the read-only handover note is a small glass chip', { timeout: 90000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'calli-glass-chain-'));
-  const daemon = await startDaemon({ CALLI_AGENTS_JSON: JSON.stringify({ agents: ['first', 'next'].map((id, i) => ({ id, adapter: 'claude', label: `Agent ${i + 1}`, command: ['fake-claude'], env: { CLAUDE_CONFIG_DIR: join(dir, id), FAKE_SESSION_ROOT: join(dir, id) } })) }) });
+test('the phone edges wash only where text scrolls out inside a thread', { timeout: 90000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'calli-glass-thread-'));
+  const daemon = await startDaemon({ CALLI_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'first', adapter: 'claude', label: 'Agent 1', command: ['fake-claude'], env: { CLAUDE_CONFIG_DIR: join(dir, 'first'), FAKE_SESSION_ROOT: join(dir, 'first') } }] }) });
   const browser = await launchBrowser();
   try {
     const post = async (path, body) => { const response = await api(daemon, path, { method: 'POST', body: JSON.stringify(body) }); if (!response.ok) assert.fail(await response.text()); return response.json(); };
-    const source = await post('/api/threads', { agent: 'first', cwd: daemon.workdir, title: '玻璃边缘交接' });
+    const source = await post('/api/threads', { agent: 'first', cwd: daemon.workdir, title: '玻璃边缘会话' });
     await post(`/api/threads/${source.id}/turns`, { text: '先说一句' });
     for (let attempt = 0; ; attempt++) {
       if ((await (await api(daemon, `/api/threads/${source.id}`)).json()).status === 'idle') break;
       assert.ok(attempt < 100, 'the fixture answer finishes'); await new Promise(resolve => setTimeout(resolve, 100));
     }
-    await post(`/api/threads/${source.id}/handover-thread`, { agent: 'next', mode: 'continue' });
     const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     const page = await context.newPage(); page.setDefaultTimeout(10000);
     const cdp = await context.newCDPSession(page);
@@ -176,7 +175,7 @@ test('the phone edges wash only where text scrolls out, and the read-only handov
     await openUi(page, daemon);
     await page.addStyleTag({ content: '*,*::before,*::after{transition:none!important;animation:none!important}' });
     await page.getByRole('button', { name: '打开线程列表', exact: true }).click();
-    await page.locator('.handover-group > .thread-row .thread-item').click();
+    await page.locator('.sidebar .thread-item', { hasText: '玻璃边缘会话' }).click();
     await page.locator('.composer-box').waitFor();
     const edges = () => page.evaluate(() => {
       const px = value => Number.parseFloat(value);

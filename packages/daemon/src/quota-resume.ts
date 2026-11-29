@@ -102,11 +102,11 @@ export class QuotaResume {
   /** The person's click on the exhausted turn's card, or a park while the global setting is on. */
   async arm(id: string, origin: 'user' | 'global' = 'user'): Promise<ResumeView> {
     const parked = this.parkedCheck(id);
-    const watches = this.watches();
-    const existing = watches[id];
     // The quota windows first; the error's own promise of a reset time second — a gateway the hub
     // cannot poll still says when its window reopens, in the very message that closed the thread.
     const resetsAt = await this.resetHint(parked.agent, parked.model) ?? quotaResetFrom(parked.message);
+    const watches = this.watches();
+    const existing = watches[id];
     watches[id] = {
       agent: parked.agent,
       failedTurn: parked.failedTurn,

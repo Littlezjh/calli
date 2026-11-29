@@ -227,7 +227,7 @@ test('Lark HTTP channel uses the Router queue and scoped CLI to create sourced p
     const replay = await (await h.request(`/api/threads/${first.threadId}/history`)).json();
     assert.deepEqual(replay.events.filter((e: StoredEvent) => e.type === 'turn.started').map((e: StoredEvent) => e.data.displayText ?? e.data.text), shown);
     assert.deepEqual(replay.events.filter((e: StoredEvent) => e.type === 'turn.started').map((e: StoredEvent) => e.data.channel), [undefined, { kind: 'lark', count: 4 }]);
-    const handover = await h.manager.handoverSummary(first.threadId, null);
+    const handover = await h.manager.handoverSummary(first.threadId);
     assert.ok('summary' in handover); assert.match(handover.summary, /飞书 · 4 条新信号/);
     assert.doesNotMatch(handover.summary, /<calli-personal-router>|<calli-lark-signals>|"source":|"senderRole":/);
   } finally { await original.dispose(); await h.close(); }
@@ -255,7 +255,7 @@ test('Lark origin survives immediate dispatch, failed-turn retries and handover 
     assert.equal(retried.data.text, failed.data.text);
     assert.ok(h.store.listTodos().some(todo => todo.source?.ref === source.ref), 'the retried agent still receives and processes the source');
 
-    const next = await h.manager.executeAutoHandover(threadId, { agent: 'pi', model: 'fake/loose' }, '# 接手\n继续整理信号。', failed.turnId!);
+    const next = await h.manager.executeAutoFork(threadId, { agent: 'pi', model: 'fake/loose' }, failed.turnId!);
     const continued = h.store.listEventsOfType(next.id, 'turn.started')[0];
     assert.deepEqual(continued.data.channel, failed.data.channel);
     assert.ok(String(continued.data.text).includes(JSON.stringify(source)));
@@ -296,16 +296,15 @@ test('Router hides protocol context on replay, retries, handover and withdrawn q
     const retried = h.store.listEventsOfType(threadId, 'turn.started').at(-1)!;
     assert.notEqual(retried.turnId, failed.turnId);
     assert.equal(retried.data.displayText ?? retried.data.text, 'router-fixture-fail');
-    const handover = await h.manager.handoverSummary(threadId, null, { carryFailed: true });
+    const handover = await h.manager.handoverSummary(threadId, { carryFailed: true });
     assert.ok('summary' in handover); assert.match(handover.summary, /router-fixture-fail/);
     assert.doesNotMatch(handover.summary, /<calli-personal-router>|<calli-personal-profile>|"source":/);
     const history = h.store.history.handoverPage(threadId);
     assert.doesNotMatch(history.turns.map(turn => turn.question).join('\n'), /calli-personal-router|calli-personal-profile|hidden-source/);
-    const next = await h.manager.executeAutoHandover(threadId, { agent: 'pi', model: 'fake/loose' }, handover.summary, failed.turnId!);
+    const next = await h.manager.executeAutoFork(threadId, { agent: 'pi', model: 'fake/loose' }, failed.turnId!);
     const nextStart = h.store.listEventsOfType(next.id, 'turn.started')[0];
     assert.match(String(nextStart.data.text), /<calli-personal-profile>/);
     assert.doesNotMatch(String(nextStart.data.displayText), /<calli-personal-profile>/);
-    assert.doesNotMatch(JSON.stringify(h.store.history.handoverInfo(next.id, true)), /calli-personal-profile/);
   } finally { await h.close(); }
 });
 
@@ -759,7 +758,7 @@ test('switching her agent is instant, starts no eager handover turn, and deliver
     const successor = h.store.getThread(switched.threadId)!;
     assert.equal(successor.agent, 'pi2');
     assert.equal(successor.title, '助手');
-    assert.equal(successor.handover?.sourceId, first.threadId, 'handover link keeps the earlier talk one tap away');
+    assert.equal(successor.forkedFrom, first.threadId, 'forkedFrom keeps the earlier talk one tap away');
     assert.equal(h.store.listEventsOfType(switched.threadId, 'turn.started').length, 0, 'switching starts no eager handover turn');
     assert.equal(switched.settings.agent, 'pi2'); assert.equal(switched.settings.model, successor.model ?? null);
     assert.equal(h.router.status().threadId, switched.threadId, 'she adopts the successor immediately');

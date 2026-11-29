@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -145,8 +146,16 @@ test('grouped fork keeps same cwd, supports optional firstMessage and forkTag, a
     assert.equal(askedText(rawPrompt), '主线继续');
     assert.equal(h.store.getThread(root.id)!.preview, '主线继续');
 
-    // 7. Handover inside a fork inherits forkGroup & forkTag; family stays readable
-    const handed = await h.manager.takeOver(forkB.id, 'pi-b', undefined, '继续写代码');
+    // 7. Continuing from a fork inherits forkGroup & forkTag; family stays readable
+    const handed = await h.manager.forkThread(forkB.id, {
+      agent: 'pi-b',
+      grouped: true,
+      lightweight: true,
+      continueFromSource: true,
+      forkKind: 'handoff',
+      forkTag: forkB.forkTag,
+      firstMessage: '继续写代码',
+    });
     await h.idle(handed.id);
     assert.equal(handed.forkGroup, root.id);
     assert.equal(handed.forkTag, '写代码');
@@ -326,6 +335,68 @@ test('lightweight fork supports switching Agent/Model, injects 0-token Arm 2 anc
     const promoted = await promoteRes.json();
     assert.equal(promoted.forkGroup, null);
     assert.equal(promoted.forkKind, null);
+  } finally {
+    await h.close();
+  }
+});
+
+test('rejected model or forkTag validation with worktree leaves zero orphan git worktree, branch, or SQLite thread', async () => {
+  const h = await setup();
+  try {
+    const repo = join(h.dir, 'repo');
+    mkdirSync(repo, { recursive: true });
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+    git('init', '-q', '-b', 'main');
+    git('config', 'user.email', 'test@example.com');
+    git('config', 'user.name', 'Test');
+    git('config', 'commit.gpgsign', 'false');
+    writeFileSync(join(repo, 'README.md'), 'hello\n');
+    git('add', 'README.md');
+    git('commit', '-qm', 'initial');
+
+    const root = await h.manager.createThread({ agent: 'pi-a', cwd: repo, title: 'Worktree 校验主线' });
+    const worktreesBefore = git('worktree', 'list', '--porcelain');
+    const branchesBefore = git('branch', '--list');
+    const threadsBefore = h.manager.listThreads().length;
+
+    const badModel = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      worktree: true,
+      model: 'stale/removed-model',
+    });
+    assert.equal(badModel.status, 400);
+    assert.equal(git('worktree', 'list', '--porcelain'), worktreesBefore);
+    assert.equal(git('branch', '--list'), branchesBefore);
+    assert.equal(h.manager.listThreads().length, threadsBefore);
+
+    const badTag = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      worktree: true,
+      forkTag: 'x'.repeat(41),
+    });
+    assert.equal(badTag.status, 400);
+    assert.equal(git('worktree', 'list', '--porcelain'), worktreesBefore);
+    assert.equal(git('branch', '--list'), branchesBefore);
+    assert.equal(h.manager.listThreads().length, threadsBefore);
+
+    const okRes = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      worktree: true,
+      model: 'fake/plain',
+    });
+    assert.equal(okRes.status, 201);
+    const created = await okRes.json();
+    assert.equal(created.model, 'fake/plain');
+    assert.ok(created.worktree?.root && existsSync(created.worktree.root));
+    assert.ok(created.worktree?.branch);
+    const worktreeCount = git('worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length;
+    const branchCount = git('branch', '--list').trim().split('\n').filter(Boolean).length;
+    assert.equal(worktreeCount, 2, 'main checkout plus exactly one linked worktree');
+    assert.equal(branchCount, 2, 'main branch plus exactly one linked fork branch');
+    assert.equal(h.manager.listThreads().length, threadsBefore + 1);
   } finally {
     await h.close();
   }
