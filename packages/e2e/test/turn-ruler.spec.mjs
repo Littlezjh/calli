@@ -144,3 +144,50 @@ test('side panel hides cramped turn ruler and keeps menus and permission popover
     } finally { await context.close(); }
   } finally { await browser?.close(); await daemon.stop(); }
 });
+
+test('switching threads replaces the turn ruler cleanly without stacking previous rulers', async () => {
+  const daemon = await startDaemon();
+  let browser;
+  try {
+    const specs = [
+      { title: '长线程 55 轮', count: 55, visible: 48 },
+      { title: '中线程 9 轮', count: 9, visible: 9 },
+      { title: '短线程 4 轮', count: 4, visible: 4 },
+    ];
+    const threads = [];
+    for (const s of specs) {
+      threads.push(await (await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: daemon.workdir, title: s.title }) })).json());
+    }
+    const db = new DatabaseSync(join(daemon.dataDir, 'hub.db'));
+    const insert = db.prepare('INSERT INTO events VALUES (?, ?, ?, ?, ?, ?)');
+    for (let idx = 0; idx < specs.length; idx++) {
+      const id = threads[idx].id;
+      let seq = Number(db.prepare('SELECT MAX(seq) AS n FROM events WHERE thread_id=?').get(id).n ?? 0);
+      for (let i = 1; i <= specs[idx].count; i++) {
+        for (const [type, data] of [['turn.started', { text: `问题 ${i}` }], ['message.delta', { text: `回答 ${i}` }], ['turn.done', {}]]) {
+          insert.run(id, ++seq, `turn-${idx}-${i}`, type, new Date().toISOString(), JSON.stringify(data));
+        }
+      }
+    }
+    db.close();
+
+    browser = await launchBrowser();
+    const context = await browser.newContext({ viewport: { width: 1600, height: 900 }, colorScheme: 'light' });
+    try {
+      const page = await context.newPage();
+      await openUi(page, daemon);
+      for (const s of [...specs, specs[0]]) {
+        await page.locator('.thread-item', { hasText: s.title }).click();
+        await page.waitForFunction((expected) => document.querySelectorAll('.turn-ruler .tick').length === expected, s.visible);
+        const state = await page.evaluate(() => ({
+          rulers: document.querySelectorAll('.turn-ruler').length,
+          ticks: document.querySelectorAll('.turn-ruler .tick').length,
+          actives: document.querySelectorAll('.turn-ruler .tick.active').length,
+        }));
+        assert.equal(state.rulers, 1, `${s.title}: expected exactly 1 .turn-ruler, got ${state.rulers}`);
+        assert.equal(state.ticks, s.visible, `${s.title}: expected ${s.visible} ticks, got ${state.ticks}`);
+        assert.ok(state.actives <= 1, `${s.title}: expected at most 1 active tick, got ${state.actives}`);
+      }
+    } finally { await context.close(); }
+  } finally { await browser?.close(); await daemon.stop(); }
+});

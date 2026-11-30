@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { join } from 'node:path';
 import { startDaemon, launchBrowser, openUi, api } from '../harness.mjs';
 
 test('sidebar done fold sits as a same-row glass pill beside settings and opens an upward popover', { timeout: 90000 }, async () => {
@@ -51,6 +53,62 @@ test('sidebar done fold sits as a same-row glass pill beside settings and opens 
       await pop.locator('.thread-item', { hasText: '已归档历史任务' }).click();
       assert.equal(await pop.count(), 0, 'selecting a done thread closes popover');
       assert.deepEqual(errors, []);
+      await context.close();
+    }
+  } finally {
+    await browser.close();
+    await daemon.stop();
+  }
+});
+
+test('scrolled agent stack chips stay behind the floating done pill on desktop and phone', { timeout: 90000 }, async () => {
+  const daemon = await startDaemon();
+  const browser = await launchBrowser();
+  try {
+    const threads = [];
+    for (let i = 0; i < 20; i++) {
+      threads.push(await (await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'agy', cwd: daemon.workdir, title: `列表话题 ${i + 1}` }) })).json());
+    }
+    const finished = await (await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'agy', cwd: daemon.workdir, title: '已完成归档' }) })).json();
+    await api(daemon, `/api/threads/${finished.id}`, { method: 'PATCH', body: JSON.stringify({ done: true }) });
+
+    const db = new DatabaseSync(join(daemon.dataDir, 'hub.db'));
+    db.prepare('UPDATE threads SET forked_from = ?, fork_group = ?, fork_kind = ? WHERE id = ?').run(threads[4].id, threads[4].id, 'fork', threads[5].id);
+    db.close();
+
+    for (const mobile of [false, true]) for (const theme of ['light', 'dark']) {
+      const context = await browser.newContext({ viewport: mobile ? { width: 390, height: 844 } : { width: 1280, height: 820 }, isMobile: mobile, hasTouch: mobile, colorScheme: theme });
+      const page = await context.newPage(); page.setDefaultTimeout(10000);
+      await openUi(page, daemon);
+      if (mobile) await page.getByRole('button', { name: '打开线程列表', exact: true }).click();
+
+      await page.locator('.sidebar-float .done-fold-pill').waitFor();
+      await page.locator('.stack-chip').first().waitFor();
+
+      const hit = await page.evaluate(async () => {
+        const scroll = document.querySelector('.sidebar-scroll');
+        const pill = document.querySelector('.sidebar-float .done-fold-pill');
+        const chip = document.querySelector('.stack-chip');
+        const pillRect = pill.getBoundingClientRect();
+        const chipRect0 = chip.getBoundingClientRect();
+        scroll.scrollTop += (chipRect0.top + chipRect0.height / 2) - (pillRect.top + pillRect.height / 2);
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const chipRect = chip.getBoundingClientRect();
+        const cx = chipRect.left + chipRect.width / 2;
+        const cy = chipRect.top + chipRect.height / 2;
+        const top = document.elementFromPoint(cx, cy);
+        return {
+          overlapsVertically: chipRect.top < pillRect.bottom && chipRect.bottom > pillRect.top,
+          topInsideFloat: Boolean(top?.closest('.sidebar-float')),
+          topInsidePill: Boolean(top?.closest('.done-fold-pill')),
+          topInsideChip: Boolean(top?.closest('.stack-chip')),
+          topClass: top?.className || top?.tagName || '',
+        };
+      });
+      assert.equal(hit.overlapsVertically, true, `chip should align vertically with floating bar (${mobile ? 'phone' : 'desktop'}/${theme})`);
+      assert.equal(hit.topInsideFloat, true, `floating sidebar bar must paint above scrolled stack-chip, got ${hit.topClass}`);
+      if (!mobile) assert.equal(hit.topInsidePill, true, `desktop done pill must paint above scrolled stack-chip, got ${hit.topClass}`);
+      assert.equal(hit.topInsideChip, false, `stack-chip must not paint on top of floating sidebar bar`);
       await context.close();
     }
   } finally {

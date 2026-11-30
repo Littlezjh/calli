@@ -4413,6 +4413,7 @@ input.picker-search {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+  isolation: isolate;
   padding: 4px 10px calc(84px + var(--safe-bottom));
   -webkit-overflow-scrolling: touch;
   scrollbar-width: thin;
@@ -10466,7 +10467,7 @@ div.file-card:hover { background: var(--surface); }
 .handover-toggle > svg { margin-left: auto; flex: none; }
 /* A team or chain folded: overlapping agent marks instead of a count, the words in the label.
    Each mark sits on a chip of its own backdrop so the one behind is cut away cleanly. */
-.stack-line { display: flex; align-items: center; flex: none; }
+.stack-line { display: flex; align-items: center; flex: none; isolation: isolate; }
 .stack-chip { display: inline-flex; align-items: center; justify-content: center; flex: none; width: 17px; height: 17px; border-radius: 50%; background: var(--sidebar); color: var(--muted); }
 .handover-group.open .stack-chip { background: var(--surface-2); }
 .stack-chip + .stack-chip { margin-left: -5px; }
@@ -10480,7 +10481,7 @@ div.file-card:hover { background: var(--surface); }
 .handover-member.active { background: var(--active); }
 .handover-member .dot { flex: none; }
 .dot.idle { background: var(--border-strong); }
-.handover-member .agent-mark { flex: none; }
+.handover-member :is(.agent-mark, .agent-tag) { flex: none; }
 .handover-member-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--muted); }
 .handover-member.active .handover-member-name { color: var(--text); }
 .handover-member-role { flex: none; font-size: 11px; color: var(--faint); }
