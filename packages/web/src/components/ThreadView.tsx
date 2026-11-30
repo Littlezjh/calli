@@ -49,6 +49,7 @@ import {
   stepStatusLabel,
   workHasFollowingOutput,
   workSections,
+  mergeWorkEntries,
   type ApprovalOption,
   type CoordinationNote,
   type DeliveredState,
@@ -1595,7 +1596,7 @@ function WorkGroup({ item, roots, thoughtLive = !item.done }: { item: Extract<It
   const local = useMemo(() => liveWorkFromEvents(item), [item]);
   const loaded = useMemo(() => resource.value ? buildTimeline(hydrateWork(resource.value.events, item.liveEvents ?? [], resource.value.version)).items.find((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work') : undefined, [resource.value, item.liveEvents]);
   const count = item.count ?? item.steps.length;
-  const entries = loaded?.entries ?? local?.entries ?? item.entries;
+  const entries = loaded ? mergeWorkEntries(loaded.entries, item.entries) : (local?.entries ?? item.entries);
   const sections = workSections(entries);
   const activeSteps = running ? entries.flatMap((e) => (e.kind === 'step' && stepActive(e.step) ? [e.step] : [])) : [];
   const activeTitle = activeSteps.length ? (stepCommand(activeSteps[0]) || activeSteps[0].title || t('step.running')) : '';
