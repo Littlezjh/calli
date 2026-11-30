@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useState } from 'react';
-import type { AgentInfo, Api, ModelOption, Thread } from '../api';
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent } from 'react';
+import type { AgentInfo, Api, ModelOption, OutgoingImage, Thread } from '../api';
+import { MAX_IMAGES, prepareImage, type PreparedImage } from '../images';
 import { DialogSurface } from './Dialog';
+import { Lightbox } from './Lightbox';
 import { Popover } from './Popover';
-import { AgentPicker, modelName } from './Pickers';
-import { AgentMark, IconArrowRight, IconCheck, IconChevron } from './icons';
+import { AgentPicker, imagesBlocked, imagesNote, modelName } from './Pickers';
+import { AgentMark, IconArrowRight, IconCheck, IconChevron, IconClose, IconImage } from './icons';
 import { t } from '../i18n';
 import './fork-subchat.css';
 
@@ -11,10 +13,20 @@ export interface ForkChoice {
   agent: string;
   model: string | null;
   firstMessage: string;
+  images: OutgoingImage[];
   worktree: boolean;
   lightweight: boolean;
   continueFromSource: boolean;
   forkKind: 'fork' | 'handoff';
+}
+
+function clipboardFiles(data: DataTransfer | null | undefined): File[] {
+  if (!data) return [];
+  if (data.files?.length) return [...data.files];
+  return [...(data.items ?? [])]
+    .filter((item) => item.kind === 'file')
+    .map((item) => item.getAsFile())
+    .filter((file): file is File => Boolean(file));
 }
 
 interface Props {
@@ -58,12 +70,38 @@ export function ForkSubchatDialog({
   const [modelError, setModelError] = useState('');
   const [model, setModel] = useState<string | null>(thread.model ?? null);
   const [firstMessage, setFirstMessage] = useState('');
+  const [images, setImages] = useState<PreparedImage[]>([]);
+  const [preparing, setPreparing] = useState(0);
+  const [imageError, setImageError] = useState('');
+  const [dragOver, setDragOver] = useState(false);
+  const [preview, setPreview] = useState<PreparedImage | null>(null);
   const [worktree, setWorktree] = useState(false);
 
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const mountedRef = useRef(true);
+  const imagesRef = useRef<PreparedImage[]>([]);
+  imagesRef.current = images;
+  const preparingRef = useRef(0);
+  preparingRef.current = preparing;
+
   const trimmedMsg = firstMessage.trim();
-  const hasMessage = trimmedMsg.length > 0;
+  const hasContent = trimmedMsg.length > 0 || images.length > 0;
   const activeAgent = selectableAgents.find((a) => a.id === agent);
   const hasModelCatalog = activeAgent?.capabilities.modelCatalog !== false;
+  const attachBlocked = activeAgent && !activeAgent.capabilities.images
+    ? t('app.noImages', activeAgent.label)
+    : imagesBlocked(models ?? [], model);
+  const attachNote = imagesNote(models ?? [], model);
+  const submitDisabled = preparing > 0 || Boolean(images.length && attachBlocked);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      imagesRef.current.forEach((img) => URL.revokeObjectURL(img.previewUrl));
+    };
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -91,16 +129,88 @@ export function ForkSubchatDialog({
   const pickAgent = (next: string) => {
     setAgent(next);
     setModel(next === thread.agent ? (thread.model ?? null) : null);
+    setImageError('');
+  };
+
+  const addFiles = async (files: File[]) => {
+    if (!files.length) return;
+    setImageError('');
+    if (attachBlocked) {
+      setImageError(attachBlocked);
+      return;
+    }
+    const room = MAX_IMAGES - imagesRef.current.length - preparingRef.current;
+    if (room <= 0) {
+      setImageError(t('composer.maxImages', MAX_IMAGES));
+      return;
+    }
+    if (files.length > room) setImageError(t('composer.maxImagesDropped', MAX_IMAGES));
+    const picked = files.slice(0, room);
+    setPreparing((n) => n + picked.length);
+    const results = await Promise.allSettled(picked.map(prepareImage));
+    if (!mountedRef.current) {
+      for (const r of results) if (r.status === 'fulfilled') URL.revokeObjectURL(r.value.previewUrl);
+      return;
+    }
+    setPreparing((n) => n - picked.length);
+    const ready = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
+    const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (failed) setImageError(failed.reason instanceof Error ? failed.reason.message : t('composer.imageFailed'));
+    if (ready.length) setImages((prev) => [...prev, ...ready]);
+    textareaRef.current?.focus();
+  };
+
+  const addFilesRef = useRef(addFiles);
+  addFilesRef.current = addFiles;
+
+  // Catch Cmd/Ctrl+V even right after the dialog opens (before the user clicks inside the textarea).
+  useEffect(() => {
+    if (preview) return;
+    const onDocPaste = (e: ClipboardEvent) => {
+      if (e.defaultPrevented) return;
+      const files = clipboardFiles(e.clipboardData);
+      if (!files.length) return;
+      e.preventDefault();
+      void addFilesRef.current(files);
+    };
+    document.addEventListener('paste', onDocPaste);
+    return () => document.removeEventListener('paste', onDocPaste);
+  }, [preview]);
+
+  const removeImage = (id: string) => {
+    setImages((prev) => {
+      const target = prev.find((img) => img.id === id);
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((img) => img.id !== id);
+    });
+    setImageError('');
+  };
+
+  const onComposerPaste = (e: ReactClipboardEvent<HTMLDivElement>) => {
+    const files = clipboardFiles(e.clipboardData);
+    if (!files.length) return;
+    e.preventDefault();
+    void addFiles(files);
+  };
+
+  const hasFiles = (e: ReactDragEvent) => [...e.dataTransfer.types].includes('Files');
+  const onDrop = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    setDragOver(false);
+    void addFiles([...e.dataTransfer.files]);
   };
 
   const submit = () => {
+    if (submitDisabled) return;
     onConfirm({
       agent: isHandoff ? agent : thread.agent,
       model: hasModelCatalog ? model : null,
       firstMessage: trimmedMsg,
+      images: images.map(({ data, mimeType }) => ({ data, mimeType })),
       worktree: worktreeAvailable && worktree,
       lightweight: isHandoff,
-      continueFromSource: isHandoff && !hasMessage,
+      continueFromSource: isHandoff && !hasContent,
       forkKind: isHandoff ? 'handoff' : 'fork',
     });
   };
@@ -112,11 +222,13 @@ export function ForkSubchatDialog({
       : model ?? t('auto.modelDefault');
 
   const titleLabel = isHandoff ? t('actions.handoffContinue') : t('sidebar.fork');
-  const primaryLabel = hasMessage
+  const primaryLabel = hasContent
     ? (isHandoff ? t('actions.handoffAndSend') : t('actions.forkAndSend'))
     : (isHandoff ? t('actions.handoffContinue') : t('actions.forkConfirm'));
+  const activeImageError = (images.length > 0 && attachBlocked) ? attachBlocked : imageError;
 
   return (
+    <>
     <DialogSurface className="fork-subchat-dialog" labelledBy="fork-card-title" onClose={onCancel}>
       <div className="fork-card-head">
         <h2 id="fork-card-title" className="dialog-title">
@@ -125,10 +237,51 @@ export function ForkSubchatDialog({
       </div>
 
       <div className="fork-card-body">
-        <div className="fork-composer">
+        <div
+          className={`fork-composer${dragOver ? ' drag-over' : ''}`}
+          onPaste={onComposerPaste}
+          onDragOver={(e) => {
+            if (!hasFiles(e)) return;
+            e.preventDefault();
+            setDragOver(true);
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false);
+          }}
+          onDrop={onDrop}
+        >
+          {(images.length > 0 || preparing > 0) && (
+            <div className="attachments" aria-label={t('composer.attachments')}>
+              {images.map((img) => (
+                <div key={img.id} className="attachment">
+                  <button
+                    type="button"
+                    className="attachment-view"
+                    aria-label={t('preview.label', img.name)}
+                    title={t('files.preview')}
+                    onClick={() => setPreview(img)}
+                  >
+                    <img src={img.previewUrl} alt={img.name} />
+                  </button>
+                  <button
+                    type="button"
+                    className="attachment-remove"
+                    aria-label={t('composer.remove', img.name)}
+                    onClick={() => removeImage(img.id)}
+                  >
+                    <IconClose size={12} />
+                  </button>
+                </div>
+              ))}
+              {Array.from({ length: preparing }, (_, i) => (
+                <div key={`p-${i}`} className="attachment pending" aria-label={t('composer.processing')} />
+              ))}
+            </div>
+          )}
           <label className="fork-composer-field">
             <span className="sr-only">{t('actions.forkFirstMessageLabel')}</span>
             <textarea
+              ref={textareaRef}
               rows={2}
               value={firstMessage}
               placeholder={isHandoff ? t('actions.forkPlaceholder') : t('actions.forkFullPlaceholder')}
@@ -172,6 +325,7 @@ export function ForkSubchatDialog({
                         aria-checked={model === null}
                         onClick={() => {
                           setModel(null);
+                          setImageError('');
                           close();
                         }}
                       >
@@ -191,6 +345,7 @@ export function ForkSubchatDialog({
                             aria-checked={model === m.id}
                             onClick={() => {
                               setModel(m.id);
+                              setImageError('');
                               close();
                             }}
                           >
@@ -211,8 +366,36 @@ export function ForkSubchatDialog({
                 </Popover>
               </>
             )}
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/*"
+              multiple
+              hidden
+              onChange={(e) => {
+                const list = [...(e.target.files ?? [])];
+                e.target.value = '';
+                if (list.length) void addFiles(list);
+              }}
+            />
+            <button
+              type="button"
+              className="fork-attach-btn"
+              aria-label={t('actions.forkAddImage')}
+              title={attachBlocked ?? t('actions.forkAddImage')}
+              disabled={Boolean(attachBlocked) || images.length + preparing >= MAX_IMAGES}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <IconImage size={16} />
+            </button>
           </div>
         </div>
+
+        {activeImageError ? (
+          <p className="panel-error fork-image-note" role="alert">{activeImageError}</p>
+        ) : images.length > 0 && attachNote ? (
+          <p className="fork-image-hint" role="status">{attachNote}</p>
+        ) : null}
 
         {worktreeAvailable && (
           <label className="fork-check-row">
@@ -227,11 +410,13 @@ export function ForkSubchatDialog({
         <button type="button" className="ghost" onClick={onCancel}>
           {t('common.cancel')}
         </button>
-        <button type="button" className="primary" onClick={submit}>
+        <button type="button" className="primary" disabled={submitDisabled} onClick={submit}>
           {primaryLabel}
           <IconArrowRight size={14} />
         </button>
       </div>
     </DialogSurface>
+    {preview && <Lightbox url={preview.previewUrl} name={preview.name} onClose={() => setPreview(null)} />}
+    </>
   );
 }

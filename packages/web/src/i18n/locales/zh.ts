@@ -112,6 +112,7 @@ export const zh = {
   'actions.forkFullUnsupported': '当前 Agent 不支持复制完整历史',
   'actions.forkTagLabel': '用途标签（可选）',
   'actions.forkFirstMessageLabel': '第一句（可选）',
+  'actions.forkAddImage': '添加图片',
   'actions.editForkTag': '修改用途标签',
   'actions.editForkTagTitle': '修改用途标签',
   'sidebar.parallel': (n: number) => `并行 ${n}`,

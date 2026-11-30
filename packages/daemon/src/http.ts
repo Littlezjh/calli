@@ -1622,7 +1622,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'POST' && sub === 'fork') {
         // An empty body copies the whole thread; `turnId` names the turn the copy ends with;
         // `lightweight: true` opens a fresh session on any agent/model with a 0-token progress anchor.
-        const body = await readJson(req);
+        const body = await readJson(req, MAX_TURN_BODY);
         return sendJson(
           res,
           201,
@@ -1637,6 +1637,7 @@ export function createHttpServer(deps: HttpDeps): Server {
             ...(body?.forkKind === 'fork' || body?.forkKind === 'handoff' || body?.forkKind === 'ask' ? { forkKind: body.forkKind } : {}),
             ...(typeof body?.forkTag === 'string' ? { forkTag: body.forkTag } : {}),
             ...(typeof body?.firstMessage === 'string' ? { firstMessage: body.firstMessage } : {}),
+            ...(Array.isArray(body?.images) && body.images.length ? { images: body.images } : {}),
           }),
         );
       }

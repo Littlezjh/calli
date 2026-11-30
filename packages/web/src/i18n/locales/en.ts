@@ -112,6 +112,7 @@ export const en: Messages = {
   'actions.forkFullUnsupported': 'Full history copy is unavailable for this agent',
   'actions.forkTagLabel': 'Purpose tag (optional)',
   'actions.forkFirstMessageLabel': 'First message (optional)',
+  'actions.forkAddImage': 'Add image',
   'actions.editForkTag': 'Edit purpose tag',
   'actions.editForkTagTitle': 'Edit purpose tag',
   'sidebar.parallel': (n: number) => `Parallel ${n}`,

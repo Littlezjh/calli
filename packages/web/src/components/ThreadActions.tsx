@@ -515,7 +515,7 @@ export function useThreadActions(deps: Deps) {
           mode={mode}
           worktreeAvailable={worktreeAvailable}
           worktreeBranch={worktreeBranch}
-          onConfirm={({ agent, model, firstMessage, worktree, lightweight, continueFromSource, forkKind }) => {
+          onConfirm={({ agent, model, firstMessage, images, worktree, lightweight, continueFromSource, forkKind }) => {
             close();
             onBusy({ threadId: thread.id, message: worktree ? t('actions.forkingWorktree') : t('actions.forking') });
             void api
@@ -528,6 +528,7 @@ export function useThreadActions(deps: Deps) {
                 continueFromSource,
                 forkKind,
                 firstMessage: firstMessage || undefined,
+                images: images.length ? images : undefined,
               })
               .then((copy) => onThreadOpen(copy))
               .catch((e) => onError(e))

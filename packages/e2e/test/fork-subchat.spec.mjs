@@ -252,3 +252,80 @@ test('handoff works while running, fork is disabled in menu, and quick done / sw
     await api(daemon, `/api/threads/${runningThread.id}/cancel`, { method: 'POST' }).catch(() => undefined);
   }
 });
+
+test('handoff dialog supports pasting and picking images, blocks text-only models, and sends image-only handoffs', async () => {
+  const PNG_1X1_B64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=';
+  const root = await (await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: daemon.workdir, title: '接力贴图主线' }) })).json();
+  await api(daemon, `/api/threads/${root.id}/turns`, { method: 'POST', body: JSON.stringify({ text: '主线先分析截图上下文' }) });
+  await waitTurnDone(root.id, 1);
+
+  await openUi(page, daemon);
+  await page.locator('.sidebar-inner').getByText('接力贴图主线').first().click();
+  await page.getByText('hi there 主线先分析截图上下文').waitFor({ timeout: 10_000 });
+
+  await page.locator('.topbar-more').click();
+  await page.getByRole('menuitem', { name: '接力继续', exact: true }).click();
+  const card = page.locator('.fork-subchat-dialog');
+  await card.waitFor();
+
+  // Wait for pi models to load so image-capability checks reflect the catalog.
+  await card.locator('.fork-composer-model').click();
+  await page.locator('.pop-panel .pop-item', { hasText: 'Plain' }).waitFor({ timeout: 5_000 });
+  await page.keyboard.press('Escape');
+
+  // Paste an image immediately into the dialog (without clicking textarea first).
+  await card.evaluate((el, b64) => {
+    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    const file = new File([bytes], 'pasted.png', { type: 'image/png' });
+    const dt = new DataTransfer();
+    dt.items.add(file);
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  }, PNG_1X1_B64);
+
+  await card.locator('.fork-composer .attachments .attachment img').first().waitFor({ timeout: 5_000 });
+  await card.getByRole('button', { name: '接力并发送' }).waitFor({ timeout: 5_000 });
+
+  // Switching to text-only model Plain blocks sending images and surfaces the same warning as Composer.
+  await card.locator('.fork-composer-model').click();
+  await page.locator('.pop-panel .pop-item', { hasText: 'Plain' }).click();
+  const alert = card.locator('.fork-image-note[role="alert"]');
+  await alert.waitFor({ timeout: 5_000 });
+  assert.match(await alert.innerText(), /Plain/);
+  assert.equal(await card.getByRole('button', { name: '接力并发送' }).isDisabled(), true);
+  assert.equal(await card.locator('.fork-attach-btn').isDisabled(), true);
+
+  // Switching back to default model clears the warning and re-enables sending.
+  await card.locator('.fork-composer-model').click();
+  await page.locator('.pop-panel .pop-item', { hasText: '默认' }).click();
+  assert.equal(await card.locator('.fork-image-note[role="alert"]').count(), 0);
+  assert.equal(await card.getByRole('button', { name: '接力并发送' }).isDisabled(), false);
+
+  // Removing the pasted image returns the button to plain "接力继续".
+  await card.locator('.fork-composer .attachment-remove').first().click();
+  assert.equal(await card.locator('.fork-composer .attachment').count(), 0);
+  await card.getByRole('button', { name: '接力继续' }).waitFor({ timeout: 5_000 });
+
+  // Pick an image via file input with empty textarea (image-only handoff) and send.
+  await card.locator('input[type="file"]').setInputFiles({
+    name: 'picked.png',
+    mimeType: 'image/png',
+    buffer: Buffer.from(PNG_1X1_B64, 'base64'),
+  });
+  await card.locator('.fork-composer .attachments .attachment img').first().waitFor({ timeout: 5_000 });
+  const sendBtn = card.getByRole('button', { name: '接力并发送' });
+  await sendBtn.waitFor({ timeout: 5_000 });
+  await sendBtn.click();
+  await card.waitFor({ state: 'detached', timeout: 10_000 });
+
+  await page.locator('.topbar-title', { hasText: '接力贴图主线（继续）' }).waitFor({ timeout: 10_000 });
+  await page.locator('.row.user .sent-images img').first().waitFor({ timeout: 10_000 });
+  assert.equal(await page.locator('.row.user').filter({ hasText: '<calli-fork-anchor>' }).count(), 0);
+
+  const created = (await (await api(daemon, '/api/threads')).json()).find((t) => t.title === '接力贴图主线（继续）');
+  assert.ok(created, 'image-only handoff thread exists');
+  await waitTurnDone(created.id, 1);
+  const events = await (await api(daemon, `/api/threads/${created.id}/events`)).json();
+  const start = events.find((e) => e.type === 'turn.started');
+  assert.equal(start?.data?.images?.length, 1);
+  assert.match(String(start?.data?.text ?? ''), /<calli-fork-anchor>/);
+});

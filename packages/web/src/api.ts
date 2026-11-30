@@ -1894,6 +1894,7 @@ export class Api {
       forkKind?: 'fork' | 'handoff' | 'ask' | null;
       forkTag?: string | null;
       firstMessage?: string;
+      images?: OutgoingImage[];
     } = {},
   ): Promise<Thread> {
     const body = {
@@ -1907,6 +1908,7 @@ export class Api {
       ...(opts.forkKind ? { forkKind: opts.forkKind } : {}),
       ...(typeof opts.forkTag === 'string' && opts.forkTag.trim() ? { forkTag: opts.forkTag.trim() } : {}),
       ...(typeof opts.firstMessage === 'string' && opts.firstMessage.trim() ? { firstMessage: opts.firstMessage.trim() } : {}),
+      ...(opts.images?.length ? { images: opts.images } : {}),
     };
     return this.request('POST', `/api/threads/${threadId}/fork`, Object.keys(body).length ? body : undefined);
   }
