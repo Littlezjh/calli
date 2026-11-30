@@ -1,12 +1,12 @@
 import brandIcon from '../assets/calli.svg';
-import { Fragment, useEffect, useRef, useState, type MouseEvent, type ReactNode, type TouchEvent } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode, type TouchEvent } from 'react';
 import type { ExternalSession, HostInfo, SearchHit, Section, Thread } from '../api';
 import type { AgentMarkInfo } from '../thread-cache';
 import { clockLabel } from '../timeline';
 import { useInTitlebar, useLongPress, useStoredFlag, useStoredSet } from '../hooks';
 import { attentionCount, threadMark, waitingLabel, type ThreadMark } from '../notices';
 import { folderName } from '../paths';
-import { buildActivity, buildMerged, buildSidebar, externalThreadRow, markTerms, navOverflow, projectDir, SEARCH_MIN, snoozed, snoozeTimeLabel, taggedAgents, withExternalSessions, type ForkSubchatItem, type HostSource } from '../sidebar';
+import { buildActivity, buildMerged, buildSidebar, externalThreadRow, locateThreadInSidebar, markTerms, navOverflow, projectDir, SEARCH_MIN, snoozed, snoozeTimeLabel, taggedAgents, withExternalSessions, type ForkSubchatItem, type HostSource } from '../sidebar';
 import { timeAgo } from '../sessions';
 import { deliveredPreview } from '../timeline';
 import { HostSwitcher } from './Hosts';
@@ -326,6 +326,9 @@ export function Sidebar({
   // Finished work opens as a floating glass drawer anchored above the bottom pill — starts closed
   // on arrival so it never obscures the list, and closes on Escape or outside click.
   const [doneOpen, setDoneOpen] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const doneRowsRef = useRef<HTMLDivElement>(null);
+  const pendingRevealRef = useRef<{ threadId: string; inDone: boolean } | null>(null);
   const donePopoverRef = useRef<HTMLDivElement>(null);
   const donePillRef = useRef<HTMLButtonElement>(null);
   useEffect(() => {
@@ -364,6 +367,39 @@ export function Sidebar({
   // While searching, everything is expanded so matches are never hidden inside a closed group.
   const isOpen = (key: string) => Boolean(search.trim()) || !collapsed.has(key);
 
+  // Leaving activity view reveals the currently viewed thread in its project/section group, like Codex.
+  const toggleActivity = () => {
+    const next = !byActivity;
+    if (!next && !mergedModel && selectedId) {
+      const loc = locateThreadInSidebar(model, selectedId, members, forks);
+      if (loc) {
+        if (loc.groupKey && collapsed.has(loc.groupKey)) toggle(loc.groupKey);
+        if (loc.parallelParentId && teamOpen.get(loc.parallelParentId) === false) {
+          setTeamOpen((old) => new Map(old).set(loc.parallelParentId!, true));
+        }
+        if (loc.inDone) setDoneOpen(true);
+        pendingRevealRef.current = { threadId: selectedId, inDone: loc.inDone };
+      }
+    }
+    setByActivity(next);
+  };
+
+  useLayoutEffect(() => {
+    const pending = pendingRevealRef.current;
+    if (!pending || byActivity) return;
+    pendingRevealRef.current = null;
+    const container = pending.inDone ? doneRowsRef.current : scrollRef.current;
+    if (!container) return;
+    const target = [...container.querySelectorAll<HTMLElement>('[data-thread-id]')].find(
+      (el) => el.dataset.threadId === pending.threadId,
+    );
+    if (!target) return;
+    const cRect = container.getBoundingClientRect();
+    const tRect = target.getBoundingClientRect();
+    const top = container.scrollTop + (tRect.top - cRect.top) - (cRect.height - tRect.height) / 2;
+    container.scrollTop = Math.max(0, Math.min(container.scrollHeight - container.clientHeight, top));
+  }, [byActivity, doneOpen, collapsed, teamOpen]);
+
   const MARK_LABELS = { waiting: t('notices.unknown.label'), running: t('status.running'), error: t('status.error'), unread: t('sidebar.unread'), draft: t('sidebar.draft') } as const;
   const hasDraft = (threadId: string, onHost: string | null = hostId) => Boolean(draftKeys?.has(onHost ? `host:${onHost}:${threadId}` : threadId));
   const agentById = new Map((agents ?? []).map((a) => [a.id, a]));
@@ -395,6 +431,7 @@ export function Sidebar({
     return (
     <div
       key={thread.id}
+      data-thread-id={thread.id}
       className={`thread-row${thread.id === selectedId ? ' active' : ''}${mark === 'unread' || mark === 'waiting' ? ' attention' : ''}${activeSwipe ? ' swiping' : ''}`}
       onContextMenu={(e) => {
         e.preventDefault();
@@ -616,6 +653,7 @@ export function Sidebar({
           : f.title;
         return <button
           key={f.id}
+          data-thread-id={f.id}
           className={`handover-member${f.id === selectedId ? ' active' : ''}${f.doneAt ? ' is-done' : ''}`}
           aria-current={f.id === selectedId ? 'true' : undefined}
           title={[kindLabel, agent?.label ?? f.agent, f.forkTag, f.title].filter(Boolean).join(' · ')}
@@ -633,6 +671,7 @@ export function Sidebar({
         const mark = threadMark(m, m.id === selectedId, hasDraft(m.id));
         return <button
           key={m.id}
+          data-thread-id={m.id}
           className={`handover-member${m.id === selectedId ? ' active' : ''}`}
           aria-current={m.id === selectedId ? 'true' : undefined}
           title={m.title}
@@ -890,7 +929,7 @@ export function Sidebar({
                 aria-label={t('sidebar.byActivity')}
                 aria-pressed={byActivity}
                 title={byActivity ? t('sidebar.byProject') : wanted > 0 ? t('sidebar.byActivityCount', wanted) : t('sidebar.byActivity')}
-                onClick={() => setByActivity(!byActivity)}
+                onClick={toggleActivity}
               >
                 <IconBell size={compact ? 20 : 16} />
               </button>
@@ -903,7 +942,7 @@ export function Sidebar({
       </div>
 
       {notice}
-      <div className="sidebar-scroll">
+      <div ref={scrollRef} className="sidebar-scroll">
         {onHost && !search.trim() && <HostSwitcher hosts={hosts} current={hostId} onPick={onHost} all={Boolean(mergedModel)} onAll={onAll} />}
         {down && <p className="group-empty top">{t('sidebar.hostDown')}</p>}
         {!down && !search.trim() && (
@@ -1022,7 +1061,7 @@ export function Sidebar({
               <IconClose size={14} />
             </button>
           </div>
-          <div className="done-fold-rows" onClick={(e) => { if ((e.target as Element).closest('.thread-item')) setDoneOpen(false); }}>
+          <div ref={doneRowsRef} className="done-fold-rows" onClick={(e) => { if ((e.target as Element).closest('.thread-item')) setDoneOpen(false); }}>
             {doneListNav}
           </div>
         </div>
