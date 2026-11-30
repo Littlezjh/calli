@@ -887,7 +887,7 @@ export class TaskLedger {
       const rawTitle = (tip?.title && tip.title !== 'New thread' ? tip.title : view.title)
         .replace(/(?:（接手）)+$/gu, '')
         .trim();
-      if (!rawTitle || /^(?:🏓|.*PingPong|.*Pong reply test|LESSONS 每晚复盘)/iu.test(rawTitle)) continue;
+      if (!rawTitle || /^(?:🏓|.*PingPong|.*Pong reply test|(?:\d{2}-\d{2}\s+)?LESSONS 每晚复盘)/iu.test(rawTitle)) continue;
 
       const rawSummary = (view.pendingRequests[0]?.title ?? tip?.report?.note ?? view.reason)
         .replace(/^\[进度\]\s*(?:需要你|待验收|进行中|等外部)\s*[：:]\s*/u, '')

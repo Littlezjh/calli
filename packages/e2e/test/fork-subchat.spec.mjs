@@ -80,8 +80,8 @@ test('Scheme A: flat Fork & Handoff menu, reply-footer (...) handoff, 12px topic
   await page.locator('.markdown').filter({ hasText: '子话题讨论' }).last().waitFor({ timeout: 10_000 });
   assert.equal(await page.locator('.row.user').count(), 1, 'no root turns replayed');
   assert.equal(await page.locator('.row.user').filter({ hasText: '<calli-fork-anchor>' }).count(), 0);
-  await page.locator('.sidebar-inner .handover-member .fork-kind-ico[aria-label="接力继续"]').first().waitFor({ timeout: 10_000 });
-  await page.locator('.sidebar-inner .handover-member', { hasText: '子话题讨论' }).locator('.agent-mark').first().waitFor({ timeout: 5_000 });
+  await page.locator('.sidebar-inner .handover-member .handover-member-badge .fork-kind-ico[aria-label="接力继续"]').first().waitFor({ timeout: 10_000 });
+  await page.locator('.sidebar-inner .handover-member', { hasText: '子话题讨论' }).locator('.handover-member-badge .agent-mark').first().waitFor({ timeout: 5_000 });
 
   // Reopen from root via topbar ... -> 接力继续, switch Agent to agy, and click "接力继续".
   await page.locator('.sidebar-inner').getByText('主线重构').first().click();
