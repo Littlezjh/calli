@@ -7,6 +7,7 @@ import { loadHost, saveHost } from './hosts';
 import { localeTag } from './i18n';
 import './styles.css';
 import './liquid-glass.css';
+import 'katex/dist/katex.min.css';
 import './markdown-html.css';
 import './components/sent-images.css';
 

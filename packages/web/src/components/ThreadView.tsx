@@ -11,7 +11,8 @@ import { Children, createContext, Fragment, isValidElement, memo, useCallback, u
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { threadLinkIndex, threadMentions, trimAutolinkJunk, type ThreadLinkIndex } from '../markdown-links';
-import { MARKDOWN_REHYPE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
+import { MARKDOWN_REHYPE_PLUGINS, MARKDOWN_SANITIZE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
+import { remarkCalliMath } from '../markdown-math';
 import { placeImages, stripPaths } from '../image-places';
 import { highlightLanguage, languageName } from '../code-language';
 import { enlargeMermaidDiagram, renderMermaidDiagram } from '../mermaid';
@@ -1183,7 +1184,7 @@ function BreakableCode({ children, ...props }: ComponentProps<'code'>) {
 }
 
 const MARKDOWN_COMPONENTS = { pre: CodeBlock, img: MarkdownImage, a: MarkdownLink, div: MarkdownDiv, code: BreakableCode };
-const MARKDOWN_PLUGINS = [remarkGfm, trimAutolinkJunk, preserveNonHtmlTags];
+const MARKDOWN_PLUGINS = [remarkGfm, remarkCalliMath, trimAutolinkJunk, preserveNonHtmlTags];
 const QUOTE_REMARK_PLUGINS = [remarkGfm, preserveNonHtmlTags];
 
 /**
@@ -1193,7 +1194,7 @@ const QUOTE_REMARK_PLUGINS = [remarkGfm, preserveNonHtmlTags];
 function quoteHtml(text: string, pointer?: string): string {
   const box = document.createElement('div');
   const root = createRoot(box);
-  flushSync(() => root.render(<Markdown remarkPlugins={QUOTE_REMARK_PLUGINS} rehypePlugins={MARKDOWN_REHYPE_PLUGINS}>{text.trim()}</Markdown>));
+  flushSync(() => root.render(<Markdown remarkPlugins={QUOTE_REMARK_PLUGINS} rehypePlugins={MARKDOWN_SANITIZE_PLUGINS}>{text.trim()}</Markdown>));
   const html = box.innerHTML;
   root.unmount();
   const heading = document.createElement('p');
