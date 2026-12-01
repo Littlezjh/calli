@@ -148,3 +148,32 @@ test('mobile touch: optimistic new-thread send, IME blur without compositionend 
 
   await context.close();
 });
+
+test('mobile touch: plain tap on send from a brand-new thread never triggers stop ghost click across draftKey change', async () => {
+  const context = await browser.newContext({
+    viewport: { width: 390, height: 844 },
+    isMobile: true,
+    hasTouch: true,
+  });
+  const page = await context.newPage();
+  const deletes = [];
+  const cancels = [];
+  page.on('request', req => {
+    if (req.method() === 'DELETE' && req.url().includes('/api/threads/')) deletes.push(req.url());
+    if (req.method() === 'POST' && req.url().endsWith('/cancel')) cancels.push(req.url());
+  });
+  await openUi(page, daemon);
+
+  const textarea = page.locator('.composer-box textarea');
+  await textarea.tap();
+  await textarea.fill('手机端直接点击新建发送');
+  await page.locator('.composer .send-btn:not(.stop)').tap();
+
+  await page.locator('.row.user', { hasText: '手机端直接点击新建发送' }).waitFor({ timeout: 2_000 });
+  await page.locator('.row.assistant .markdown').first().waitFor({ timeout: 15_000 });
+  assert.equal(deletes.length, 0, 'ghost click must not cancel and delete the brand-new thread');
+  assert.equal(cancels.length, 0, 'ghost click must not cancel the running first turn');
+  assert.equal(await page.locator('.empty').count(), 0);
+
+  await context.close();
+});

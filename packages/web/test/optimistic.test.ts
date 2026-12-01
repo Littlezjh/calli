@@ -294,3 +294,96 @@ test('createThreadFeed applies earlier response that finishes first while still 
   assert.deepEqual(received, [['a'], ['a', 'b'], ['a', 'b', 'c']]);
   feed.dispose();
 });
+
+test('runOptimisticMainSend migrates and rolls back cleanly even when createThread settles before React renders setSelectedId', async () => {
+  // Simulate React async rendering: setSelectedId queues a state update without updating shownThread.current synchronously.
+  const baseArgs = (api: Parameters<typeof runOptimisticMainSend>[0]['api']) => {
+    let threads: Thread[] = [];
+    let selectedId: string | null = null;
+    const shownThread = { current: null as string | null };
+    const optimistic = makeController();
+    const pendingCreations = { current: new Map<string, PendingThreadCreation>() };
+    return {
+      get threads() { return threads; },
+      get selectedId() { return selectedId; },
+      shownThread,
+      args: {
+        api,
+        selectedId: null,
+        selected: null,
+        running: false,
+        events: [],
+        draftTeam: null,
+        draftAgent: 'agy',
+        draftCwd: '/proj',
+        draftScratch: false,
+        draftPermission: 'auto_edit',
+        draftWorkMode: 'execute' as const,
+        draftModel: null,
+        draftEffort: null,
+        draftSpeed: null,
+        draftSectionId: null,
+        draftWorktree: false,
+        draftWriting: null,
+        hasWorktreeOffer: false,
+        draftCollaboration: false,
+        collaborationDirectories: [],
+        startingDefaults: {},
+        memberPermission: 'full_access',
+        text: 'Fast local create',
+        images: [],
+        isNewThread: true,
+        videos: [],
+        references: [],
+        teamAttachmentsError: 'no attachments',
+        consumeDraftWarmup: () => undefined,
+        setThreads: (updater: Thread[] | ((prev: Thread[]) => Thread[])) => {
+          threads = typeof updater === 'function' ? updater(threads) : updater;
+        },
+        setSelectedId: (id: string | null) => { selectedId = id; },
+        setView: () => undefined,
+        setDraftWriting: () => undefined,
+        setDraftSectionId: () => undefined,
+        setDraftWorktree: () => undefined,
+        setDraftTeam: () => undefined,
+        pinnedThreadIds: { current: new Set<string>() },
+        shownThread,
+        stickToBottom: { current: false },
+        optimistic,
+        pendingCreations,
+        refreshThreads: () => undefined,
+      },
+    };
+  };
+
+  // Fast success: createThread resolves in a microtask before any React render updates shownThread.current.
+  const fastSuccess = baseArgs({
+    demo: false,
+    createThread: async () => createOptimisticThread({ id: 'fast-real-1', agent: 'agy', cwd: '/proj', title: 'New thread', permissionMode: 'auto_edit' }),
+    setWriting: async () => { throw new Error('unused'); },
+    dispatchTeam: async () => { throw new Error('unused'); },
+    startTurn: async () => ({ turnId: 'turn-fast-1' }),
+    uploadVideo: async () => { throw new Error('unused'); },
+    deleteThread: async () => undefined,
+  });
+  await runOptimisticMainSend(fastSuccess.args);
+  assert.equal(fastSuccess.selectedId, 'fast-real-1');
+  assert.equal(fastSuccess.shownThread.current, 'fast-real-1');
+  assert.equal(fastSuccess.threads.length, 1);
+  assert.equal(fastSuccess.threads[0].id, 'fast-real-1');
+
+  // Fast failure: createThread rejects in a microtask before any React render updates shownThread.current.
+  const fastFail = baseArgs({
+    demo: false,
+    createThread: async () => { throw new Error('bad request'); },
+    setWriting: async () => { throw new Error('unused'); },
+    dispatchTeam: async () => { throw new Error('unused'); },
+    startTurn: async () => ({ turnId: 'unused' }),
+    uploadVideo: async () => { throw new Error('unused'); },
+    deleteThread: async () => undefined,
+  });
+  await assert.rejects(() => runOptimisticMainSend(fastFail.args), /bad request/);
+  assert.equal(fastFail.selectedId, null);
+  assert.equal(fastFail.shownThread.current, null);
+  assert.deepEqual(fastFail.threads, []);
+});
