@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { AgentInfo, Api, AdvanceSettings, HandoverSettings, HandoverTarget, ModelOption, Thread } from '../api';
+import type { AgentInfo, Api, AdvanceSettings, HandoverSettings, HandoverTarget, ModelOption, SuperagentSettings, Thread } from '../api';
 import { t } from '../i18n';
 import { SettingsSection, usePageDraft } from './PageNavigation';
 import { Popover } from './Popover';
@@ -92,6 +92,7 @@ export function HandoverSettingsDialog({ api, agents, onClose: _onClose }: { api
   const [value, setValue] = useState<HandoverSettings | null>(null);
   // Auto-advance is its own setting with its own line here; it saves on toggle, not with the button.
   const [advance, setAdvance] = useState<AdvanceSettings | null>(null);
+  const [superagent, setSuperagent] = useState<SuperagentSettings | null>(null);
   const [advanceBusy, setAdvanceBusy] = useState(false);
   const [advanceError, setAdvanceError] = useState('');
   const [error, setError] = useState('');
@@ -104,7 +105,10 @@ export function HandoverSettingsDialog({ api, agents, onClose: _onClose }: { api
   const load = () => {
     setError('');
     void api.handoverSettings().then(next => { setValue(next); setSaved(JSON.stringify(next)); }).catch(e => setError(String(e)));
-    void api.advanceSettings().then(setAdvance).catch(() => setAdvance(null));
+    void Promise.all([
+      api.advanceSettings().catch(() => null),
+      api.demo ? Promise.resolve(null) : api.superagentSettings().catch(() => null),
+    ]).then(([adv, sup]) => { setAdvance(adv); setSuperagent(sup); });
   };
   useEffect(load, [api]);
   const setOrder = (id: string, list: HandoverTarget[]) => setValue(v => v && ({ ...v, orders: { ...v.orders, [id]: list } }));
@@ -129,11 +133,11 @@ export function HandoverSettingsDialog({ api, agents, onClose: _onClose }: { api
       <div className="auto-setting-line"><span>{t('auto.resume')}</span><button aria-label={t('auto.resume')} className="auto-toggle" role="switch" aria-checked={value.resume === true} onClick={() => setValue({ ...value, resume: value.resume !== true })}>{t(value.resume === true ? 'auto.on' : 'auto.off')}</button></div>
       <p className="auto-setting-hint">{t('auto.resumeHint')}</p>
       {advance && <>
-        <div className="auto-setting-line"><span>{t('auto.advance')}</span><button aria-label={t('auto.advance')} className="auto-toggle" role="switch" aria-checked={advance.enabled} disabled={advanceBusy} onClick={() => {
+        <div className="auto-setting-line"><span>{t('auto.advance')}</span><button aria-label={t('auto.advance')} className="auto-toggle" role="switch" aria-checked={advance.enabled || superagent?.enabled === true} disabled={advanceBusy || superagent?.enabled === true} onClick={() => {
           setAdvanceBusy(true); setAdvanceError('');
           void api.saveAdvanceSettings({ enabled: !advance.enabled }).then(next => { setAdvance(next); }).catch(e => setAdvanceError(String(e))).finally(() => setAdvanceBusy(false));
-        }}>{t(advance.enabled ? 'auto.on' : 'auto.off')}</button></div>
-        <p className="auto-setting-hint">{advanceError ? <span role="alert" className="panel-error">{advanceError}</span> : t('auto.advanceHint')}</p>
+        }}>{t(advance.enabled || superagent?.enabled === true ? 'auto.on' : 'auto.off')}</button></div>
+        <p className="auto-setting-hint">{advanceError ? <span role="alert" className="panel-error">{advanceError}</span> : t(superagent?.enabled ? 'auto.advanceViaFollowUp' : 'auto.advanceHint')}</p>
       </>}
       <div className="auto-orders">{agents.map(agent => {
         const order = value.orders[agent.id];

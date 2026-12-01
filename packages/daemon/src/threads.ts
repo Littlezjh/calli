@@ -10,7 +10,7 @@ import { PersonalService } from './personal.js';
 import { AutoHandover, type AutoHandoverView, type HandoverTarget, type SettledOutcome } from './auto-handover.js';
 import { QuotaResume, type ResumeView } from './quota-resume.js';
 import { AutoRetry, type RetryView } from './auto-retry.js';
-import { AutoAdvance, type AdvanceView } from './auto-advance.js';
+import { AutoAdvance, type AdvanceState, type AdvanceView } from './auto-advance.js';
 import { transientError } from './proactive-advance.js';
 import type { VoiceTransport } from './voice-sessions.js';
 import { VoiceConversation } from './voice-conversation.js';
@@ -141,6 +141,8 @@ export type ThreadView = Omit<ThreadRecord, 'worktree' | 'writing'> & {
   autoRetry?: RetryView | null;
   /** The daemon advancing this thread by itself (an external wait, an unfinished turn); null when nothing is pending. */
   advance?: AdvanceView | null;
+  /** Effective auto follow-up / advance switch for this thread (global or per-thread override). */
+  followUp?: AdvanceState;
   /** `doing`, on a member: its latest task while it works, the opening of its answer once it has returned. */
   coordination?: { retired?: boolean; rootId: string; children: number; paused: boolean; doing?: string; team?: { name: string; status: import('./teams.js').TaskStatus; role: string; error?: string } };
   /** Working in the hub's scratch area: a thread that is in no project. */
@@ -1701,7 +1703,7 @@ export class ThreadManager {
     } : null;
     const failed = thread.status === 'error' ? this.store.lastTurnFailure(thread.id) : null;
     const failure = failed ? { code: failed.code, message: failed.message.slice(0, 500), at: failed.at } : null;
-    return { ...thread, failure, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, autoRetry: this.autoRetry.view(thread.id), advance: this.autoAdvance.view(thread.id), worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id) };
+    return { ...thread, failure, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, autoRetry: this.autoRetry.view(thread.id), advance: this.autoAdvance.view(thread.id), followUp: this.autoAdvance.state(thread.id), worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id) };
   }
 
   /**
@@ -3219,7 +3221,11 @@ export class ThreadManager {
     const { stored, images } = this.attachments.save(threadId, rawImages);
     const personalHuman = this.personal.router.status().threadId === threadId && input.fromUser === true
       && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation;
-    const context = personalHuman && !slashCommand ? await this.personal.router.context(threadId) : null;
+    const personalWorker = this.personal.router.status().threadId === threadId
+      && input.channel?.kind === 'worker' && this.personal.supervision.settings().enabled;
+    const context = (personalHuman || personalWorker) && !slashCommand
+      ? await this.personal.router.context(threadId, { includeCalendar: personalHuman })
+      : null;
     const suffix = context?.suffix && !text.includes('<calli-personal-router>') ? context.suffix : '';
     const promptText = (context?.text ?? '') + text + suffix + this.attachments.videoNote(threadId, storedVideos);
     // Internal callers may attach protocol context. Only the person's words (or a channel

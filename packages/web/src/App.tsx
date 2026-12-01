@@ -1891,7 +1891,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const autotitleExt = extensions?.find((e) => e.manifest.id === 'autotitle');
   const boardExt = extensions?.find((e) => e.manifest.id === 'board');
   const threadActions = useThreadActions({
-    api,
+    api, routerThreadId,
     autotitle: Boolean(autotitleExt?.source === 'builtin' && autotitleExt.installed && autotitleExt.enabled),
     board: Boolean(boardExt?.source === 'builtin' && boardExt.installed && boardExt.enabled),
     agents,

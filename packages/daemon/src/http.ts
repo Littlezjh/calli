@@ -88,6 +88,7 @@ const GLOBAL_EVENT_TYPES = new Set([
   'input.request',
   'input.resolved',
   'todo.updated',
+  'handover.updated',
   'agent.modelsChanged',
   // An account's plan usage moved: what the agent said while answering, or a probe.
   'quota.updated',

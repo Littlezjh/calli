@@ -10,7 +10,10 @@ import { PiRpcAdapter } from '../src/adapters/pi.js';
 import { ClaudeAcpAdapter } from '../src/adapters/claude.js';
 import type { AgentAdapter } from '../src/adapters/types.js';
 import { AttachmentStore } from '../src/attachments.js';
+import { borrowingServer } from '../src/borrowing-server.js';
+import { BorrowingService } from '../src/borrowing.js';
 import { createHttpServer, listenPrivate } from '../src/http.js';
+import { contextEntries } from '../src/personal-context.js';
 import { personalServer } from '../src/personal.js';
 import { PushService } from '../src/push.js';
 import { Store } from '../src/store.js';
@@ -52,6 +55,10 @@ async function setup() {
   manager.personal.socket = join(dir, 'personal.sock');
   const personalSock = personalServer(manager.personal);
   await listenPrivate(personalSock, manager.personal.socket);
+  const borrowing = new BorrowingService(store, manager, adapters, dir, join(dir, 'tools.sock'));
+  const tools = borrowingServer(borrowing);
+  await listenPrivate(tools, borrowing.socket);
+  manager.borrowing = borrowing;
 
   const push = new PushService(store, manager, {
     executable: resolve('test/fixtures/fake-lark-cli.mjs'),
@@ -87,6 +94,8 @@ async function setup() {
       reports.stop();
       push.dispose();
       await manager.shutdown();
+      await borrowing.dispose();
+      await new Promise<void>(r => tools.close(() => r()));
       await new Promise<void>(r => server.close(() => r()));
       await new Promise<void>(r => personalSock.close(() => r()));
       store.close();
@@ -427,6 +436,98 @@ test('superagent triage filters superseded/casual/stale noise, caps at top 5 by 
     const afterTriage = await (await h.api('/api/personal/superagent/triage')).json();
     assert.ok(!afterTriage.items.some((x: { id: string }) => x.id === urgentMatter.id), 'shelved item leaves triage immediately');
     assert.equal(h.manager.personal.ledger.snapshot().totalOpen, beforeOpen, 'full unfinished ledger stays intact');
+  } finally {
+    await h.close();
+  }
+});
+
+test('auto follow-up covers direct unarchived sessions, forwards native approvals & [进度] endings to main chat with live context, and honors per-thread opt-out', async () => {
+  const h = await setup();
+  try {
+    h.push.putSettings({ enabled: true });
+    await h.api('/api/personal/superagent/settings', 'PUT', { enabled: true, notifyMergeMs: 0 });
+    const { threadId: routerId } = await h.manager.personal.router.say({ text: '开始自动跟进' });
+    await wait(() => h.manager.personal.router.status().status === 'idle');
+
+    // 1. Direct user session is automatically covered by activeGrant (within safe bounds) without manual per-matter grant.
+    const direct = await h.manager.createThread({ agent: 'pi', cwd: h.repo, title: '直接开的排查会话' });
+    await h.manager.startTurn(direct.id, { text: 'fixture-progress [进度] 需要你：请确认是否走方案 A', fromUser: true });
+    await wait(() => h.store.getThread(direct.id)?.status === 'idle');
+
+    const matter = h.manager.personal.ledger.linkedTodos(direct.id)[0]!;
+    assert.ok(matter, 'direct session auto-captured into ledger');
+    assert.ok(h.manager.personal.supervision.activeGrant(matter.id), 'auto follow-up covers active unarchived direct session');
+
+    // Direct session's `[进度] 需要你` reaches the main chat with incremental <calli-context> (and stays non-human origin).
+    await wait(() => h.store.listEventsOfType(routerId, 'turn.started').some(ev => (ev.data.channel as { kind?: string } | undefined)?.kind === 'worker'));
+    const reportTurn = h.store.listEventsOfType(routerId, 'turn.started').find(ev => (ev.data.channel as { kind?: string } | undefined)?.kind === 'worker')!;
+    assert.match(String(reportTurn.data.text), /^<calli-context>\n/);
+    assert.match(String(reportTurn.data.text), /<calli-worker-report>/);
+    assert.match(String(reportTurn.data.text), /请确认是否走方案 A/);
+    assert.equal(reportTurn.data.personalOrigin, undefined, 'worker report turn never gains human-only authority');
+    await wait(() => h.manager.personal.router.status().status === 'idle');
+
+    // 2. Native approval request on a running worker immediately notifies the main chat AND shows under `需要你` in live snapshot.
+    let approvalDecision: unknown = null;
+    (h.manager as any).approvals.set('appr-live-1', {
+      threadId: direct.id,
+      turnId: 'turn-live-appr',
+      title: 'Run npm test',
+      options: [
+        { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'always', name: 'Always allow', kind: 'allow_always' },
+      ],
+      optionIds: ['once', 'always'],
+      resolve: (d: unknown) => { approvalDecision = d; },
+    });
+    const beforeWorkerTurns = h.store.listEventsOfType(routerId, 'turn.started').filter(ev => (ev.data.channel as { kind?: string } | undefined)?.kind === 'worker').length;
+    h.store.updateThread(direct.id, { status: 'running' });
+    const ctxEntry = contextEntries(h.store, h.manager, routerId).find(e => e.id === direct.id);
+    assert.equal(ctxEntry?.category, 'needs', 'a running thread waiting on approval shows under 需要你, not 在跑');
+    assert.match(ctxEntry?.note ?? '', /等待批准：Run npm test/);
+    (h.manager as any).emitThreadEvent(direct.id, 'turn-live-appr', 'approval.request', {
+      approvalId: 'appr-live-1',
+      title: 'Run npm test',
+      options: [
+        { optionId: 'once', name: 'Allow once', kind: 'allow_once' },
+        { optionId: 'always', name: 'Always allow', kind: 'allow_always' },
+      ],
+    });
+    await wait(() => h.store.listEventsOfType(routerId, 'turn.started').filter(ev => (ev.data.channel as { kind?: string } | undefined)?.kind === 'worker').length > beforeWorkerTurns);
+    const apprTurn = h.store.listEventsOfType(routerId, 'turn.started').filter(ev => (ev.data.channel as { kind?: string } | undefined)?.kind === 'worker').at(-1)!;
+    assert.match(String(apprTurn.data.text), /"pendingRequest":\{.*"requestId":"appr-live-1"/);
+    assert.match(String(apprTurn.data.text), /等待批准：Run npm test/);
+    // Main assistant can safely answer `allow_once` on the direct session, while `allow_always` stays strictly refused.
+    await assert.rejects(
+      h.manager.personal.command(routerId, { op: 'todo.supervise', id: matter.id, action: 'answer', requestId: 'appr-live-1', optionId: 'always', reason: 'test' }),
+      /allow_always/,
+    );
+    const answered = await h.manager.personal.command(routerId, { op: 'todo.supervise', id: matter.id, action: 'answer', requestId: 'appr-live-1', optionId: 'once', reason: '单次测试' }) as { resolved: boolean };
+    assert.equal(answered.resolved, true);
+    assert.deepEqual(approvalDecision, { optionId: 'once' });
+    h.store.updateThread(direct.id, { status: 'idle' });
+    await wait(() => h.manager.personal.router.status().status === 'idle');
+
+    // 3. Per-thread opt-out revokes implicit grant, refuses supervision, stops push deferral, and suppresses auto follow-up reports.
+    assert.equal((await h.api(`/api/threads/${direct.id}/advance`, 'PUT', { enabled: false })).status, 200);
+    assert.deepEqual(h.manager.threadView(direct.id).followUp, { enabled: false, source: 'thread', override: false });
+    assert.equal(h.manager.personal.supervision.activeGrant(matter.id), null, 'opted-out thread has no active supervision grant');
+    await assert.rejects(
+      h.manager.personal.command(routerId, { op: 'todo.supervise', id: matter.id, action: 'continue', incidentId: 'inc-opted-out' }),
+      /no active supervision grant/,
+    );
+    assert.equal(
+      h.manager.personal.supervision.shouldDeferRawPush(direct.id, 'approval', {
+        threadId: direct.id, seq: 99, turnId: 't-opt', type: 'approval.request', ts: new Date().toISOString(), data: { approvalId: 'a-opt', title: 'opt-out' },
+      }),
+      false,
+      'opted-out thread never defers raw pushes',
+    );
+    const turnsBeforeOptOut = h.store.listEventsOfType(routerId, 'turn.started').length;
+    await h.manager.startTurn(direct.id, { text: 'fixture-progress [进度] 待验收：单测通过', fromUser: true });
+    await wait(() => h.store.getThread(direct.id)?.status === 'idle');
+    await new Promise(r => setTimeout(r, 150));
+    assert.equal(h.store.listEventsOfType(routerId, 'turn.started').length, turnsBeforeOptOut, 'opted-out thread stays quiet in main chat');
   } finally {
     await h.close();
   }

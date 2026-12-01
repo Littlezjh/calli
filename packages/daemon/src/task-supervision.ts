@@ -107,6 +107,7 @@ export class TaskSupervision {
   private mergeTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingNotices: DecisionNoticeItem[] = [];
   private readonly fallbackTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly fallbackThreads = new Map<string, string>();
   private closed = false;
 
   constructor(
@@ -125,6 +126,7 @@ export class TaskSupervision {
     this.mergeTimer = null;
     for (const timer of this.fallbackTimers.values()) clearTimeout(timer);
     this.fallbackTimers.clear();
+    this.fallbackThreads.clear();
     this.pendingNotices = [];
   }
 
@@ -139,7 +141,8 @@ export class TaskSupervision {
   }
 
   saveSettings(input: Record<string, unknown>): SuperagentSettings {
-    const next = { ...this.settings() };
+    const previous = this.settings();
+    const next = { ...previous };
     if (input.enabled !== undefined) {
       if (typeof input.enabled !== 'boolean') throw new HttpError(400, 'superagent.enabled must be a boolean');
       next.enabled = input.enabled;
@@ -159,6 +162,15 @@ export class TaskSupervision {
       next.fallbackTimeoutMs = ms;
     }
     this.store.saveHubSetting(SETTINGS_KEY, next);
+    if (previous.enabled !== next.enabled) {
+      if (!next.enabled) {
+        for (const timer of this.fallbackTimers.values()) clearTimeout(timer);
+        this.fallbackTimers.clear();
+        this.fallbackThreads.clear();
+      }
+      this.manager.autoAdvance.syncGlobal();
+      this.manager.notifyHandover();
+    }
     return next;
   }
 
@@ -191,14 +203,48 @@ export class TaskSupervision {
     return Object.values(this.grants()).filter(g => !g.revokedAt);
   }
 
+  private activeLinkedThreads(matterId: string) {
+    const routerId = this.personal.router.status().threadId;
+    return this.store.todoThreadIds(matterId)
+      .map(id => this.store.getThread(id))
+      .filter((t): t is NonNullable<typeof t> => Boolean(
+        t && !t.archivedAt && !t.doneAt && t.id !== routerId && !this.personal.ledger.isInternalThread(t.id),
+      ))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
   activeGrant(matterId: string): TaskGrant | null {
-    const grant = this.grants()[matterId];
-    if (!grant || grant.revokedAt) return null;
     const todo = this.store.getTodo(matterId);
-    if (!todo || todo.done || todo.state === 'done' || todo.lane === 'later') return null;
-    const currentHash = scopeHashOf(todo, { repos: grant.repos, modelPolicy: grant.modelPolicy, fixedModel: grant.fixedModel });
-    if (grant.scopeHash !== currentHash) return null;
-    return grant;
+    if (!todo || todo.done || todo.state === 'done' || todo.lane === 'later' || todo.proposed) return null;
+    const activeThreads = this.activeLinkedThreads(matterId);
+    const allowedThreads = activeThreads.filter(t => this.manager.autoAdvance.override(t.id) !== false);
+    const grant = this.grants()[matterId];
+    if (grant) {
+      if (grant.revokedAt) return null;
+      if (activeThreads.length > 0 && allowedThreads.length === 0) return null;
+      const currentHash = scopeHashOf(todo, { repos: grant.repos, modelPolicy: grant.modelPolicy, fixedModel: grant.fixedModel });
+      if (grant.scopeHash !== currentHash) return null;
+      return grant;
+    }
+    // Global auto follow-up covers active unarchived sessions by default unless explicitly revoked or opted out per thread.
+    if (!this.settings().enabled || !allowedThreads.length) return null;
+    const repos = [...new Set(allowedThreads.map(t => repoKeyForCwd(t.worktree?.of ?? t.cwd) ?? t.cwd))];
+    const origin: EvidenceRef = todo.capture?.indexedThrough ?? {
+      threadId: allowedThreads[0].id,
+      turnId: this.lastTurnId(allowedThreads[0].id) ?? 'global',
+      seq: 0,
+    };
+    return {
+      matterId,
+      origin,
+      scopeHash: scopeHashOf(todo, { repos, modelPolicy: 'configured_fallback', fixedModel: null }),
+      repos,
+      actions: [...DEFAULT_GRANT_ACTIONS],
+      modelPolicy: 'configured_fallback',
+      fixedModel: null,
+      grantedAt: todo.createdAt,
+      revokedAt: null,
+    };
   }
 
   grant(
@@ -388,9 +434,15 @@ export class TaskSupervision {
     if (requestedThreadId && !linkedIds.includes(requestedThreadId)) {
       throw new HttpError(403, 'target thread is not linked to this matter');
     }
+    if (requestedThreadId && this.manager.autoAdvance.override(requestedThreadId) === false) {
+      throw new HttpError(403, 'auto follow-up is paused for this thread');
+    }
     const candidates = (requestedThreadId ? [requestedThreadId] : linkedIds)
       .map(id => this.store.getThread(id))
-      .filter((t): t is NonNullable<typeof t> => Boolean(t && !t.archivedAt && t.id !== owner && !this.personal.ledger.isInternalThread(t.id)))
+      .filter((t): t is NonNullable<typeof t> => Boolean(
+        t && !t.archivedAt && t.id !== owner && !this.personal.ledger.isInternalThread(t.id)
+        && this.manager.autoAdvance.override(t.id) !== false,
+      ))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     const target = candidates[0];
     if (!target) throw new HttpError(409, 'no active work thread is linked to this matter');
@@ -747,6 +799,9 @@ export class TaskSupervision {
   shouldDeferRawPush(threadId: string, kind: PushKind, event: StoredEvent): boolean {
     const settings = this.settings();
     if (!settings.enabled || this.closed) return false;
+    // Never defer if no assistant is configured or the user explicitly paused follow-up on this thread.
+    if (!this.personal.settings().agent && !this.personal.router.status().threadId) return false;
+    if (this.manager.autoAdvance.override(threadId) === false) return false;
     // Never defer the assistant's own notices or briefs.
     if (this.personal.router.status().threadId === threadId) return false;
     const todos = this.personal.ledger.linkedTodos(threadId).filter(t => !t.done && t.state !== 'done');
@@ -772,6 +827,7 @@ export class TaskSupervision {
     const ms = this.settings().fallbackTimeoutMs;
     const timer = setTimeout(() => {
       this.fallbackTimers.delete(requestId);
+      this.fallbackThreads.delete(requestId);
       if (this.closed) return;
       // Only fire deterministic fallback if the native request is STILL genuinely pending.
       const stillPending = this.manager.pendingApprovals(threadId).some(a => a.approvalId === requestId)
@@ -789,6 +845,7 @@ export class TaskSupervision {
     }, ms);
     timer.unref?.();
     this.fallbackTimers.set(requestId, timer);
+    this.fallbackThreads.set(requestId, threadId);
   }
 
   clearFallbackTimer(requestId: string): void {
@@ -796,6 +853,13 @@ export class TaskSupervision {
     if (timer) {
       clearTimeout(timer);
       this.fallbackTimers.delete(requestId);
+    }
+    this.fallbackThreads.delete(requestId);
+  }
+
+  clearThreadFallbackTimers(threadId: string): void {
+    for (const [requestId, tid] of this.fallbackThreads) {
+      if (tid === threadId) this.clearFallbackTimer(requestId);
     }
   }
 

@@ -25,6 +25,8 @@ export class WorkerReports {
   /** Turns that ended before their thread's status was settled. */
   private readonly ended = new Map<string, StoredEvent>();
   private readonly takeovers = new Set<string>();
+  private readonly reportedRequests = new Set<string>();
+  private readonly reportedTurns = new Set<string>();
   private unsubscribe?: () => void;
 
   constructor(private readonly manager: ThreadManager, private readonly now: () => number = Date.now) {}
@@ -34,6 +36,36 @@ export class WorkerReports {
 
   private get store() { return this.manager.personal.store; }
 
+  private rememberKey(set: Set<string>, key: string): boolean {
+    if (set.has(key)) return false;
+    set.add(key);
+    if (set.size > 500) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+    return true;
+  }
+
+  private optedOut(threadId: string): boolean {
+    return this.manager.autoAdvance.override(threadId) === false;
+  }
+
+  private eligibleFollowUpThread(threadId: string): boolean {
+    const thread = this.store.getThread(threadId);
+    if (!thread || thread.archivedAt || this.optedOut(threadId)) return false;
+    if (this.manager.personal.router.status().threadId === threadId) return false;
+    if (this.manager.personal.ledger.isInternalThread(threadId)) return false;
+    const team = this.manager.coordination?.metadata(threadId);
+    if (team && team.rootId !== threadId) return false;
+    return isWorkThread(this.manager, threadId);
+  }
+
+  private async hasAssistant(): Promise<boolean> {
+    const { personal } = this.manager;
+    if (!personal.settings().agent && !personal.router.status().threadId) return false;
+    return Boolean((await personal.resolvedSettings()).agent);
+  }
+
   private matters(threadId: string): TodoRecord[] {
     if (!this.store.getThread(threadId) || !isWorkThread(this.manager, threadId)) return [];
     return this.store.listTodos().filter(todo => this.store.todoThreadIds(todo.id).includes(threadId));
@@ -42,6 +74,11 @@ export class WorkerReports {
   /** Runs inside the event loop of a live turn, so it must never throw into it. */
   private onEvent(event: StoredEvent): void {
     try {
+      if (event.type === 'approval.request' || event.type === 'input.request') {
+        void this.onPendingRequest(event).catch(error =>
+          console.error(`could not report pending request: ${error instanceof Error ? error.message : error}`));
+        return;
+      }
       if (event.type === 'turn.started') {
         if (event.data.control || event.data.imported || event.data.fromTerminal) return;
         if (event.turnId && typeof event.data.assistantSay === 'string') this.takeovers.add(event.turnId);
@@ -66,6 +103,60 @@ export class WorkerReports {
     }
   }
 
+  private async onPendingRequest(event: StoredEvent): Promise<void> {
+    if (!event.threadId || !this.manager.personal.supervision.settings().enabled) return;
+    if (!this.eligibleFollowUpThread(event.threadId)) return;
+    const turnStart = event.turnId ? this.store.listTurnEvents(event.threadId, event.turnId).find(item => item.type === 'turn.started') : undefined;
+    if (turnStart && (turnStart.data.background || turnStart.data.control || turnStart.data.imported || turnStart.data.fromTerminal)) return;
+
+    const requestId = String(event.data.approvalId ?? event.data.inputId ?? '');
+    if (!requestId) return;
+    let pendingRequest: NonNullable<import('./personal-router.js').WorkerReport['pendingRequest']> | null = null;
+    if (event.type === 'approval.request') {
+      const approval = this.manager.pendingApprovals(event.threadId).find(a => a.approvalId === requestId);
+      if (!approval) return;
+      pendingRequest = {
+        kind: 'approval',
+        requestId: approval.approvalId,
+        title: clip(approval.title),
+        options: approval.options.map(o => ({ id: o.optionId, label: o.name, ...(o.kind ? { kind: o.kind } : {}) })),
+      };
+    } else {
+      const input = this.manager.pendingInputs(event.threadId).find(i => i.inputId === requestId);
+      if (!input) return;
+      const firstQ = input.request.questions[0];
+      const kind = input.request.kind === 'plan' ? 'plan' : 'question';
+      pendingRequest = {
+        kind,
+        requestId: input.inputId,
+        title: clip(firstQ?.question || firstQ?.header || (kind === 'plan' ? '计划待确认' : '等待回答')),
+        options: (firstQ?.options ?? []).map(o => ({ id: o.label, label: o.label })),
+      };
+    }
+    if (!await this.hasAssistant()) return;
+    if (!this.rememberKey(this.reportedRequests, requestId)) return;
+
+    const thread = this.store.getThread(event.threadId);
+    if (!thread) return;
+    const matter = this.matters(event.threadId).find(t => !t.done && t.state !== 'done') ?? null;
+    const label = pendingRequest.kind === 'approval' ? '等待批准' : pendingRequest.kind === 'plan' ? '计划待确认' : '等你回答';
+    try {
+      await this.manager.personal.router.receiveWorkerReport({
+        matterId: matter?.id ?? '',
+        threadId: event.threadId,
+        ...(event.turnId ? { sourceTurnId: event.turnId } : {}),
+        title: matter?.text ?? thread.title,
+        stage: 'answer',
+        summary: clip(`${label}：${pendingRequest.title}`),
+        question: pendingRequest.title,
+        pendingRequest,
+      });
+    } catch (error) {
+      this.reportedRequests.delete(requestId);
+      throw error;
+    }
+  }
+
   private async settle(event: StoredEvent): Promise<void> {
     // A proactive turn's result (ready, failed) is recorded just after its ending.
     await this.manager.personal.proactive.flush();
@@ -81,7 +172,7 @@ export class WorkerReports {
       : [...runs].reverse().find(run => run.kind === 'dispatch' && run.status === 'answered' && run.threadId === event.threadId);
     const takeover = event.turnId ? this.takeovers.delete(event.turnId) : false;
     if (dispatch || takeover) {
-      if (!this.worthSaying(event.threadId, outcome) || !event.turnId) return;
+      if (this.optedOut(event.threadId) || !this.worthSaying(event.threadId, outcome) || !event.turnId) return;
       const events = this.store.voiceAnswerEvents(event.threadId, event.turnId);
       const answer = turnAnswer(events, event.turnId).trim();
       const progress = parseProgress(answer);
@@ -98,12 +189,53 @@ export class WorkerReports {
       });
       return;
     }
+    let reported = false;
     for (const todo of this.matters(event.threadId)) {
       const stage = todoStage(this.manager, todo);
       const previous = this.stages.get(todo.id);
       this.stages.set(todo.id, stage);
       if (!needsPerson(stage) || stage === previous || !this.worthSaying(event.threadId, outcome)) continue;
+      if (this.optedOut(event.threadId)) continue;
       await this.report(todo, stage, event, outcome);
+      reported = true;
+    }
+    // Under auto follow-up, report direct/unarchived work sessions whose turn ended in blocked/review/error.
+    if (!superagentOn || reported || !event.turnId) return;
+    if (!this.eligibleFollowUpThread(event.threadId) || !this.worthSaying(event.threadId, outcome)) return;
+    if (outcome.outcome === 'error' && this.manager.autoRetryView(event.threadId)) return;
+    const thread = this.store.getThread(event.threadId);
+    if (!thread) return;
+    const answer = outcome.outcome === 'error' ? '' : turnAnswer(this.store.voiceAnswerEvents(event.threadId, event.turnId), event.turnId).trim();
+    const freshReport = thread.report && !thread.report.by && turnStart && thread.report.at >= turnStart.ts ? thread.report : null;
+    const progress = freshReport ?? (answer ? parseProgress(answer) : null);
+    const stage: 'answer' | 'review' | 'blocked' | null = outcome.outcome === 'error'
+      ? 'blocked'
+      : progress?.stage === 'blocked'
+        ? 'answer'
+        : progress?.stage === 'review'
+          ? 'review'
+          : null;
+    if (!stage) return;
+    if (!await this.hasAssistant()) return;
+    const turnKey = `${event.threadId}:${event.turnId}`;
+    if (!this.rememberKey(this.reportedTurns, turnKey)) return;
+    const matter = this.matters(event.threadId).find(t => !t.done && t.state !== 'done') ?? null;
+    const notified = this.store.listTurnEvents(event.threadId, event.turnId).some(item => item.type === 'agent.notice');
+    try {
+      await this.manager.personal.router.receiveWorkerReport({
+        matterId: matter?.id ?? '',
+        threadId: event.threadId,
+        sourceTurnId: event.turnId,
+        resultRefs: [`turn:${event.threadId}:${event.turnId}`],
+        title: matter?.text ?? thread.title,
+        stage,
+        summary: clip(outcome.outcome === 'error' ? `失败：${outcome.message ?? ''}` : answer || progress?.note || ''),
+        ...(stage === 'answer' && progress?.note ? { question: clip(progress.note) } : {}),
+        ...(notified ? { notified: true } : {}),
+      });
+    } catch (error) {
+      this.reportedTurns.delete(turnKey);
+      throw error;
     }
   }
 

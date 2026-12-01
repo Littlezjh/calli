@@ -86,7 +86,7 @@ test('a pet reply naming a child opens its parent pile, and an unconfigured dele
     assert.equal(await page.locator('.desk-spread').count(), 1);
     const delegate = page.getByRole('button', { name:'交给 agent', exact:true });
     assert.equal(await delegate.isEnabled(), true);
-    assert.equal(await delegate.getAttribute('title'), '先在私人设置里选 agent');
+    assert.equal(await delegate.getAttribute('title'), '先在主对话设置里选 agent');
     await delegate.click();
     await page.locator('.personal-settings').waitFor();
     await page.keyboard.press('Escape');

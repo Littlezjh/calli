@@ -260,6 +260,8 @@ export interface Thread {
   autoRetry?: AutoRetryView | null;
   /** Present when the daemon advances this thread by itself; absent on older daemons. */
   advance?: AdvanceView | null;
+  /** Effective auto follow-up / advance switch for this thread (global or per-thread override). */
+  followUp?: AdvanceState;
   /** `doing`, on a member: its latest task while it works, the opening of its answer once it has returned. */
   coordination?: { retired?: boolean; rootId: string; children: number; paused: boolean; doing?: string; team?: { name: string; status: TeamStatus; role: string; error?: string } };
   id: string;

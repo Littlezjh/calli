@@ -609,6 +609,7 @@ export class ProactiveService {
     const sessions = [];
     for (const thread of this.store.listThreads()) {
       if (thread.status === 'running' || thread.archivedAt || thread.doneAt || thread.schedule || thread.id === router) continue;
+      if (this.manager.autoAdvance.override(thread.id) === false) continue;
       if (now.getTime() - Date.parse(thread.updatedAt) > RECENT) continue;
       const team = this.manager.coordination?.metadata(thread.id);
       if (team && team.rootId !== thread.id) continue;

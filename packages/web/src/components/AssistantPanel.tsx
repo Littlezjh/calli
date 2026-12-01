@@ -226,6 +226,8 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
   const [failures, setFailures] = useState<Record<string, string>>({});
   const [triage, setTriage] = useState<SuperagentTriageView>({ items: [], total: 0, overflowCount: 0 });
   const [shelving, setShelving] = useState<Record<string, boolean>>({});
+  const triageSeq = useRef(0);
+  const shelvingIds = useRef(new Set<string>());
   const actionsAlive = useRef(true);
   useEffect(() => { actionsAlive.current = true; return () => { actionsAlive.current = false; }; }, []);
   const dispatchAsks = useMemo(() => askingPins(runs).filter(run => run.kind === 'dispatch' || run.kind === 'investigate'), [runs]);
@@ -238,7 +240,11 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
   }, [api]);
   const loadTriage = useCallback(() => {
     if (api.demo) { setTriage({ items: [], total: 0, overflowCount: 0 }); return; }
-    void api.superagentTriage().then(setTriage).catch(() => undefined);
+    const seq = ++triageSeq.current;
+    void api.superagentTriage().then(next => {
+      if (triageSeq.current !== seq || shelvingIds.current.size > 0) return;
+      setTriage(next);
+    }).catch(() => undefined);
   }, [api]);
   useEffect(() => { loadRuns(); }, [loadRuns, refreshKey]);
   useEffect(() => { loadTriage(); }, [loadTriage, refreshKey, todos, threads]);
@@ -448,6 +454,8 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
   const shownAsk = singleDispatch ? dispatchAsks[0].id : openAsk && dispatchAsks.some(run => run.id === openAsk) ? openAsk : null;
   const shelveTriageItem = (item: SuperagentTriageItem) => {
     if (shelving[item.id]) return;
+    triageSeq.current += 1;
+    shelvingIds.current.add(item.id);
     setShelving(now => ({ ...now, [item.id]: true }));
     setTriage(prev => {
       const items = prev.items.filter(candidate => candidate.id !== item.id);
@@ -455,8 +463,8 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
       return { items, total, overflowCount: Math.max(0, total - 5) };
     });
     void api.shelveSuperagentTriage(item.id)
-      .then(() => { loadTriage(); loadRuns(); })
-      .catch(e => { setError(message(e)); loadTriage(); })
+      .then(() => { shelvingIds.current.delete(item.id); loadTriage(); loadRuns(); })
+      .catch(e => { shelvingIds.current.delete(item.id); setError(message(e)); loadTriage(); })
       .finally(() => setShelving(({ [item.id]: _done, ...rest }) => rest));
   };
   const openNeed = (id: string) => {

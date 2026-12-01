@@ -793,3 +793,109 @@ test('assistant replies support selection notes, file links, and single-bar floa
     assert.deepEqual(errors, []);
   } finally { await browser.close(); await daemon.stop(); }
 });
+
+test('unified auto follow-up switch syncs with handover settings and per-thread menus on desktop and phone', async () => {
+  const daemon = await startDaemon();
+  const browser = await launchBrowser();
+  try {
+    await configurePersonal(daemon);
+    const t = await json(daemon, '/api/threads', 'POST', { agent: 'pi', cwd: daemon.workdir, title: '主对话自动跟进验收会话' });
+    await json(daemon, `/api/threads/${t.id}/turns`, 'POST', { text: '先跑一下检查' });
+    await waitFor(async () => (await json(daemon, `/api/threads/${t.id}`)).status === 'idle', 'thread idle');
+
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    const errors = [];
+    page.on('pageerror', e => errors.push(String(e)));
+    await openUi(page, daemon);
+
+    // 1. Open Assistant settings -> enable unified "主对话自动跟进".
+    await page.evaluate(() => { location.hash = '#/settings/assistant'; });
+    const followUpGroup = page.getByRole('group', { name: '主对话自动跟进' });
+    await followUpGroup.waitFor();
+    const onBtn = followUpGroup.getByRole('button', { name: '开', exact: true });
+    assert.equal(await onBtn.getAttribute('aria-pressed'), 'false');
+    await onBtn.click();
+    await waitFor(async () => (await onBtn.getAttribute('aria-pressed')) === 'true', 'follow-up toggled on');
+
+    const shotDir = process.env.CALLI_FOLLOWUP_SHOTS;
+    if (shotDir) {
+      mkdirSync(shotDir, { recursive: true });
+      await page.screenshot({ path: join(shotDir, 'settings-assistant-desktop-light.png'), animations: 'disabled' });
+    }
+
+    // 2. Navigate to Auto-handover settings -> "自动推进" reflects unified switch cleanly.
+    await page.evaluate(() => { location.hash = '#/settings/handover'; });
+    const advSwitch = page.getByRole('switch', { name: '自动推进' });
+    await advSwitch.waitFor();
+    assert.equal(await advSwitch.getAttribute('aria-checked'), 'true');
+    assert.equal(await advSwitch.isDisabled(), true);
+    await page.getByText('已由「主对话自动跟进」统一开启').waitFor();
+    if (shotDir) {
+      await page.screenshot({ path: join(shotDir, 'settings-handover-desktop-light.png'), animations: 'disabled' });
+    }
+
+    // 3. Open the regular thread -> thread header "⋯" menu offers "暂停自动跟进"; clicking toggles it off and persists.
+    await page.evaluate(id => { location.hash = `#/thread/${encodeURIComponent(id)}`; }, t.id);
+    await page.locator('.thread').waitFor();
+    const moreBtn = page.locator('.topbar').getByRole('button', { name: '更多' });
+    await moreBtn.click();
+    const pauseItem = page.getByRole('menuitem', { name: '暂停自动跟进' });
+    await pauseItem.waitFor();
+    if (shotDir) {
+      await page.screenshot({ path: join(shotDir, 'thread-menu-desktop-light.png'), animations: 'disabled' });
+    }
+    await pauseItem.click();
+    await waitFor(async () => (await json(daemon, `/api/threads/${t.id}`)).followUp?.enabled === false, 'thread opted out');
+
+    // Verify sidebar list context menu reflects the same paused state.
+    const sidebarRow = page.locator('.thread-item', { hasText: '主对话自动跟进验收会话' }).first();
+    await sidebarRow.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: '开启自动跟进' }).waitFor();
+    await page.keyboard.press('Escape');
+
+    // Reopen thread header menu -> also offers "开启自动跟进", and capture dark/phone screenshots when requested.
+    if (shotDir) {
+      await page.emulateMedia({ colorScheme: 'dark' });
+      await page.evaluate(() => {
+        localStorage.setItem('calli.appearance', JSON.stringify({ mode: 'dark', palette: 'paper' }));
+        document.documentElement.dataset.theme = 'dark';
+      });
+      await moreBtn.click();
+      await page.getByRole('menuitem', { name: '开启自动跟进' }).waitFor();
+      await page.screenshot({ path: join(shotDir, 'thread-menu-desktop-dark.png'), animations: 'disabled' });
+      await page.keyboard.press('Escape');
+      await page.evaluate(() => { location.hash = '#/settings/assistant'; });
+      await page.getByRole('group', { name: '主对话自动跟进' }).waitFor();
+      await page.screenshot({ path: join(shotDir, 'settings-assistant-desktop-dark.png'), animations: 'disabled' });
+
+      for (const [label, scheme] of [['light', 'light'], ['dark', 'dark']]) {
+        const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, colorScheme: scheme });
+        try {
+          const p = await ctx.newPage();
+          await openUi(p, daemon);
+          await p.evaluate(s => {
+            localStorage.setItem('calli.appearance', JSON.stringify({ mode: s, palette: 'paper' }));
+            document.documentElement.dataset.theme = s;
+            location.hash = '#/settings/assistant';
+          }, scheme);
+          await p.getByRole('group', { name: '主对话自动跟进' }).waitFor();
+          await p.screenshot({ path: join(shotDir, `settings-assistant-phone-${label}.png`), animations: 'disabled' });
+          await p.evaluate(id => { location.hash = `#/thread/${encodeURIComponent(id)}`; }, t.id);
+          await p.locator('.thread').waitFor();
+          await p.locator('.topbar').getByRole('button', { name: '更多' }).click();
+          await p.getByRole('menuitem', { name: '开启自动跟进' }).waitFor();
+          await p.screenshot({ path: join(shotDir, `thread-menu-phone-${label}.png`), animations: 'disabled' });
+        } finally { await ctx.close(); }
+      }
+      await page.evaluate(id => { location.hash = `#/thread/${encodeURIComponent(id)}`; }, t.id);
+      await page.locator('.thread').waitFor();
+    }
+
+    // 4. Re-enable from thread header menu -> inherits global ON cleanly.
+    await moreBtn.click();
+    await page.getByRole('menuitem', { name: '开启自动跟进' }).click();
+    await waitFor(async () => (await json(daemon, `/api/threads/${t.id}`)).followUp?.enabled === true, 'thread re-enabled');
+    assert.equal((await json(daemon, `/api/threads/${t.id}`)).followUp?.override, null, 're-enabling under global ON restores inheritance');
+    assert.deepEqual(errors, []);
+  } finally { await browser.close(); await daemon.stop(); }
+});

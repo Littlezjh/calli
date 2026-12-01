@@ -95,15 +95,36 @@ export class AutoAdvance {
       throw new HttpError(400, 'invalid advance settings');
     const settings = { enabled: (input as AdvanceSettings).enabled };
     this.store.saveHubSetting(SETTINGS_KEY, settings);
-    if (!settings.enabled) this.save({});
+    if (!settings.enabled) {
+      if (this.manager.personal.supervision.settings().enabled) this.syncGlobal();
+      else this.save({});
+    }
     this.manager.notifyHandover();
     return settings;
   }
 
-  state(id: string): AdvanceState {
+  /** Drops armed watches whose threads are no longer enabled after a global follow-up change. */
+  syncGlobal(): void {
+    const watches = this.watches();
+    let changed = false;
+    for (const id of Object.keys(watches)) {
+      if (!this.state(id).enabled) {
+        delete watches[id];
+        changed = true;
+      }
+    }
+    if (changed) this.save(watches);
+  }
+
+  override(id: string): boolean | null {
     const overrides = this.store.hubSetting<Record<string, boolean>>(OVERRIDES_KEY, {});
-    const override = overrides[id] ?? null;
-    return { enabled: override ?? this.settings().enabled, source: override !== null ? 'thread' : 'global', override };
+    return overrides[id] ?? null;
+  }
+
+  state(id: string): AdvanceState {
+    const override = this.override(id);
+    const globalEnabled = this.settings().enabled || this.manager.personal.supervision.settings().enabled;
+    return { enabled: override ?? globalEnabled, source: override !== null ? 'thread' : 'global', override };
   }
 
   setOverride(id: string, enabled: unknown): AdvanceState {
@@ -112,6 +133,7 @@ export class AutoAdvance {
     const overrides = this.store.hubSetting<Record<string, boolean>>(OVERRIDES_KEY, {});
     if (enabled === null) delete overrides[id]; else overrides[id] = enabled;
     this.store.saveHubSetting(OVERRIDES_KEY, overrides);
+    if (enabled === false) this.manager.personal.supervision.clearThreadFallbackTimers(id);
     if (!this.state(id).enabled) this.drop(id);
     this.manager.notifyHandover(id);
     return this.state(id);
@@ -135,12 +157,36 @@ export class AutoAdvance {
 
   /**
    * A thread no watch may sit on: the assistant's own conversation, a collaboration's (the lead
-   * runs it and member results wake it), or one the proactive machinery opened for itself.
+   * runs it and member results wake it), or an internal proactive worker (prepare/sandbox/investigate).
+   * Dispatched work threads remain eligible so assistant-dispatched work also auto-advances.
    */
   private eligible(id: string): boolean {
     if (this.manager.personal.router.status().threadId === id) return false;
     if (this.manager.coordination?.metadata(id)) return false;
-    return !this.manager.personal.proactive.runs().some(run => run.kind !== 'advance' && run.threadId === id);
+    return !this.manager.personal.proactive.runs().some(
+      run => (run.kind === 'prepare' || run.kind === 'sandbox' || run.kind === 'investigate') && run.threadId === id,
+    );
+  }
+
+  private reportExhausted(id: string, turnId: string, watch: AdvanceWatch, max: number): void {
+    const { personal } = this.manager;
+    if (!personal.settings().agent && !personal.router.status().threadId) return;
+    if (this.override(id) === false) return;
+    const thread = this.store.getThread(id);
+    if (!thread || thread.archivedAt) return;
+    const matter = personal.ledger.linkedTodos(id).find(t => !t.done && t.state !== 'done') ?? null;
+    const title = matter?.text ?? thread.title;
+    const summary = watch.reason === 'wait'
+      ? `自动等待「${watch.what ?? '外部条件'}」已确认 ${max} 次仍未就绪，请决定继续等或人工介入`
+      : `自动继续已推进 ${max} 次仍未完成，请查看会话并决定下一步`;
+    void personal.router.receiveWorkerReport({
+      matterId: matter?.id ?? '',
+      threadId: id,
+      sourceTurnId: turnId,
+      title,
+      stage: 'blocked',
+      summary,
+    }).catch(error => console.error(`could not report exhausted auto-advance: ${error instanceof Error ? error.message : error}`));
   }
 
   /**
@@ -182,9 +228,11 @@ export class AutoAdvance {
     if (Date.now() - Date.parse(watch.createdAt) > MAX_AGE_MS) { retire(); return; }
     if (watch.attempts >= max) {
       // The chain spent its wakeups: nothing more is sent, and the thread shows as the person's.
+      const wasExhausted = watch.exhausted === true;
       watches[id] = { ...watch, turnId, exhausted: true, nextAt: new Date(Date.now() + MAX_AGE_MS).toISOString() };
       this.save(watches);
       this.manager.notifyHandover(id);
+      if (!wasExhausted) this.reportExhausted(id, turnId, watch, max);
       return;
     }
     if (report.wait) {
@@ -244,6 +292,7 @@ export class AutoAdvance {
           watches[id] = { ...w, exhausted: true, nextAt: new Date(Date.now() + MAX_AGE_MS).toISOString() };
           this.save(watches);
           this.manager.notifyHandover(id);
+          this.reportExhausted(id, w.turnId, w, max);
           continue;
         }
         // Count this attempt and keep a safety next check before sending, so a daemon that dies

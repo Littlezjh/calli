@@ -53,6 +53,8 @@ interface Deps {
   autotitle?: boolean;
   /** The board extension is installed and on: threads can be placed in its columns. */
   board?: boolean;
+  /** The durable assistant conversation id, never offered per-thread auto follow-up toggles. */
+  routerThreadId?: string | null;
 }
 
 type MenuState = { x: number; y: number; where: 'list' | 'page' } & ({ thread: Thread } | { section: Section });
@@ -87,7 +89,7 @@ export function forkBlocked(thread: Thread, turnId?: string): string | null {
  * open thread's own menu serves the conversation being read.
  */
 export function useThreadActions(deps: Deps) {
-  const { api, agents, sections, todos, onTodosChange, onThreadChange, onThreadRemove, onThreadOpen, onMarkedUnread, onSectionsChange, onOpenTerminal, onOpenDesktop, onNewBeside, onOpenFiles, onOpenGit, onOpenTrace, onError, onBusy, onArchived, markdownOf, onOpenHandoff, autotitle, board } = deps;
+  const { api, agents, sections, todos, onTodosChange, onThreadChange, onThreadRemove, onThreadOpen, onMarkedUnread, onSectionsChange, onOpenTerminal, onOpenDesktop, onNewBeside, onOpenFiles, onOpenGit, onOpenTrace, onError, onBusy, onArchived, markdownOf, onOpenHandoff, autotitle, board, routerThreadId } = deps;
   const machineId = useReferenceMachine(api?.demo ? null : api);
   const warmReferenceMachine = () => { if (api && !api.demo) void referenceMachine(api).catch(() => {}); };
   const copyReference = async (thread: Thread) => {
@@ -111,6 +113,26 @@ export function useThreadActions(deps: Deps) {
   };
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
+
+  const toggleFollowUp = async (thread: Thread) => {
+    if (!api || api.demo) return;
+    try {
+      let res = await api.setThreadAdvance(thread.id, thread.followUp?.enabled ? false : null);
+      if (!thread.followUp?.enabled && !res.enabled) res = await api.setThreadAdvance(thread.id, true);
+      onThreadChange({ ...thread, followUp: { enabled: res.enabled, source: res.source, override: res.override }, advance: res.advance });
+    } catch (e) {
+      onError(e);
+    }
+  };
+  const followUpItem = (thread: Thread): MenuEntry[] =>
+    api && !api.demo && !thread.archivedAt && !thread.coordination && thread.id !== routerThreadId && thread.followUp
+      ? [{
+          id: 'follow-up',
+          label: thread.followUp.enabled ? t('actions.pauseFollowUp') : t('actions.enableFollowUp'),
+          icon: IconSparkle,
+          onSelect: () => void toggleFollowUp(thread),
+        }]
+      : [];
 
   const patch = async (thread: Thread, body: Parameters<Api['updateThread']>[1], then?: () => void) => {
     if (!api) return;
@@ -331,6 +353,7 @@ export function useThreadActions(deps: Deps) {
         onSelect: () => void patch(thread, { unread: !thread.unread }, thread.unread ? undefined : () => onMarkedUnread(thread)),
       },
       snoozeMenu(thread),
+      ...followUpItem(thread),
       { id: 'rename', label: t('actions.rename'), icon: IconEdit, onSelect: () => run('rename', thread) },
       ...(thread.forkGroup ? [
         { id: 'fork-tag', label: t('actions.editForkTag'), icon: IconFork, onSelect: () => run('fork-tag', thread) },
@@ -412,6 +435,7 @@ export function useThreadActions(deps: Deps) {
       onSelect: () => void patch(thread, { unread: !thread.unread }, thread.unread ? undefined : () => onMarkedUnread(thread)),
     },
     snoozeMenu(thread),
+    ...followUpItem(thread),
     { id: 'rename', label: t('actions.rename'), icon: IconEdit, onSelect: () => run('rename', thread) },
     ...(autotitle ? [{ id: 'autotitle', label: t('actions.autotitle'), icon: IconSparkle, onSelect: () => void autoName(thread) }] : []),
     {
