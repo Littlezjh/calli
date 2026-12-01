@@ -1,4 +1,4 @@
-<!-- reviewed-through: e1b1317 (2026-11-29) -->
+<!-- reviewed-through: 940ba1d (2026-12-01) -->
 # 从已合入的改动里学到的
 
 这个仓库的代码大多由 agent 写、改、合入。这里记的是：哪些改动后来又要返工，返工的那一类问题本该被哪条规则拦住。改代码前先读一遍。
@@ -85,8 +85,9 @@
 - “用选中的模型启动”：`e307260`（11-04），`fe2f8cd`（11-07），`c26e45f`（11-15），`27777bf`（11-16），`7d883ae`（11-17）
 - 侧栏已完成折叠：`68f558d`（11-24）折叠已完成会话能力只在 grouped 视图生效，activity 和 merged 视图漏掉
 - 往上滚动加载历史：`665491a`（11-24）只绑定了主页 .scroller，AgentPanel、AssistantPanel、ThreadPeek 侧面板入口全漏掉
+- 侧栏主题抽屉 agent 标记：`126d682`（11-30）前一日 `e1b1317` 恢复主题抽屉折叠态图标栈时漏掉展开后的分叉/交接子行（`sortedForks`），且团队子行（`sortedTeam`）缺无图标时的 `.agent-tag` 回退，次日统一收进 `memberAgent` 补齐
 
-出现天数：7。**规则**：修入口类问题前，先 `grep` 出所有调用同一能力的地方，一次修完，测试覆盖每个入口；回复里列出查过哪些入口。
+出现天数：8。**已升级**：`AGENTS.md` 代码节（“修入口或同构渲染问题前，先 `grep` 出所有调用/渲染同一能力的地方一次修完，测试覆盖每个入口，回复里列出查过哪些入口。”）。**规则**：修入口类问题前，先 `grep` 出所有调用同一能力的地方，一次修完，测试覆盖每个入口；回复里列出查过哪些入口。
 
 ### 6. 菜单的嵌套、长按和重渲染
 
@@ -191,6 +192,22 @@
 
 出现天数：2。**规则**：移动端系统安全区/状态栏着色必须使用顶层全局常驻的真实 DOM 节点（如高度 `env(safe-area-inset-top)` 的 `position: fixed` 元素），不得使用伪元素，不得通过子页面或抽屉状态将其 `display: none`；遇到依赖宿主合成器采样的移动端特性，需监听 `visibilitychange`、`pageshow` 与视口高度变化做重排兜底。
 
+### 17. 局部叠放用的 `z-index` 与浮动栏下方的滚动容器必须加 `isolation: isolate`
+
+为什么：侧栏里叠放的 agent 图标栈（`.stack-chip`）用内联 `z-index: 1..3` 控制前后顺序，但 `.stack-line` 和 `.sidebar-scroll` 都未建立独立层叠上下文。当底部新增无显式 `z-index` 的浮动栏（`.sidebar-float` / `.done-fold-pill`）后，滚动列表时 `.stack-chip` 的局部 `z-index` 逃逸到外层，直接画在浮动药丸上方遮挡点击。
+
+证据：`126d682`（11-30）为 `.sidebar-scroll` 和 `.stack-line` 补 `isolation: isolate`，并在 `packages/e2e/test/done-fold.spec.mjs` 中把 `.stack-chip` 滚到 `.done-fold-pill` 重叠位置后用 `document.elementFromPoint` 断言桌面/手机、亮/暗模式下均由浮动栏命中。
+
+出现天数：1。**规则**：组件内部为叠放效果写的局部 `z-index`（如重叠头像）必须在其外层容器上加 `isolation: isolate`；下方有浮动工具栏的滚动容器同样加 `isolation: isolate`，防止内部层叠值逃逸盖住浮动栏，并在 e2e 中用滚到重叠位后的 `elementFromPoint` 验证命中归属。
+
+### 18. 后端历史投影与前端时间线的折行、终态及工作块水合必须保持同构校验
+
+为什么：会话历史存在“原始事件流 / 实时增量 / 后端 `partitionHistory` 摘要投影 / 懒加载 `/history/work` 详情水合”四条渲染路径。早期取消轮次在前端 `buildTimeline` 里把已流出的正文硬折进停止态工作块，导致用户中断等待型任务（如定时汇报）后已看到的正文被藏进折叠块；同时后端 `partitionHistory` 在取消轮次上仍把早期 `note` 提升到摘要，而 `/history/work` 复用 `buildTimeline` 渲染单工作块切片时因缺少 `answer` 误把块尾 `note` 提升丢掉，且陈旧工作块快照会盖掉实时已折入的本地 `note`。既有对齐测试只核对了 `steps` 和 `thoughts`，漏测了 `notes` 与取消态/水合路径。
+
+证据：`61b7221`（11-30）保留取消轮次已流出正文、同步 `partitionHistory` 取消终态判定、给 `/history/work` 终结事件标 `workDetail: true` 防止 `closeTurn` 误提 `note`、补充 `mergeWorkEntries` 保留陈旧快照漏掉的本地 `note`，并在 `packages/daemon/test/history.test.ts` 与 `packages/web/test/history.test.ts` 补齐 `notes` 及取消态四路径一致断言。
+
+出现天数：1。**规则**：改时间线折行、取消/出错终态或工作块 `note` 提升逻辑时，必须同步检查后端 `partitionHistory`/`HistoryStore.work` 与前端 `buildTimeline`/`hydrateWork`；复用 `buildTimeline` 渲染局部切片（如工作块详情）时须显式关闭全轮次提升逻辑，并在 `packages/web/test/history.test.ts` 中覆盖原始事件、实时流转、刷新重载、工作块展开（含陈旧快照）四路径的可见正文、`steps`、`thoughts` 与 `notes` 一致性。
+
 ## 2026-11-23 复盘
 
 范围 `c1b3aa0..8a60023`：含 merge 共 30 条，非 merge 17 条，其中 fix 8 条、无 revert。跳过 3 条 fix：`1f5c907`（11-19）是条目 9 的修复动作本身、`fc8fe24`（11-20）是条目 10 的修复动作本身、`05e7708` 的 VNC discovery 修复是一次性缺陷（未认证探测，无同类）。归类：
@@ -268,4 +285,18 @@
 归类：无新增归类。
 
 本次没有条目新满 3 天需要升级。
+
+## 2026-12-01 复盘
+
+范围 `e1b1317..940ba1d`：非 merge 9 条（无 merge），其中 fix 2 条、feat 6 条、docs 1 条、无 revert。跳过 6 条 feat、1 条 docs 及 fix 中的 1 处一次性缺陷：
+- 跳过 6 条 feat：`ab8f6f3`（11-30，分叉与交接弹窗支持附带图片）、`a9e0a00`（11-30，KaTeX 数学公式渲染与货币单美元安全解析）、`6ae8282`（11-30，分叉三徽章头像叠层与日期线程 MM-DD 前缀）、`5802fe5`（11-30，关闭动态铃铛时定位居中当前线程）、`f8f7eef`（12-01，交接与分叉复用内联新线程输入框）、`940ba1d`（12-01，主对话自动跟进循环与控件统一），均为正常新功能演进，提交正文无返工说明。
+- 跳过 1 条 docs：`a5e5553`（11-29，前一次每晚复盘记录）。
+- 跳过 fix 中的 1 处一次性缺陷：`126d682`（11-30）中 `App.tsx` 同级 `<TurnRuler>` 与 `<ThreadView>` 误用相同 `key={selected.id}` 导致切线程时标尺残留堆叠（属偶发编码笔误，历史无同类返工）。
+
+归类：
+- `126d682`（11-30）侧栏主题抽屉分支子行补齐 agent 标记与 `.agent-tag` 回退部分 → 条目 5 追加证据，天数 7 → 8；条目 5 已满 3 天且尚未升级，本次升级规则进 `AGENTS.md` 代码节并补「已升级」标记。
+- `126d682`（11-30）侧栏 `.stack-chip` 局部 `z-index` 逃逸盖住底部浮动 `.done-fold-pill` 部分 → 新建条目 17，天数 1。
+- `61b7221`（11-30）取消轮次保留已流出正文并对齐后端 `partitionHistory` 与前端 `buildTimeline`/`/history/work` 水合 → 新建条目 18，天数 1。
+
+本次升级：条目 5 满 3 天且尚未升级，已升级至 `AGENTS.md` 代码节；新条目 17、18 出现天数均为 1 天，未触发升级。
 
