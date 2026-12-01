@@ -113,6 +113,7 @@ export const en: Messages = {
   'actions.forkTagLabel': 'Purpose tag (optional)',
   'actions.forkFirstMessageLabel': 'First message (optional)',
   'actions.forkAddImage': 'Add image',
+  'actions.forkImagesOnly': 'Images can be attached now; send other files once the new chat opens.',
   'actions.editForkTag': 'Edit purpose tag',
   'actions.editForkTagTitle': 'Edit purpose tag',
   'sidebar.parallel': (n: number) => `Parallel ${n}`,

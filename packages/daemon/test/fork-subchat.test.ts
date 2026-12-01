@@ -461,6 +461,34 @@ test('lightweight fork accepts images (with text or image-only), injects 0-token
     assert.match(String(imageOnlyStart.data.text), /<calli-fork-anchor>/);
     assert.match(String(imageOnlyStart.data.text), /主线先排查接口/);
     assert.equal(String(imageOnlyStart.data.displayText ?? ''), '');
+
+    // 4. Explicit effort is validated before creating threads and persisted onto the new handoff thread.
+    const threadsBeforeBadEffort = h.manager.listThreads().length;
+    const badEffortRes = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      forkKind: 'handoff',
+      agent: 'pi-b',
+      model: 'fake/think',
+      effort: 'bogus-effort',
+    });
+    assert.equal(badEffortRes.status, 400);
+    assert.equal(h.manager.listThreads().length, threadsBeforeBadEffort, 'invalid effort must not leave an orphan thread');
+
+    const withEffortRes = await h.req('POST', `/api/threads/${root.id}/fork`, {
+      grouped: true,
+      lightweight: true,
+      forkKind: 'handoff',
+      agent: 'pi-b',
+      model: 'fake/think',
+      effort: 'high',
+      continueFromSource: true,
+    });
+    assert.equal(withEffortRes.status, 201);
+    const withEffort = await withEffortRes.json();
+    assert.equal(withEffort.model, 'fake/think');
+    assert.equal(withEffort.effort, 'high');
+    await h.idle(withEffort.id);
   } finally {
     await h.close();
   }

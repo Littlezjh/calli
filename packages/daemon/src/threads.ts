@@ -763,6 +763,8 @@ export class ThreadManager {
       worktree?: boolean;
       agent?: string;
       model?: string | null;
+      effort?: string | null;
+      speed?: string | null;
       grouped?: boolean;
       lightweight?: boolean;
       continueFromSource?: boolean;
@@ -770,6 +772,7 @@ export class ThreadManager {
       forkTag?: string | null;
       firstMessage?: string;
       images?: unknown[];
+      references?: string[];
       /** Claim the source thread's collaboration seat (lead or member) atomically on the opening turn. */
       claimCollaboration?: boolean;
       /** Explicit failed turn id to carry over (defaults to the source's last turn when it ended in turn.error). */
@@ -834,7 +837,17 @@ export class ThreadManager {
     } else {
       copyModel = thread.model;
     }
+    const sameModel = !across && copyModel === thread.model;
+    const copyEffort: string | null = opts.effort !== undefined
+      ? (opts.effort ? await this.validateEffort(targetAgent, copyModel, opts.effort) : null)
+      : (sameModel ? (thread.effort ?? null) : null);
+    const copySpeed: string | null = opts.speed !== undefined
+      ? (opts.speed ? await this.validateSpeed(targetAgent, copyModel, opts.speed) : null)
+      : (sameModel ? (thread.speed ?? null) : null);
     const explicitImages = Array.isArray(opts.images) ? opts.images : [];
+    const explicitReferences = Array.isArray(opts.references)
+      ? opts.references.filter((r): r is string => typeof r === 'string' && r.length > 0)
+      : [];
     if (explicitImages.length) await this.checkImages(targetAgent, copyModel, explicitImages);
 
     const copyId = randomUUID();
@@ -878,7 +891,6 @@ export class ThreadManager {
     }
 
     if (!lightweight) this.attachments.copyThread(thread.id, copyId);
-    const sameModel = !across && copyModel === thread.model;
     const targetModes = targetAdapter.capabilities.permissionModes;
     const copyPermission = targetModes.includes(thread.permissionMode as PermissionMode)
       ? thread.permissionMode
@@ -923,9 +935,9 @@ export class ThreadManager {
           title: copyTitle,
           permissionMode: copyPermission,
           workMode: copyWorkMode,
-          speed: sameModel ? thread.speed : null,
+          speed: copySpeed,
           model: copyModel,
-          effort: sameModel ? thread.effort : null,
+          effort: copyEffort,
           forkedFrom: thread.id,
           forkGroup,
           forkKind,
@@ -971,6 +983,7 @@ export class ThreadManager {
           ...(failedStart?.data.channel ? { channel: failedStart.data.channel as TurnChannel } : {}),
           ...(carriedImages.length ? { images: carriedImages } : {}),
           ...(carriedVideos.length ? { videos: carriedVideos } : {}),
+          ...(explicitReferences.length ? { references: explicitReferences } : {}),
           ...(claimCollaboration ? { handoverFrom: id } : { fromUser: true }),
         },
         claimCollaboration && turnId

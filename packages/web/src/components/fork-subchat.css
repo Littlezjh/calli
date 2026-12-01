@@ -1,123 +1,5 @@
-/* Styles for unified Fork sheet and sidebar fork rows (kept separate from styles.css to respect UI budgets). */
-.fork-subchat-dialog {
-  width: min(440px, calc(100vw - 32px));
-}
-
-.fork-card-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 12px;
-}
-
-.fork-card-head .dialog-title {
-  margin: 0;
-}
-
-.fork-turn-badge {
-  padding: 2px 8px;
-  border-radius: var(--radius-pill);
-  background: var(--hover);
-  color: var(--muted);
-  font-size: 11.5px;
-  font-weight: 500;
-}
-
-.fork-card-body {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  margin-bottom: 14px;
-}
-
-/* Codex-style unified composer capsule: borderless textarea + ghost Agent/Model bottom toolbar. */
-.fork-composer {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 11px 12px 7px;
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-lg);
-  background: var(--bg);
-  transition: border-color 0.14s ease, box-shadow 0.14s ease;
-}
-
-.fork-composer:focus-within {
-  border-color: color-mix(in srgb, var(--text) 32%, transparent);
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--text) 6%, transparent);
-}
-
-.fork-composer.drag-over {
-  border-color: var(--text);
-  border-style: dashed;
-}
-
-.fork-composer .attachments {
-  gap: 8px;
-  padding: 2px 0 4px;
-}
-
-.fork-composer .attachment {
-  width: 52px;
-  height: 52px;
-}
-
-.fork-composer-field {
-  display: block;
-}
-
-.fork-composer-field textarea {
-  display: block;
-  width: 100%;
-  padding: 0 2px;
-  border: 0;
-  background: transparent;
-  color: var(--text);
-  font: inherit;
-  font-size: 14.5px;
-  line-height: 1.5;
-  resize: none;
-  outline: none;
-}
-
-.fork-composer-field textarea::placeholder {
-  color: var(--faint);
-}
-
-.fork-composer-bar {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-wrap: wrap;
-  padding-top: 6px;
-  border-top: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
-}
-
-.fork-composer-bar .context-btn {
-  min-height: 30px;
-  padding: 0 8px;
-  border: 0;
-  border-radius: var(--radius-pill);
-  background: transparent;
-  font-size: 13px;
-  font-weight: 500;
-  gap: 5px;
-}
-
-.fork-composer-bar .context-btn:hover,
-.fork-composer-bar .context-btn[aria-expanded='true'] {
-  background: var(--hover);
-}
-
-.fork-composer-bar .agent-btn.has-mark > span {
-  display: inline;
-  max-width: 150px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.fork-composer-agent-fixed {
+/* Styles for inline handoff composer (reusing New Thread Composer) and sidebar fork rows. */
+.handoff-composer .handoff-agent-fixed {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -126,162 +8,64 @@
   color: var(--muted);
   font-size: 13px;
   font-weight: 500;
-}
-
-.fork-composer-sep {
-  color: var(--border-strong);
-  font-size: 12px;
-  user-select: none;
-}
-
-.fork-composer-model {
-  color: var(--muted);
-}
-
-.fork-composer-model:hover,
-.fork-composer-model[aria-expanded='true'] {
-  color: var(--text);
-}
-
-.fork-card-model-name {
-  max-width: 170px;
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.fork-card-pop-note {
-  margin: 0;
-  padding: 6px 10px;
-  font-size: 12px;
+.handoff-composer .handoff-context-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  min-width: 0;
   color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
 }
 
-.fork-attach-btn {
-  margin-left: auto;
+.handoff-composer .handoff-exit-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  flex: none;
+  width: 28px;
+  height: 28px;
+  margin-left: 2px;
   padding: 0;
   border: 0;
   border-radius: 50%;
   background: transparent;
   color: var(--muted);
   cursor: pointer;
-  transition: background 0.14s ease, color 0.14s ease;
+  flex: none;
 }
 
-.fork-attach-btn:hover:not(:disabled) {
+.handoff-composer .handoff-exit-btn:hover {
   background: var(--hover);
   color: var(--text);
 }
 
-.fork-attach-btn:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
+/* Fallback floating wrapper used only when triggered from a remote card menu without a local composer. */
+.handoff-dialog-float {
+  width: min(var(--content-w), calc(100vw - 24px));
+  padding: 0;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
 }
 
-.fork-image-note {
-  margin: 0;
-  font-size: 12px;
-}
-
-.fork-image-hint {
-  margin: 0;
-  font-size: 12px;
-  color: var(--muted);
-  line-height: 1.45;
+.handoff-dialog-float .handoff-composer {
+  padding: 0;
 }
 
 @media (max-width: 640px) {
-  .fork-attach-btn {
-    width: 36px;
-    height: 36px;
+  .handoff-composer .handoff-context-label > span {
+    display: none;
   }
-}
 
-.fork-more-section {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.fork-more-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  align-self: flex-start;
-  padding: 4px 2px;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  font: inherit;
-  font-size: 12.5px;
-  cursor: pointer;
-}
-
-.fork-more-toggle:hover {
-  color: var(--text);
-}
-
-.fork-adv-box {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 9px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  background: var(--bg);
-}
-
-.fork-check-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
-  color: var(--text);
-  cursor: pointer;
-}
-
-.fork-check-row.is-disabled {
-  opacity: 0.48;
-  cursor: not-allowed;
-}
-
-.fork-check-row input {
-  width: 15px;
-  height: 15px;
-  margin: 0;
-  accent-color: var(--accent);
-  flex: none;
-}
-
-.fork-check-label {
-  min-width: 0;
-}
-
-.fork-check-note {
-  margin-left: auto;
-  font-size: 11.5px;
-  color: var(--faint);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 48%;
-}
-
-.fork-card-actions {
-  justify-content: flex-end;
-  gap: 8px;
-}
-
-.fork-card-actions .primary {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
+  .handoff-composer .handoff-exit-btn {
+    width: 32px;
+    height: 32px;
+  }
 }
 
 .handover-member .fork-tag-pill {
