@@ -1883,6 +1883,21 @@ export class Store {
     return rows.map(toEvent);
   }
 
+  /** Number of started turns for each requested thread, indexed by thread id. */
+  turnCounts(threadIds: string[]): Map<string, number> {
+    const counts = new Map<string, number>();
+    const unique = [...new Set(threadIds)];
+    for (let i = 0; i < unique.length; i += 500) {
+      const batch = unique.slice(i, i + 500);
+      const placeholders = batch.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(`SELECT thread_id, COUNT(*) AS n FROM events WHERE type = 'turn.started' AND thread_id IN (${placeholders}) GROUP BY thread_id`)
+        .all(...batch) as Array<{ thread_id: string; n: number }>;
+      for (const row of rows) counts.set(row.thread_id, row.n);
+    }
+    return counts;
+  }
+
   /**
    * One page of a thread's history: the events just before `beforeSeq`, or the end of the log
    * when that is left out. A page begins where a turn begins, so the reader never gets an answer

@@ -6,7 +6,7 @@ import { listProjectDirectories } from './project-directories.js';
 import { ContextHistory, integer, shellArgument, type HistorySnapshot } from './context-history.js';
 import type { ChainSegment } from './handover.js';
 import type { Store } from './store.js';
-import type { ThreadManager } from './threads.js';
+import type { RelatedThreadItem, RelatedThreadListing, ThreadManager } from './threads.js';
 
 export interface ContextReference {
   id: string;
@@ -212,6 +212,63 @@ export class ContextReferences {
     }) } : {}) };
   }
 
+  /** Unified directory of every conversation linked to `owner`: fork family, teammates, handover chain, and attached thread references. */
+  private related(owner: string, chain: ChainSegment[]): RelatedThreadListing {
+    const base = this.manager.forkFamilyList(owner);
+    const seen = new Set<string>([owner, ...base.threads.map(t => t.id)]);
+    const extras: Array<{ id: string; kind: 'handover' | 'reference'; referenceId?: string; command: string }> = [];
+
+    for (const segment of chain) {
+      if (seen.has(segment.id)) continue;
+      seen.add(segment.id);
+      extras.push({ id: segment.id, kind: 'handover', command: `calli history ${shellArgument(segment.id)} --turns 6` });
+    }
+    for (const refId of this.ids(owner)) {
+      let reference: ContextReference;
+      try {
+        reference = this.get(refId);
+        if (reference.kind !== 'thread' || !reference.sourceId) continue;
+        this.check(reference);
+      } catch {
+        continue;
+      }
+      if (seen.has(reference.sourceId)) continue;
+      seen.add(reference.sourceId);
+      const command = reference.turnId
+        ? `calli references ${shellArgument(reference.id)} --turn ${shellArgument(reference.turnId)}`
+        : `calli references ${shellArgument(reference.id)} --turns 6`;
+      extras.push({ id: reference.sourceId, kind: 'reference', referenceId: reference.id, command });
+    }
+
+    if (!extras.length) return base;
+    const counts = this.store.turnCounts(extras.map(e => e.id));
+    const added: RelatedThreadItem[] = [];
+    for (const extra of extras) {
+      const record = this.store.getThread(extra.id);
+      if (!record) continue;
+      added.push({
+        id: record.id,
+        kind: extra.kind,
+        title: record.title,
+        tag: record.forkTag ?? null,
+        agent: record.agent,
+        status: record.status === 'running' ? 'running' : 'idle',
+        done: Boolean(record.doneAt),
+        archived: Boolean(record.archivedAt),
+        turns: counts.get(record.id) ?? 0,
+        updatedAt: record.updatedAt,
+        ...(extra.referenceId ? { referenceId: extra.referenceId } : {}),
+        command: extra.command,
+      });
+    }
+    const threads = [...base.threads, ...added].sort((a, b) => {
+      if (a.archived !== b.archived) return a.archived ? 1 : -1;
+      return 0;
+    });
+    const archived = threads.filter(t => t.archived).length;
+    return { ...base, total: threads.length, active: threads.length - archived, archived, threads };
+  }
+
   /** Dynamic permission checks share exactly the route shown by the handover outline. */
   async command(owner: string, input: Record<string, unknown>) {
     if (owner === 'operator') throw new HttpError(403, 'history requires thread-scoped credentials');
@@ -220,6 +277,7 @@ export class ContextReferences {
     if (input.op === 'handover') return { threadId: owner, scope: 'self-and-ancestors',
       segments: await Promise.all(chain.map(async segment => ({ ...segment, ...await this.manager.handoverLocation(segment.id),
         command: `calli history ${shellArgument(segment.id)} --user-inputs` }))), missingSource: null };
+    if (input.op === 'related') return this.related(owner, chain);
     if (input.op !== 'history') throw new HttpError(403, 'history credentials are read-only');
     if (typeof input.target !== 'string' || !input.target) throw new HttpError(400, 'thread id is required');
     let segments = chain.filter(segment => segment.id === input.target);

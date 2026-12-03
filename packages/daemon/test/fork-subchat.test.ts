@@ -1,20 +1,25 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import type { AddressInfo } from 'node:net';
 import { AgentRegistry } from '../src/agents.js';
 import { AttachmentStore } from '../src/attachments.js';
+import { BorrowingService } from '../src/borrowing.js';
+import { borrowingServer } from '../src/borrowing-server.js';
 import { CoordinationManager, coordinationServer } from '../src/coordination.js';
 import { createHttpServer, listenPrivate } from '../src/http.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
 import { askedText } from '../src/util.js';
 
+const execFileAsync = promisify(execFile);
 const here = dirname(fileURLToPath(import.meta.url));
+const calliBin = join(here, '../bin/calli');
 
 async function setup() {
   const dir = mkdtempSync(join(tmpdir(), 'calli-fork-subchat-'));
@@ -67,7 +72,7 @@ async function setup() {
     rmSync(dir, { recursive: true, force: true });
   };
 
-  return { dir, store, manager, coordination, req, idle, close };
+  return { dir, store, manager, coordination, registry, req, idle, close };
 }
 
 test('grouped fork keeps same cwd, supports optional firstMessage and forkTag, and enables bidirectional on-demand history', async () => {
@@ -489,6 +494,236 @@ test('lightweight fork accepts images (with text or image-only), injects 0-token
     assert.equal(withEffort.model, 'fake/think');
     assert.equal(withEffort.effort, 'high');
     await h.idle(withEffort.id);
+  } finally {
+    await h.close();
+  }
+});
+
+test('calli related lists full linked conversations (>12 siblings, teammates, archived, attached references) via both sockets, and <calli-forks> reports omissions', async () => {
+  const h = await setup();
+  const toolsSock = join(h.dir, 'tools.sock');
+  const borrowing = new BorrowingService(h.store, h.manager, h.registry.adapters, join(h.dir, 'data'), toolsSock);
+  const toolsIpc = borrowingServer(borrowing);
+  await listenPrivate(toolsIpc, toolsSock);
+  const runCalli = async (args: string[], env: Record<string, string>) => {
+    const { stdout } = await execFileAsync(process.execPath, [calliBin, ...args], { env: { ...process.env, ...env } });
+    return JSON.parse(stdout);
+  };
+  try {
+    const root = await h.manager.createThread({ agent: 'pi-a', cwd: h.dir, title: '企微迁移主方案' });
+    await h.manager.startTurn(root.id, { text: '主线先定整体框架', fromUser: true });
+    await h.idle(root.id);
+
+    const outsider = await h.manager.createThread({ agent: 'pi-a', cwd: h.dir, title: '无关会话' });
+    await h.manager.startTurn(outsider.id, { text: '机密外部会话', fromUser: true });
+    await h.idle(outsider.id);
+
+    const referenced = await h.manager.createThread({ agent: 'pi-b', cwd: h.dir, title: '跨话题参考会话' });
+    await h.manager.startTurn(referenced.id, { text: '跨话题参考的关键约束条件', fromUser: true });
+    await h.idle(referenced.id);
+    const refRecord = h.manager.references.create({ kind: 'thread', sourceId: referenced.id, pointer: true });
+
+    // Create 14 active siblings (mix of fork/handoff/ask), with real turns on the earliest one to verify turn counts & overflow reading.
+    const siblings: Array<{ id: string; title: string }> = [];
+    for (let i = 1; i <= 14; i++) {
+      const kind = i === 1 ? 'fork' : i === 2 ? 'ask' : 'handoff';
+      const child = await h.manager.createThread({
+        agent: i % 2 === 0 ? 'pi-b' : 'pi-a',
+        cwd: h.dir,
+        title: `子对话 ${String(i).padStart(2, '0')}`,
+        forkGroup: root.id,
+        forkKind: kind,
+        forkTag: i <= 2 ? `标签${i}` : null,
+      });
+      if (i === 1) {
+        await h.manager.startTurn(child.id, { text: '最早子对话第一轮结论：方案一通过', fromUser: true });
+        await h.idle(child.id);
+        await h.manager.startTurn(child.id, { text: '最早子对话第二轮补充', fromUser: true });
+        await h.idle(child.id);
+      }
+      // Make timestamps strictly ordered so child 01..02 fall outside the top 12 shown in <calli-forks>.
+      h.store.db
+        .prepare('UPDATE threads SET updated_at = ? WHERE id = ?')
+        .run(`2026-12-01T00:${String(i).padStart(2, '0')}:00.000Z`, child.id);
+      siblings.push({ id: child.id, title: child.title });
+    }
+
+    // Create 1 sibling that will be archived after collaboration settles (also exercises digest invalidation).
+    const archivedChild = await h.manager.createThread({
+      agent: 'pi-b',
+      cwd: h.dir,
+      title: '已归档实验结论',
+      forkGroup: root.id,
+      forkKind: 'handoff',
+      forkTag: '实验',
+    });
+    await h.manager.startTurn(archivedChild.id, { text: '归档前的实验核心结论', fromUser: true });
+    await h.idle(archivedChild.id);
+
+    // Enable collaboration on root and spawn 1 local teammate (not in forkGroup).
+    await h.coordination.enable(root.id);
+    const rootCoordEnv = h.coordination.environment(root.id)!;
+    const spawned = await h.coordination.command(root.id, {
+      op: 'spawn',
+      agent: 'pi-b',
+      name: 'ab-eval',
+      text: '执行 full32 交替 A/B 实验',
+      requestId: 'req-spawn-1',
+    }) as { to: string };
+    const teammateId = spawned.to;
+    for (let i = 0; i < 300; i++) {
+      const done = h.store.listEventsOfType(teammateId, 'turn.done').length > 0;
+      if (done && h.manager.getThread(teammateId).status !== 'running' && h.manager.getThread(root.id).status !== 'running') break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    await new Promise((r) => setTimeout(r, 50));
+    await h.idle(root.id);
+
+    // Archive now so the next user turn is guaranteed to see a fresh <calli-forks> digest.
+    h.store.updateThread(archivedChild.id, { archivedAt: '2026-12-01T12:00:00.000Z' });
+
+    // 1. Root turn carries <calli-forks> with top 12 active siblings + omission summary pointing to `calli related`,
+    //    and attaches an explicit @-reference to another topic.
+    await h.manager.startTurn(root.id, { text: '帮我总结所有子对话', fromUser: true, references: [refRecord.id] });
+    await h.idle(root.id);
+    const rootTurn = h.store.listEventsOfType(root.id, 'turn.started').at(-1)!;
+    const rawPrompt = String(rootTurn.data.text);
+    const block = rawPrompt.match(/<calli-forks>[\s\S]*?<\/calli-forks>/)?.[0] ?? '';
+    assert.ok(block, 'root prompt includes <calli-forks>');
+    const listedLines = block.split('\n').filter((line) => line.startsWith('- '));
+    assert.equal(listedLines.length, 12, '<calli-forks> stays bounded to 12 active siblings');
+    assert.match(block, /子对话 14/);
+    assert.doesNotMatch(block, /子对话 01/);
+    assert.match(block, /共 16 个关联会话，此处仅列最近 12 个（另有 4 个未列出，含 1 个协作、1 个已归档），查看全部请用 `calli related`。/);
+    assert.ok(askedText(rawPrompt).includes('帮我总结所有子对话'));
+    assert.doesNotMatch(String(rootTurn.data.displayText ?? ''), /<calli-forks>/);
+
+    // 2. Real CLI `calli related` via CALLI_TOOLS_SOCKET returns all 17 linked threads (16 family + 1 attached reference) and excludes outsider.
+    const rootToolsEnv = borrowing.environment(root.id)!;
+    const listedTools = await runCalli(['related'], rootToolsEnv);
+    assert.equal(listedTools.threadId, root.id);
+    assert.equal(listedTools.rootId, root.id);
+    assert.equal(listedTools.total, 17);
+    assert.equal(listedTools.active, 16);
+    assert.equal(listedTools.archived, 1);
+    assert.equal(listedTools.threads.length, 17);
+    assert.ok(!listedTools.threads.some((f: any) => f.id === outsider.id), 'outsider must not appear');
+    assert.equal(listedTools.threads.at(-1).id, archivedChild.id, 'archived sibling sorts after active ones');
+    assert.equal(listedTools.threads.at(-1).archived, true);
+    assert.equal(listedTools.threads.at(-1).turns, 1);
+
+    const earliest = listedTools.threads.find((f: any) => f.id === siblings[0].id);
+    assert.equal(earliest.kind, 'fork');
+    assert.equal(earliest.tag, '标签1');
+    assert.equal(earliest.turns, 2);
+    assert.equal(earliest.command, `calli history '${siblings[0].id}' --turns 6`);
+
+    const askItem = listedTools.threads.find((f: any) => f.id === siblings[1].id);
+    assert.equal(askItem.kind, 'ask');
+    assert.equal(askItem.tag, '标签2');
+
+    const teamItem = listedTools.threads.find((f: any) => f.id === teammateId);
+    assert.equal(teamItem.kind, 'team');
+    assert.equal(teamItem.memberName, 'ab-eval');
+    assert.ok(teamItem.turns >= 1);
+    assert.equal(teamItem.command, `calli history '${teammateId}' --turns 6`);
+
+    const refItem = listedTools.threads.find((f: any) => f.id === referenced.id);
+    assert.equal(refItem.kind, 'reference');
+    assert.equal(refItem.referenceId, refRecord.id);
+    assert.equal(refItem.turns, 1);
+    assert.equal(refItem.command, `calli references '${refRecord.id}' --turns 6`);
+
+    // 3. Overflow sibling (#1 outside top 12), archived sibling, teammate, and attached reference are all readable via CLI.
+    const histEarliest = await runCalli(['history', siblings[0].id, '--turns', '6'], rootToolsEnv);
+    assert.ok(histEarliest.turns.some((t: any) => String(t.question).includes('方案一通过')));
+    const histArchived = await runCalli(['history', archivedChild.id, '--turns', '6'], rootToolsEnv);
+    assert.ok(histArchived.turns.some((t: any) => String(t.question).includes('实验核心结论')));
+    const histTeam = await runCalli(['history', teammateId, '--turns', '6'], rootToolsEnv);
+    assert.ok(histTeam.turns.some((t: any) => String(t.question).includes('full32 交替 A/B')));
+    const histRef = await runCalli(['references', refRecord.id, '--turns', '6'], rootToolsEnv);
+    assert.ok(histRef.turns.some((t: any) => String(t.question).includes('关键约束条件')));
+
+    // 4. Real CLI `calli related` also works via CALLI_HANDOVER_SOCKET alone (without tools credentials).
+    const handoverOnlyEnv = {
+      CALLI_HANDOVER_SOCKET: rootCoordEnv.CALLI_HANDOVER_SOCKET,
+      CALLI_HANDOVER_KEY: rootCoordEnv.CALLI_HANDOVER_KEY,
+      CALLI_TOOLS_SOCKET: '',
+      CALLI_TOOLS_KEY: '',
+    };
+    const listedHandover = await runCalli(['related'], handoverOnlyEnv);
+    assert.deepEqual(listedHandover, listedTools);
+
+    // 5. From a sibling thread, `calli related` lists root first and includes root's teammate; sibling can read teammate history.
+    const childToolsEnv = borrowing.environment(siblings[0].id)!;
+    const fromChild = await runCalli(['related'], childToolsEnv);
+    assert.equal(fromChild.rootId, root.id);
+    assert.equal(fromChild.total, 16);
+    assert.equal(fromChild.threads[0].id, root.id);
+    assert.equal(fromChild.threads[0].kind, 'root');
+    assert.ok(fromChild.threads.some((f: any) => f.id === teammateId && f.kind === 'team'));
+    const childReadsTeam = await runCalli(['history', teammateId, '--turns', '6'], childToolsEnv);
+    assert.ok(childReadsTeam.turns.some((t: any) => String(t.question).includes('full32 交替 A/B')));
+
+    // 6. Extra arguments to `calli related` are rejected cleanly.
+    await assert.rejects(
+      execFileAsync(process.execPath, [calliBin, 'related', 'unexpected'], { env: { ...process.env, ...rootToolsEnv } }),
+      /Use calli related without arguments/,
+    );
+  } finally {
+    await borrowing.dispose();
+    toolsIpc.closeAllConnections?.();
+    await new Promise<void>((r) => toolsIpc.close(() => r()));
+    await h.close();
+  }
+});
+
+test('<calli-forks> deduplicates unchanged turns via injections and re-injects when siblings change or are all archived', async () => {
+  const h = await setup();
+  try {
+    const root = await h.manager.createThread({ agent: 'pi-a', cwd: h.dir, title: '去重主线' });
+    const childA = await h.manager.createThread({
+      agent: 'pi-a',
+      cwd: h.dir,
+      title: '子线 A',
+      forkGroup: root.id,
+      forkKind: 'fork',
+    });
+
+    // Turn 1: injects <calli-forks> with child A (no omission line since all siblings fit).
+    await h.manager.startTurn(root.id, { text: '第一轮', fromUser: true });
+    await h.idle(root.id);
+    const turn1 = String(h.store.listEventsOfType(root.id, 'turn.started').at(-1)!.data.text);
+    assert.match(turn1, /<calli-forks>[\s\S]*子线 A[\s\S]*<\/calli-forks>/);
+    assert.doesNotMatch(turn1, /calli related/);
+
+    // Turn 2: siblings unchanged -> <calli-forks> is skipped by injection dedup.
+    await h.manager.startTurn(root.id, { text: '第二轮', fromUser: true });
+    await h.idle(root.id);
+    const turn2 = String(h.store.listEventsOfType(root.id, 'turn.started').at(-1)!.data.text);
+    assert.doesNotMatch(turn2, /<calli-forks>/);
+
+    // Turn 3: adding child B changes the block digest -> <calli-forks> re-injects immediately.
+    const childB = await h.manager.createThread({
+      agent: 'pi-b',
+      cwd: h.dir,
+      title: '子线 B',
+      forkGroup: root.id,
+      forkKind: 'handoff',
+      forkTag: '补充',
+    });
+    await h.manager.startTurn(root.id, { text: '第三轮', fromUser: true });
+    await h.idle(root.id);
+    const turn3 = String(h.store.listEventsOfType(root.id, 'turn.started').at(-1)!.data.text);
+    assert.match(turn3, /<calli-forks>[\s\S]*\[补充\] 子线 B[\s\S]*<\/calli-forks>/);
+
+    // Turn 4: archiving every sibling still leaves a compact pointer to `calli related`.
+    h.store.updateThread(childA.id, { archivedAt: '2026-12-01T12:00:00.000Z' });
+    h.store.updateThread(childB.id, { archivedAt: '2026-12-01T12:01:00.000Z' });
+    await h.manager.startTurn(root.id, { text: '第四轮', fromUser: true });
+    await h.idle(root.id);
+    const turn4 = String(h.store.listEventsOfType(root.id, 'turn.started').at(-1)!.data.text);
+    assert.match(turn4, /<calli-forks>[\s\S]*2 个关联会话（含 2 个已归档）[\s\S]*`calli related`[\s\S]*<\/calli-forks>/);
   } finally {
     await h.close();
   }

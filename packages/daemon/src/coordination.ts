@@ -234,6 +234,43 @@ export class CoordinationManager {
     if (!t) return [];
     return [t.rootId, ...t.members.map(m => m.id), ...(t.retiredMembers?.map(m => m.id) ?? [])];
   }
+  /** Lead and member descriptors for `id`'s collaboration, so sibling listings can include teammates. */
+  familyMembers(id: string): {
+    rootId: string;
+    members: Array<{
+      id: string;
+      name: string;
+      host?: string;
+      retired: boolean;
+      title?: string;
+      agent?: string;
+      status?: 'running' | 'idle';
+      updatedAt?: string;
+    }>;
+  } | null {
+    const t = this.team(id);
+    if (!t) return null;
+    const describe = (m: Member, retired: boolean) => {
+      const remote = m.host ? this.remoteViews.get(m.id) : undefined;
+      return {
+        id: m.id,
+        name: m.name,
+        ...(m.host ? { host: m.host } : {}),
+        retired,
+        ...(typeof remote?.title === 'string' ? { title: remote.title } : {}),
+        ...(typeof remote?.agent === 'string' ? { agent: remote.agent } : {}),
+        ...(typeof remote?.status === 'string' ? { status: remote.status === 'running' ? 'running' as const : 'idle' as const } : {}),
+        ...(typeof remote?.updatedAt === 'string' ? { updatedAt: remote.updatedAt } : {}),
+      };
+    };
+    return {
+      rootId: t.rootId,
+      members: [
+        ...t.members.map(m => describe(m, false)),
+        ...(t.retiredMembers ?? []).map(m => describe(m, true)),
+      ],
+    };
+  }
   private team(id: string): Team | undefined {
     return this.teams.get(id) ?? [...this.teams.values()].find(t => t.members.some(m => m.id === id) || t.retiredMembers?.some(m => m.id === id));
   }

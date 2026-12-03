@@ -1,6 +1,7 @@
 import { SessionWarmups, type WarmSession } from './session-warmups.js';
 import { applyModelPreference, readModelPreferences, type DraftModelPreference, type DraftModelPreferences, type ModelPreferencePatch } from './model-preferences.js';
 import { PreviewNotes } from './preview-notes.js';
+import { shellArgument } from './context-history.js';
 import { ContextReferences, referenceBody, referenceDisplay } from './context-references.js';
 import { GitManager, gitWorktreeRoot } from './git.js';
 import { PersonalBriefSchedule } from './personal-brief-schedule.js';
@@ -313,6 +314,37 @@ export interface AgentInfo {
 }
 
 export { HttpError };
+
+export type RelatedThreadKind = 'root' | 'fork' | 'handoff' | 'ask' | 'team' | 'handover' | 'reference';
+
+export interface RelatedThreadItem {
+  id: string;
+  kind: RelatedThreadKind;
+  title: string;
+  tag: string | null;
+  agent: string | null;
+  status: 'running' | 'idle';
+  done: boolean;
+  archived: boolean;
+  turns: number;
+  updatedAt: string | null;
+  memberName?: string;
+  retired?: boolean;
+  remote?: boolean;
+  referenceId?: string;
+  command: string | null;
+}
+
+export interface RelatedThreadListing {
+  threadId: string;
+  rootId: string;
+  total: number;
+  active: number;
+  archived: number;
+  threads: RelatedThreadItem[];
+}
+
+const FORK_DIRECTORY_LIMIT = 12;
 
 interface PendingApproval {
   threadId: string;
@@ -1012,50 +1044,173 @@ export class ThreadManager {
   }
 
   /**
+   * Collects every related conversation in the same grouped fork family, direct fork/handover
+   * lineage, or attached collaboration (excluding `threadId` itself).
+   */
+  private collectForkFamily(threadId: string) {
+    const self = this.store.getThread(threadId);
+    if (!self) return null;
+    const selfTeam = this.coordination?.familyMembers(threadId) ?? null;
+    const teamRootRecord = selfTeam ? this.store.getThread(selfTeam.rootId) : null;
+    const rootId = self.forkGroup ?? (selfTeam ? (teamRootRecord?.forkGroup || selfTeam.rootId) : self.id);
+    const rootTeam = rootId !== threadId ? (this.coordination?.familyMembers(rootId) ?? null) : null;
+
+    const teamById = new Map<string, NonNullable<typeof selfTeam>['members'][number]>();
+    for (const m of [...(selfTeam?.members ?? []), ...(rootTeam?.members ?? [])]) {
+      if (!teamById.has(m.id)) teamById.set(m.id, m);
+    }
+
+    const activeThreads = this.store.listThreads();
+    const archivedThreads = this.store.listThreads({ archived: true });
+    const all = [...activeThreads, ...archivedThreads];
+    const byId = new Map(all.map((t) => [t.id, t]));
+    const activeRank = new Map(activeThreads.map((t, index) => [t.id, index]));
+
+    const ids = new Set<string>();
+    const hasGroupedForks = Boolean(self.forkGroup) || all.some((t) => t.forkGroup === rootId);
+    if (hasGroupedForks) {
+      ids.add(rootId);
+      for (const t of all) {
+        if (t.forkGroup === rootId) ids.add(t.id);
+      }
+    }
+    // Include direct fork/handover lineage (ancestors + direct children) for non-grouped forks.
+    let cursor = self.forkedFrom ?? self.handover?.sourceId ?? null;
+    while (cursor && !ids.has(cursor)) {
+      ids.add(cursor);
+      const parent = byId.get(cursor) ?? this.store.getThread(cursor);
+      cursor = parent?.forkedFrom ?? parent?.handover?.sourceId ?? null;
+    }
+    for (const t of all) if (t.forkedFrom === threadId) ids.add(t.id);
+    if (selfTeam) {
+      ids.add(selfTeam.rootId);
+      for (const m of selfTeam.members) ids.add(m.id);
+    }
+    if (rootTeam) {
+      ids.add(rootTeam.rootId);
+      for (const m of rootTeam.members) ids.add(m.id);
+    }
+    ids.delete(threadId);
+
+    const entries = [...ids]
+      .map((id) => {
+        const record = byId.get(id) ?? null;
+        const member = teamById.get(id) ?? null;
+        if (!record && !member) return null;
+        const kind: RelatedThreadKind = member
+          ? 'team'
+          : id === rootId && !record!.forkGroup
+            ? 'root'
+            : (record!.forkKind ?? (record!.agentSessionId && record!.forkedFrom ? 'fork' : 'handoff'));
+        const remote = Boolean(member?.host && !record);
+        const archived = Boolean(record?.archivedAt);
+        const inActiveForkGroup = Boolean(
+          record && !record.archivedAt && !member && hasGroupedForks && (record.id === rootId || record.forkGroup === rootId),
+        );
+        return {
+          id,
+          kind,
+          record,
+          member,
+          remote,
+          archived,
+          inActiveForkGroup,
+          rank: activeRank.get(id) ?? Number.MAX_SAFE_INTEGER,
+        };
+      })
+      .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+
+    return { rootId, hasGroupedForks, entries };
+  }
+
+  /**
    * Every thread ID in the same grouped fork family (and any collaboration on it),
    * so related conversations can read each other on demand via `calli history`.
    */
   forkFamilyIds(threadId: string): Set<string> {
-    const out = new Set<string>();
-    const self = this.store.getThread(threadId);
-    if (!self) return out;
-    const all = [...this.store.listThreads(), ...this.store.listThreads({ archived: true })];
-    const rootId = self.forkGroup ?? self.id;
-    const hasForks = Boolean(self.forkGroup) || all.some((t) => t.forkGroup === rootId);
-    if (hasForks) {
-      out.add(rootId);
-      for (const t of all) {
-        if (t.forkGroup === rootId) out.add(t.id);
-      }
-    }
-    // Include direct fork lineage (ancestors + direct children) for non-grouped lightweight forks.
-    let cursor = self.forkedFrom ?? self.handover?.sourceId ?? null;
-    while (cursor && !out.has(cursor)) {
-      out.add(cursor);
-      const parent = this.store.getThread(cursor);
-      cursor = parent?.forkedFrom ?? parent?.handover?.sourceId ?? null;
-    }
-    for (const t of all) if (t.forkedFrom === threadId) out.add(t.id);
-    // Also allow lead and collaboration members to read each other on demand.
-    for (const cid of this.coordination?.familyIds(threadId) ?? []) out.add(cid);
-    out.delete(threadId);
-    return out;
+    const family = this.collectForkFamily(threadId);
+    if (!family) return new Set<string>();
+    return new Set(family.entries.filter((e) => !e.remote).map((e) => e.id));
+  }
+
+  /** Complete sibling/family directory, including teammates and archived threads. */
+  forkFamilyList(threadId: string): RelatedThreadListing {
+    const family = this.collectForkFamily(threadId);
+    if (!family) return { threadId, rootId: threadId, total: 0, active: 0, archived: 0, threads: [] };
+    const localIds = family.entries.filter((e) => !e.remote).map((e) => e.id);
+    const counts = this.store.turnCounts(localIds);
+
+    const sorted = [...family.entries].sort((a, b) => {
+      if (a.archived !== b.archived) return a.archived ? 1 : -1;
+      if (!a.archived && (a.kind === 'root') !== (b.kind === 'root')) return a.kind === 'root' ? -1 : 1;
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      const timeA = a.record?.updatedAt ?? a.member?.updatedAt ?? '';
+      const timeB = b.record?.updatedAt ?? b.member?.updatedAt ?? '';
+      return timeB.localeCompare(timeA);
+    });
+
+    const threads: RelatedThreadItem[] = sorted.map((e) => {
+      const status: 'running' | 'idle' = e.record
+        ? (e.record.status === 'running' ? 'running' : 'idle')
+        : (e.member?.status === 'running' ? 'running' : 'idle');
+      return {
+        id: e.id,
+        kind: e.kind,
+        title: e.record?.title ?? e.member?.title ?? e.member?.name ?? e.id,
+        tag: e.record?.forkTag ?? null,
+        agent: e.record?.agent ?? e.member?.agent ?? null,
+        status,
+        done: Boolean(e.record?.doneAt),
+        archived: e.archived,
+        turns: e.remote ? 0 : (counts.get(e.id) ?? 0),
+        updatedAt: e.record?.updatedAt ?? e.member?.updatedAt ?? null,
+        ...(e.member ? { memberName: e.member.name, ...(e.member.retired ? { retired: true } : {}) } : {}),
+        ...(e.remote ? { remote: true } : {}),
+        command: e.remote ? null : `calli history ${shellArgument(e.id)} --turns 6`,
+      };
+    });
+
+    const archived = threads.filter((f) => f.archived).length;
+    return {
+      threadId,
+      rootId: family.rootId,
+      total: threads.length,
+      active: threads.length - archived,
+      archived,
+      threads,
+    };
   }
 
   /** Compact, on-demand directory of sibling conversations in the same grouped fork family. */
   private forkDirectoryBlock(thread: ThreadRecord): string | null {
-    const rootId = thread.forkGroup ?? thread.id;
-    const all = this.store.listThreads();
-    const grouped = all.filter((t) => t.forkGroup === rootId);
-    if (!grouped.length) return null;
-    const ids = new Set<string>([rootId, ...grouped.map((t) => t.id)]);
-    ids.delete(thread.id);
-    const peers = all.filter((t) => ids.has(t.id)).slice(0, 12);
-    if (!peers.length) return null;
-    const lines = peers.map((t) => {
-      const label = !t.forkGroup ? `主会话「${t.title}」` : t.forkTag ? `[${t.forkTag}] ${t.title}` : t.title;
-      return `- ${label}（id: ${t.id}，状态: ${t.status === 'running' ? '运行中' : '空闲'}）`;
+    const family = this.collectForkFamily(thread.id);
+    if (!family || !family.hasGroupedForks || !family.entries.length) return null;
+
+    const shown = family.entries
+      .filter((e) => e.inActiveForkGroup && e.record)
+      .sort((a, b) => a.rank - b.rank)
+      .slice(0, FORK_DIRECTORY_LIMIT);
+    const shownIds = new Set(shown.map((e) => e.id));
+    const omitted = family.entries.filter((e) => !shownIds.has(e.id));
+    const teamOmitted = omitted.filter((e) => e.kind === 'team').length;
+    const archivedOmitted = omitted.filter((e) => e.archived).length;
+    const notes: string[] = [];
+    if (teamOmitted) notes.push(`${teamOmitted} 个协作`);
+    if (archivedOmitted) notes.push(`${archivedOmitted} 个已归档`);
+
+    if (!shown.length) {
+      const detail = notes.length ? `（含 ${notes.join('、')}）` : '';
+      return `<calli-forks>\n同工作区共有 ${family.entries.length} 个关联会话${detail}，按需查看完整列表请用 \`calli related\`，读成对问答用 \`calli history <id> --turns 6\`。\n</calli-forks>`;
+    }
+
+    const lines = shown.map(({ record: t }) => {
+      const label = !t!.forkGroup ? `主会话「${t!.title}」` : t!.forkTag ? `[${t!.forkTag}] ${t!.title}` : t!.title;
+      return `- ${label}（id: ${t!.id}，状态: ${t!.status === 'running' ? '运行中' : '空闲'}）`;
     });
+    if (omitted.length) {
+      const extra = notes.length ? `，含 ${notes.join('、')}` : '';
+      lines.push(`共 ${family.entries.length} 个关联会话，此处仅列最近 ${shown.length} 个（另有 ${omitted.length} 个未列出${extra}），查看全部请用 \`calli related\`。`);
+    }
     return `<calli-forks>\n同工作区关联会话（按需只读；平时不要主动读取，需要接着做或对照细节时用 \`calli history <id> --turns 6\` 查成对问答，\`--user-inputs\` 仅作轮次目录）：\n${lines.join('\n')}\n</calli-forks>`;
   }
 

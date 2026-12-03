@@ -18,6 +18,7 @@ calli remote exec MACHINE [--timeout SECONDS] [--input-file FILE|-] [--json] (--
 calli remote ls MEMBER [PATH]
 calli remote read MEMBER PATH [--offset N] [--limit N]
 calli remote write MEMBER PATH --file FILE|- [--expect-hash HASH]
+calli related
 calli handover
 calli history THREAD_ID [--before TURN_CURSOR] [--turns N]
 calli history THREAD_ID --turn TURN_ID [--offset N --snapshot SNAPSHOT]
@@ -40,6 +41,7 @@ History options:
 Pages preview up to 4000 answer characters and the latest 30 tools per round; length/truncated and toolCount/toolsOmitted describe omissions.
 Run answer.fullText.command to read a truncated answer, then each response's command to continue; null means the end.
 Do not combine --turn with --before or --turns. If calli is not on PATH, use "$CALLI_BIN_DIR/calli".
+calli related lists every conversation linked to this thread (subchats, teammates, handover ancestors and attached references) with read commands.
 Handover commands are read-only and use CALLI_HANDOVER_SOCKET / CALLI_HANDOVER_KEY; collaboration is not required.
 calli team ls
 calli team run NAME|ID [--cwd DIR] --task-file FILE|-
@@ -205,7 +207,7 @@ try {
     const [op, ...rest] = args;
     const input = { op };
     if (rest[0] && !rest[0].startsWith('--')) input.target = rest.shift();
-    const readonly = op === 'handover' || op === 'history';
+    const readonly = op === 'handover' || op === 'history' || op === 'related';
     if (op === 'dirs' && rest[0] && !rest[0].startsWith('--')) input.path = rest.shift();
     const names = readonly ? { '--before': 'before', '--turns': 'turns', '--turn': 'turn', '--offset': 'offset', '--snapshot': 'snapshot', '--tool': 'tool', '--tools': 'tools', '--input': 'input', '--answer': 'answer', '--cursor': 'cursor', '--segment': 'segment' } : { '--agent': 'agent', '--name': 'name', '--cwd': 'cwd', '--model': 'model', '--effort': 'effort', '--request-id': 'requestId', '--message-file': 'file', '--handoff-file': 'handoffFile' };
     while (rest.length) {
@@ -229,8 +231,8 @@ try {
       delete input.handoffFile;
       if (input.handoff.length > 64000) throw new Error('The handoff file is over the 64000 character limit.');
     }
-    if (op === 'handover' && Object.keys(input).length > 1) throw new Error('Use calli handover without arguments.');
-    if (op === 'history' && !input.target) throw new Error('Give a thread ID from calli handover.');
+    if ((op === 'handover' || op === 'related') && Object.keys(input).length > 1) throw new Error(`Use calli ${op} without arguments.`);
+    if (op === 'history' && !input.target) throw new Error('Give a thread ID from calli related or calli handover.');
     send(input, readonly);
   }
 } catch (err) { console.error(err.message); process.exitCode = 1; }
