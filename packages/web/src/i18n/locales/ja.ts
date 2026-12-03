@@ -116,6 +116,8 @@ export const ja: Messages = {
   'actions.editForkTagTitle': '用途タグを編集',
   'sidebar.parallel': (n: number) => `並行 ${n}`,
   'sidebar.addForkSubchat': '新しい分岐で引き継ぐ',
+  'sidebar.expandMoreBranches': (n: number) => `ほか ${n} 件の分岐を展開`,
+  'sidebar.parentDone': '親スレッド完了',
   'sidebar.forkHandedOver': 'この分岐内に引き継ぎ履歴あり',
   'sidebar.kind.fork': '分岐',
   'sidebar.kind.handoff': '引き継ぎ',

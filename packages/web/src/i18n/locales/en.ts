@@ -118,6 +118,8 @@ export const en: Messages = {
   'actions.editForkTagTitle': 'Edit purpose tag',
   'sidebar.parallel': (n: number) => `Parallel ${n}`,
   'sidebar.addForkSubchat': 'Continue in new branch',
+  'sidebar.expandMoreBranches': (n: number) => `Show ${n} more ${n === 1 ? 'branch' : 'branches'}`,
+  'sidebar.parentDone': 'Parent done',
   'sidebar.forkHandedOver': 'Contains handover history',
   'sidebar.kind.fork': 'Fork',
   'sidebar.kind.handoff': 'Continuation',

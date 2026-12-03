@@ -118,6 +118,8 @@ export const zh = {
   'actions.editForkTagTitle': '修改用途标签',
   'sidebar.parallel': (n: number) => `并行 ${n}`,
   'sidebar.addForkSubchat': '接力新分支',
+  'sidebar.expandMoreBranches': (n: number) => `展开其余 ${n} 条分支`,
+  'sidebar.parentDone': '父话题已完成',
   'sidebar.forkHandedOver': '此分叉内有交接记录',
   'sidebar.kind.fork': '原生分叉',
   'sidebar.kind.handoff': '接力继续',

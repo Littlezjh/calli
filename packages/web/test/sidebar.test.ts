@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ExternalSession, Section, Thread } from '../src/api.js';
-import { boardStage, buildActivity, buildMerged, buildSidebar, clampSidebarWidth, externalThreadRow, forkGroupsByRoot, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, snoozeTimeLabel, taggedAgents, threadAttention, withExternalSessions, type HostSource } from '../src/sidebar.js';
+import { boardStage, buildActivity, buildMerged, buildSidebar, clampSidebarWidth, externalThreadRow, forkGroupsByRoot, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, savedSidebarWidth, searchTerms, sidebarAttentionCount, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, withExternalSessions, type HostSource } from '../src/sidebar.js';
 import { threadMark } from '../src/notices.js';
 
 let clock = 0;
@@ -402,4 +402,110 @@ test('locateThreadInSidebar finds direct threads, forked branches, team members,
   assert.deepEqual(locateThreadInSidebar(model, doneFork.id, members, forks), { groupKey: null, parallelParentId: doneLead.id, inDone: true });
   assert.equal(locateThreadInSidebar(model, 'missing', members, forks), null);
   assert.equal(locateThreadInSidebar(model, null, members, forks), null);
+});
+
+test('by activity: parent topic bubbles into priority and today from undone forks, and only waiting team members', () => {
+  const now = new Date(2026, 11, 3, 14, 0);
+  const at = (daysAgo: number, hour = 12) => new Date(2026, 11, 3 - daysAgo, hour).toISOString();
+
+  const oldTopic = thread('old-topic', { title: '架构迁移方案', updatedAt: at(5) });
+  const unreadFork = thread('unread-fork', { title: '查看评论意见', forkGroup: oldTopic.id, forkKind: 'handoff', unread: true, updatedAt: at(0, 13) });
+  const quietFork = thread('quiet-fork', { title: '历史分支', forkGroup: oldTopic.id, forkKind: 'fork', updatedAt: at(2) });
+  const doneFork = thread('done-fork', { title: '已完成分支', forkGroup: oldTopic.id, forkKind: 'fork', unread: true, doneAt: at(0, 13), updatedAt: at(0, 13) });
+
+  const doneParent = thread('done-parent', { title: '已完成父话题', doneAt: at(2), updatedAt: at(2) });
+  const doneParentActiveFork = thread('done-parent-fork', { title: '已完成父话题的新分支', forkGroup: doneParent.id, forkKind: 'fork', unread: true, updatedAt: at(0, 12) });
+
+  const teamLead = thread('team-lead', { title: '协作主控', updatedAt: at(4), coordination: { rootId: 'team-lead', children: 2, paused: false } });
+  const teamFinished = thread('team-finished', { title: '跑完的子成员', unread: true, updatedAt: at(0, 13), coordination: { rootId: 'team-lead', children: 0, paused: false } });
+  const teamWaitingLead = thread('team-wait-lead', { title: '等待审批主控', updatedAt: at(6), coordination: { rootId: 'team-wait-lead', children: 1, paused: false } });
+  const teamWaiting = thread('team-waiting', { title: '卡审批的子成员', waiting: true, waitingReason: 'approval', status: 'running', updatedAt: at(0, 11), coordination: { rootId: 'team-wait-lead', children: 0, paused: false } });
+
+  const todayPlain = thread('today-plain', { title: '今日普通会话', updatedAt: at(0, 10) });
+
+  const all = [
+    oldTopic, unreadFork, quietFork, doneFork,
+    doneParent, doneParentActiveFork,
+    teamLead, teamFinished, teamWaitingLead, teamWaiting,
+    todayPlain,
+  ];
+  const roots = ownRows(all);
+  const forks = forkGroupsByRoot(all);
+  const members = teamMembersByRoot(all);
+
+  // Unread fork bubbles old-topic and done-parent into priority; waiting team member bubbles its lead (ahead of unread); finished team member does NOT bubble team-lead.
+  const model = buildActivity(roots, '', now, null, { forks, members });
+  assert.deepEqual(model.groups.map((g) => [g.key, ids(g.threads)]), [
+    ['priority', ['team-wait-lead', 'old-topic', 'done-parent']],
+    ['today', ['today-plain']],
+    ['week', ['team-lead']],
+  ]);
+  assert.deepEqual(ids(model.done), [], 'done-parent leaves done fold while its nested fork needs attention');
+
+  // Viewing unread-fork clears its unread urgency: old-topic moves smoothly to top of today (from fork updatedAt), not back to week!
+  const reading = buildActivity(roots, '', now, unreadFork.id, { forks, members });
+  assert.deepEqual(reading.groups.map((g) => [g.key, ids(g.threads)]), [
+    ['priority', ['team-wait-lead', 'done-parent']],
+    ['today', ['old-topic', 'today-plain']],
+    ['week', ['team-lead']],
+  ]);
+
+  // Once done-parent-fork is viewed (no longer urgent), done-parent returns cleanly to done fold.
+  const settledDone = buildActivity(roots, '', now, doneParentActiveFork.id, { forks, members });
+  assert.deepEqual(ids(settledDone.done), ['done-parent']);
+  assert.ok(!settledDone.groups.some((g) => g.threads.some((x) => x.id === 'done-parent')));
+
+  // Searching a fork's title finds its parent topic in activity view.
+  const searched = buildActivity(roots, '评论意见', now, null, { forks, members });
+  assert.deepEqual(searched.groups.map((g) => ids(g.threads)), [['old-topic']]);
+
+  // Attention count includes undone forks and waiting team members, excluding done forks and non-waiting team members.
+  assert.equal(sidebarAttentionCount(roots, null, { forks, members }), 3);
+  assert.equal(sidebarAttentionCount(roots, unreadFork.id, { forks, members }), 2);
+});
+
+test('buildMerged bubbles remote host topics when a remote fork completes or a remote team member waits', () => {
+  const now = new Date(2026, 11, 3, 14, 0);
+  const at = (daysAgo: number, hour = 12) => new Date(2026, 11, 3 - daysAgo, hour).toISOString();
+  const remoteRoot = thread('remote-root', { updatedAt: at(6) });
+  const remoteUnreadFork = thread('remote-fork', { forkGroup: remoteRoot.id, forkKind: 'handoff', unread: true, updatedAt: at(0, 13) });
+  const localToday = thread('local-today', { updatedAt: at(0, 12) });
+
+  const merged = buildMerged([
+    { hostId: null, label: '本机', state: 'live', at: at(0, 13), threads: [localToday] },
+    { hostId: 'devbox', label: 'devbox', state: 'live', at: at(0, 13), threads: [remoteRoot, remoteUnreadFork] },
+  ], '', now, null);
+
+  assert.deepEqual(
+    merged.groups.map((g) => [g.key, g.items.map((i) => `${i.hostId ?? 'local'}:${i.thread.id}`)]),
+    [
+      ['priority', ['devbox:remote-root']],
+      ['today', ['local:local-today']],
+    ],
+  );
+});
+
+test('sliceParallelBranches peeks only hot or selected branches in activity mode and orders urgent branches first', () => {
+  const rootId = 'r1';
+  const quietNew = thread('q-new', { forkGroup: rootId, updatedAt: '2026-12-03T12:00:00Z' });
+  const unreadOld = thread('u-old', { forkGroup: rootId, unread: true, updatedAt: '2026-12-01T12:00:00Z' });
+  const waitingOlder = thread('w-older', { forkGroup: rootId, waiting: true, status: 'running', updatedAt: '2026-11-30T12:00:00Z' });
+  const runningMid = thread('run-mid', { forkGroup: rootId, status: 'running', updatedAt: '2026-12-02T12:00:00Z' });
+  const doneFork = thread('d-1', { forkGroup: rootId, doneAt: '2026-12-03T13:00:00Z', updatedAt: '2026-12-03T13:00:00Z' });
+  const forks = [quietNew, unreadOld, waitingOlder, runningMid, doneFork].map((t) => ({ thread: t }));
+
+  // Peek mode shows only waiting -> unread -> running (3 items) and hides the 2 quiet/done branches.
+  const peeked = sliceParallelBranches(forks, [], null, true);
+  assert.deepEqual(peeked.forks.map((f) => f.thread.id), ['w-older', 'u-old', 'run-mid']);
+  assert.equal(peeked.hiddenCount, 2);
+
+  // Full mode shows all branches with urgent first and done last.
+  const full = sliceParallelBranches(forks, [], null, false);
+  assert.deepEqual(full.forks.map((f) => f.thread.id), ['w-older', 'u-old', 'run-mid', 'q-new', 'd-1']);
+  assert.equal(full.hiddenCount, 0);
+
+  // When only quiet branches exist, peek does not hide everything.
+  const quietOnly = sliceParallelBranches([{ thread: quietNew }, { thread: doneFork }], [], null, true);
+  assert.deepEqual(quietOnly.forks.map((f) => f.thread.id), ['q-new', 'd-1']);
+  assert.equal(quietOnly.hiddenCount, 0);
 });
