@@ -1,247 +1,333 @@
 <p align="center">
-  <img src="packages/web/public/calli-icon.png" alt="Calli：浅蓝背景上举着一大一小双钳的蓝色螃蟹" width="160" />
+  <img src="packages/web/public/calli-icon.png" alt="Calli 标志：浅蓝背景上举着大小双钳的蓝色小螃蟹" width="128" />
 </p>
 
 <h1 align="center">Calli</h1>
 
-<p align="center">随时叫上你的 AI 伙伴。</p>
+<p align="center"><strong>随时叫上你的 AI 伙伴。</strong></p>
 
-Calli 是一个开源的 agent 工作台。用简单的界面管理 TRAE、zcode、Claude Code、Codex、pi、Antigravity 等国内外 agent，通过插件把好用的工具接进来。电脑和手机都能用，也欢迎每个人参与改进。
+<p align="center">
+  开源、自托管的多 Agent 工作台。把 Claude Code、Codex、TRAE CLI、pi、Antigravity、ZCode、DeepSeek Harness 与 Doubao CLI 放进同一个干净的界面，等你的排最前，电脑与手机随时接手。
+</p>
 
-打开网页就能：
+<p align="center">
+  <a href="#快速开始">快速开始</a> ·
+  <a href="https://maxliux5.github.io/calli/">在线体验</a> ·
+  <a href="#已支持的-agent">已支持 Agent</a> ·
+  <a href="#常见问题">常见问题</a> ·
+  <a href="docs/VISION.md">设计愿景</a> ·
+  <a href="LICENSE">MIT 许可</a>
+</p>
 
-- 看每个 agent 在做什么——进展、审批、用量
-- 随时发消息、补充要求、处理审批
-- 一处管理多个 agent 和多台机器，保存团队分工、交接任务
-- 额度快用完时，等本轮结束后自动写摘要、倒计时交给下一个账号或模型；支持时直接在原会话换模型
-- 用实时语音和 agent 边聊边做：说出任务交给后台，接着聊别的，结果回来再念给你听
-- 按需安装线程看板、Memory 记忆看板，或连接 LoopX 查看目标进度
+<p align="center">
+  <sub>Linux 与 macOS 主机自托管 · 电脑与手机浏览器直连 · 多机 Relay · 不改 Agent 目录、配置与原生会话</sub>
+</p>
 
-Calli 不动 agent 本身的目录、配置和会话，装好即用。Calli 是自创品牌名，呼应随时叫上 AI 伙伴的感觉；图标采用一只举着大小双钳的蓝色小螃蟹，配浅蓝背景，保持简单、亲切的形象。
+---
 
-## 界面预览
+## 你的编程 Agent，读起来就像对话
 
-| 桌面 · 亮色 | 桌面 · 深色 |
-|---|---|
-| ![桌面亮色](docs/screenshots/desktop-light.png) | ![桌面深色](docs/screenshots/desktop-dark.png) |
+你的编程 Agent 照常在各自的主机和原目录里运行，Calli 不改它们的配置、目录和原生会话。打开浏览器，每一个会话都呈现为干净的对话：谁在等你一目了然，电脑和手机随时都能回复。
 
-| 手机 · 亮色 | 手机 · 深色 |
-|---|---|
-| ![手机亮色](docs/screenshots/phone-light.png) | ![手机深色](docs/screenshots/phone-dark.png) |
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/readme-desktop-dark.png" />
+    <img src="docs/screenshots/readme-desktop-light.png" alt="Calli 桌面端工作台：等你处理的线程自动置顶，带步骤折叠、命令审批卡片与底部输入框" />
+  </picture>
+</p>
 
-实时语音：开启后输入框换成一个会随声音起伏的球，你说的话以浅蓝气泡记进线程；后台任务和待批准事项一行可见；结束后逐句对话折成一行，下面留一份文字总结。
+### 等你的，排最前
 
-![实时语音（亮色）：连接中、对话中、静音、结束后的总结](docs/screenshots/voice-light.png)
+在等你回答问题、批准命令或确认计划的线程会自动浮到顶部，子分叉与协作成员的待办事项也会一起冒泡。需要你或执行出错时，可经飞书机器人发来直达线程的提醒。
 
-![实时语音（深色）](docs/screenshots/voice-dark.png)
+### 看对话，不翻终端
 
-用量与诊断：多 agent 的 token 用量、TPM 走势和费用估算。
+8 家国内外编程 Agent 统一成干净的对话视图：思考过程与工具步骤自动折叠，代码、文件差异、LaTeX 公式与 Mermaid 图直接排版，衍生分叉和协作成员一键展开。
 
-![用量与诊断](docs/screenshots/usage-light.png)
+### 点一下就能回复
 
-写作模式：在加号菜单里一点就开。你口述观点，agent 用你的原话记成初稿、标出【待补】、追问具体场景，再按二稿、三稿、配图、润色一稿一稿往下走。正文是 `writing/` 下的 Markdown，按文章排版，画出 Mermaid 图、显示配图；读和写是同一张纸，可以直接改（键盘或语音输入法都行），agent 同时改过时不会覆盖你的版本。在正文里选中一句，一点「删」「待补」「为什么」「改成…」就成了给 agent 的注释。说「复盘」，agent 把你反复改的地方提炼成写作习惯，记进 `~/.calli/notes/writing.md` 等你确认，之后每篇都照着写。设计见 [写作流程设计](docs/writing-design.md)。
+选择题直接点选、命令与改文件一键批准、运行中把下一条消息排队，或者发送图片、视频与上下文引用；发错了可以就地编辑并重跑，也可以从任意一轮一键分叉。
 
-![写作模式（亮色）：加号菜单、选阶段、正文、选中一句加注释](docs/screenshots/writing-light.png)
+### 终端一直都在
 
-![写作模式（深色）](docs/screenshots/writing-dark.png)
+随时在浏览器里打开主机上的真实终端，或者切回各家 CLI 的原生会话继续；点开「+」就能在白名单目录里新建线程、切换项目目录或拉起独立 Git Worktree。
 
-![写作模式（桌面）：对话上方是阶段条，右边是正文](docs/screenshots/writing-desktop-light.png)
+---
 
-> 状态：可用，正在迭代。产品方向见 [愿景与设计思路](docs/VISION.md)，现有架构见 [PLAN](docs/PLAN.md)，进度见 [TODO](docs/TODO.md)，扩展方案见 [扩展设计](docs/extensions-design.md)。
+## 把整张书桌，装进口袋
 
-## 已支持
+Agent 留在各自的主机上持续工作，出门后用手机或另一台电脑打开浏览器就能看进展、点选回复和审批命令，甚至在对话旁边直接查看并操控 Linux 主机桌面。多台机器通过节点主动连到主 hub，节点无需开放入站端口。
 
-| Agent | 接入方式 | 审批 | 发图片 | 导入历史 / 分叉 |
-|---|---|---|---|---|
-| Claude Code | ACP（`@agentclientprotocol/claude-agent-acp`，随项目安装） | 有 | 有 | 有 |
-| pi | `pi --mode rpc` | 无（pi 本身没有） | 有。纯文本模型需要装 pi 扩展 `pi-aux-vision` | 有 |
-| Antigravity | `agy` 的无界面 stream-json 模式 | 无（不能询问，只有"自动改文件"和"完全访问"两档） | 有（按文件路径交给它） | 暂无 |
-| Codex | `codex app-server` | 有 | 有 | 有 |
-| TRAE CLI | app-server 执行，ACP 模型与历史接口 | 有 | 有 | 有 |
-| zcode | `zcode app-server` 精简接入 | 有 | 按原生模型能力 | 暂无 |
-| DeepSeek Harness | `dsh --profile acp`（ACP） | 有（仅允许一次/拒绝） | 有（按当前模型路由） | 暂无 |
-| Doubao CLI | `doubao -p` / `--resume`，可选原生流式输出 | 无（无界面下需要批准的操作由 CLI 拒绝） | 暂无 | 暂无 |
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/readme-mobile-dark.png" />
+    <img src="docs/screenshots/readme-mobile-light.png" alt="Calli 手机端三联图：侧栏协作与待审批列表、命令审批操作卡、方案与提问审阅" />
+  </picture>
+</p>
 
-各家 agent CLI 需要先在主机上装好并完成登录或鉴权。没装的 agent 在界面里显示为不可用；各家的能力和接入边界见 [架构说明](docs/PLAN.md)。Doubao CLI 使用原生默认模型，可通过 `CALLI_DOUBAO_BIN` 指定入口；已有安装可从 Agent 管理的添加入口接入，在添加页或实例「接入设置」里可启用原生流式回复（需要 CLI 支持 `--output-format stream-json`）；也支持 `CALLI_DOUBAO_STREAM=1`，具体范围见 [Doubao CLI 接入](docs/doubao-cli-design.md)。
+### 所有机器，同时在线
 
-## 插件与参与
+多台主机上的 Agent 汇入同一个工作台，各自标明机器来源。线程、代码与 CLI 都留在各自机器上，断线后自动重连，你的回复自动发回对应的主机。
 
-在「配置 → 扩展」按需安装：
+### 需要你时会叫你
 
-- **线程看板**：按进行中、等你、待验收、已完成排列线程；agent 每轮结束报告进度，完成由你勾选。
-- **Memory 记忆看板**：只读浏览 Codex 已有的记忆文档，不生成或同步记忆。
-- **实时语音**（试验中，真人听说仍在验收）：用这台机器上已登录的 Codex 原生语音，不需要另配 API Key；会消耗现有额度，具体计费归属尚未核实。在任意支持协作的线程里都能开，任务可以交给当前线程的 agent（Claude Code、pi 等）去做。浏览器开麦需要 HTTPS 或 localhost，见 [语音设计](docs/voice-design.md)。
-- **LoopX**：需先安装并配置 LoopX，关联目标和线程后，在会话与看板中查看目标、待办和待决定事项。当前不提供自动推进。
+接入飞书机器人后，仅在等你批准、等你回答、计划待确认或任务出错时发送极简提醒与直达链接，不向外部发送命令和对话正文；也可以在飞书私聊里直接发起和续聊线程。
 
-skills 和 MCP 属于 agent 资源，通过各自的管理页操作，与 Calli 插件分开。想接入工具、贡献一个工作视图，或者反馈使用中的问题，可以从 [参与和插件指南](docs/contributing-extensions.md) 开始。独立数据源可放在自己的仓库；当前还没有自动收录的插件市场。
+### 边聊边看远程桌面与终端
+
+Linux 主机配置 VNC 后，可在桌面端对话右侧并排打开远程桌面，边聊边看 Agent 操作有界面浏览器，随时一键切换「控制」接管键鼠；手机端支持触控、双指缩放与完整键盘输入。真实终端同样随时可开。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/readme-remote-desktop-dark.png" />
+    <img src="docs/screenshots/readme-remote-desktop-light.png" alt="Calli 对话与远程桌面并排视图：左侧与 Agent 对话，右侧实时查看并控制 Linux 桌面与浏览器" />
+  </picture>
+</p>
+
+### 电脑与手机，同一份状态
+
+未读状态、草稿、排队消息与进行中的任务保存在服务端。手机上看过或批准过，回到电脑立刻同步；在 Chrome 中也可以直接将 Calli 安装为桌面应用。
+
+---
+
+## 不止套个壳，工作台本身也很强
+
+除了把各家命令行 Agent 变成顺手的聊天窗口，Calli 还把多 Agent 日常协作中最费神的几个环节做成了原生工作流。
+
+### 分叉、接力与额度自动续跑
+
+点击回复底部的分叉图标即可一键复制完整或截断到该轮的对话，并可选独立 Git Worktree 并行探索。需要换 Agent、换模型或遇到套餐额度耗尽时，接力继续会用本地生成的进度锚点启动新会话并支持按需回查原历史，不额外消耗摘要模型调用；协作主控与成员耗尽时也会自动迁移席位继续执行。
+
+### 多 Agent 团队协作
+
+把不同特长的 Agent 组成团队并保存分工。主 Agent 拆解任务、派给不同成员并行实现与独立审查，每个成员的会话过程全程可见，结果汇总回主会话等你验收。
+
+### 文件浏览、Git 与产物预览
+
+按只读原则浏览线程、项目与家目录下的文件及代码改动，不把工作台做成臃肿的 IDE。侧栏内置 Git 面板，查看分支状态、提交历史并执行安全的快进拉取；Agent 生成的 HTML 产物支持边预览边划选批注。
+
+### 多账号、用量与诊断
+
+同一款 Agent 可挂载多个独立账号与实例。内置用量与诊断页汇总多 Agent 的 Token 消耗、TPM 走势、费用估算和各实例的套餐额度窗口，哪家快见底一眼看清。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/readme-usage-dark.png" />
+    <img src="docs/screenshots/readme-usage-light.png" alt="Calli 机器用量页：合计与输出 Token、缓存命中率、吞吐走势及按模型与启动器分布" />
+  </picture>
+</p>
+
+### 写作模式、多 Agent 协作与实时语音
+
+从「+」开启写作模式后，你口述观点，Agent 按初稿、二稿、三稿、配图与润色一稿稿推进；正文读写在同一张纸上，划选一句即可加批注并沉淀个人写作习惯，详见 [写作模式设计](docs/writing-design.md)。安装实时语音扩展后，可借主机已登录的 Codex 原生语音在任意支持协作的线程里低延迟双向对话，把任务交给当前 Agent 后台执行，详见 [实时语音设计](docs/voice-design.md)。工作台同时内置 Cron 定时任务与汇总待办动态的个人助理。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/readme-workflows-dark.png" />
+    <img src="docs/screenshots/readme-workflows-light.png" alt="Calli 写作模式：左侧协作线程列表、中间写作对话与阶段切换、右侧 Markdown 正文排版与 Mermaid 流程图" />
+  </picture>
+</p>
+
+### Skills、MCP 与按需扩展
+
+在独立资源页集中管理各家兼容 Agent 的 Skills 与 MCP 服务，按各家原生机制生效。在「配置 → 扩展」按需安装外围能力，不启用就不占界面：
+
+- **线程看板**：按进行中、等你、待验收和已完成排列线程，Agent 每轮结束报告进度，完成由你勾选。
+- **自动取名**：新线程第一轮结束后，由你指定的 Agent 按规则起一个简短标题，手动改过的标题不会被覆盖。
+- **Memory 记忆看板**：只读浏览 Codex 已有的记忆文档，方便检索与核对原文。
+- **实时语音**：基于主机已登录的 Codex 原生语音进行双向交流，浏览器开麦需要 HTTPS 或 `localhost`。
+- **LoopX**：安装并配置 LoopX 后，把目标关联到线程与看板，随时查看目标、待办与待决定事项。
+
+---
+
+## 已支持的 Agent
+
+| Agent | 接入方式 | 审批 | 发图片 | 历史导入 | 原生分叉 |
+| --- | --- | --- | --- | --- | --- |
+| **Claude Code** | ACP，`@agentclientprotocol/claude-agent-acp` | 有 | 有 | 有 | 整段、按轮与独立 worktree |
+| **Codex** | `codex app-server` | 有，含原生自动审批 | 有 | 有 | 整段、按轮与独立 worktree |
+| **pi** | `pi --mode rpc` | 无 | 有，纯文本模型需 `pi-aux-vision` | 有 | 整段与按轮 |
+| **Antigravity** | ACP，`agy acp` | 有 | 有 | 无 | 整段与独立 worktree |
+| **TRAE CLI** | `traex app-server` 与 ACP 元数据 | 有 | 有 | 有 | 整段、按轮与独立 worktree |
+| **ZCode** | `zcode app-server` | 有 | 按模型能力 | 无 | 无 |
+| **DeepSeek Harness** | ACP，`dsh --profile acp` | 有，逐次允许或拒绝 | 按模型路由 | 无 | 无 |
+| **Doubao CLI** | `doubao -p` 与 `--resume`，可选原生流式 | 无 | 无 | 无 | 无 |
+
+各家 Agent CLI 需先在主机上安装并完成登录或鉴权，Calli 自动发现并沿用各家原生能力；未安装的 Agent 在界面中显示为不可用。各协议细节见 [架构说明](docs/PLAN.md)，Doubao CLI 的 `CALLI_DOUBAO_BIN`、`CALLI_DOUBAO_STREAM=1` 与流式接入说明见 [Doubao CLI 接入](docs/doubao-cli-design.md)。
+
+---
+
+## 常见问题
+
+### Calli 会改动我原来的 Agent 配置或会话吗？
+
+不会。Calli 不修改各家 Agent 的目录、配置文件和原生会话，也不往 Agent 的工具循环里硬塞额外提示词。工作台自己的线程索引与设置单独保存在你主机上的 SQLite 数据库中。
+
+### 需要重新配置 API Key 或中转代理吗？
+
+不需要。Calli 直接驱动这台主机上你已经安装并登录好的官方 CLI，沿用它们原有的账号、登录态、环境变量与模型目录。同一款 Agent 也可以挂载多个独立账号或不同命令行入口。
+
+### 能在手机上回复，或者同时管理多台机器吗？
+
+可以。电脑与手机浏览器共用同一套界面，所有待办、审批和回复实时同步。管理多台机器时，浏览器只需连主 hub，其他机器上的 daemon 通过 relay 主动接入，无需在节点开放入站端口。
+
+### 数据存在哪里，安全边界是什么？
+
+全部自托管在你自己的主机上。HTTP 服务默认只监听 `127.0.0.1`，所有接口除 `/api/health` 外都校验 Bearer Token，工作目录受 `CALLI_WORKDIRS` 白名单限制。只有在你主动启用飞书推送或飞书私聊时，才会经 Lark CLI 与飞书通信。
+
+### Calli 扩展和 Skills、MCP 有什么区别？如何参与贡献？
+
+Skills 与 MCP 属于各家 Agent 自己的原生资源，在对应资源页管理；Calli 扩展运行在工作台界面层，用于接入看板、记忆视图、语音和外部工作数据源。欢迎反馈真实问题、改进交互或接入新数据源，起步请看 [参与和插件指南](docs/contributing-extensions.md)。
+
+---
 
 ## 快速开始
 
-需要 Linux 或 macOS、git 和 Node.js 22 或更高版本。
+需要 Linux 或 macOS、git 和 Node.js 22 及以上版本，并在主机上先装好并登录至少一个 Agent CLI。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/maxliux5/calli/main/install.sh | bash
 ```
 
-脚本把代码装到 `~/.local/share/calli` 并构建，生成 `~/.config/calli/.env`（随机 token；线程数据放在 `~/.local/state/calli`；agent 默认在家目录工作），在 Linux 上装成 systemd 用户服务，最后打印地址和 token。打开地址，点「连接 hub」粘贴 token 即可；没连接时先显示一套示例数据，可以随便点开看。
+1. 脚本会把代码装到 `~/.local/share/calli` 并构建，生成 `~/.config/calli/.env` 与随机访问 token，数据保存在 `~/.local/state/calli`。在 Linux 上会自动装成 systemd 用户服务并打印访问地址与 token。
+2. 在浏览器打开打印的地址，点击「连接 hub」粘贴 token 即可开始使用；未连接前会显示一套本地示例数据，方便先点开看。
+3. 常用选项：`… | bash -s -- --dry-run` 预览操作；再次运行脚本即可原地更新并等待正在跑的线程结束后重启；`--no-service` 跳过服务安装并打印手动启动命令；`--uninstall` 卸载服务与代码并保留配置和数据。
 
-- 先看会做什么：`… | bash -s -- --dry-run`
-- 更新：再运行一次。设置、token 和线程数据都保留，等正在跑的线程结束后才重启。
-- 卸载：`… | bash -s -- --uninstall`。只删服务和代码，设置和数据保留。
-- 不装服务：`--no-service`，脚本打印手动启动的命令。没有 systemd（如 macOS）时也是这样。
+### 让 Agent 帮你装
 
-**让 agent 帮你装**：把这句话发给这台机器上的 Claude Code、Codex 等：
+直接把下面这句话发给主机上现有的 Claude Code、Codex 等 Agent：
 
 ```text
 按 https://raw.githubusercontent.com/maxliux5/calli/main/docs/install-agent.md 在这台机器上安装 Calli
 ```
 
-它会先预览、再安装、确认服务在运行，最后告诉你地址和 token；装 Node.js、编译工具这类改系统的事会先问你。
+它会先预览、再安装、确认服务运行，最后告诉你地址与 token；涉及安装 Node.js 或编译工具等改动系统环境的操作会先征求你的同意。
 
-各家 agent CLI 要自己装好并登录，Calli 只调用这台机器上现有的。
+### 先在线体验
 
-### 从源码开发
+不想先安装？直接打开 [Calli 产品官网与引导体验](https://maxliux5.github.io/calli/)，在浏览器本地回放任务、审批、协作、看板与记忆等真实界面流程，不连接后端也不调用真实 Agent。
 
-```bash
-npm install
-npm run setup               # 生成仓库根目录的 .env 和随机 CALLI_TOKEN，并打印出来
-npm run build
-CALLI_ENV_FILE=../../.env npm start -w @calli/daemon    # 默认监听 127.0.0.1:8787
-```
-
-要让 agent 在哪些目录工作，编辑 `.env` 里的 `CALLI_WORKDIRS`。开发时可以分开启动：
-
-```bash
-CALLI_ENV_FILE=../../.env npm run dev:daemon   # 后端
-npm run dev:web                              # Vite，http://127.0.0.1:5173，/api 代理到后端
-```
-
-daemon 在 `packages/daemon` 目录里运行，所以用 `CALLI_ENV_FILE` 指向根目录的 `.env`。没有设置 `CALLI_ENV_FILE` 时，读取的是当前目录下的 `.env`。
-
-## 产品官网与引导体验
-
-官网：[maxliux5.github.io/calli](https://maxliux5.github.io/calli/)。
-
-仓库包含独立的中文产品官网，展示「简单管理更多国内外 agent、按需安装插件、一起参与建设」的方向。官网展示自动交接、agent 协作、看板与记忆等可操作例子：体验账号接力、取消倒计时或原会话换模型，派发任务、查看成员与返回结果，勾选看板验收，以及搜索记忆、阅读原文；同时保留任务、审批和方案体验，介绍可安装的 LoopX 工作数据源，并提供插件贡献与需求反馈入口。技能和 MCP 通过各自的资源页管理；BotMux 提醒与通用任务控制仍在规划，具体状态见 [扩展设计](docs/extensions-design.md)。
-
-```bash
-npm run dev:site       # 开发官网，默认端口 5174
-npm run build:site     # 输出 packages/site/dist
-npm run preview:site   # 预览构建后的静态站点
-npm run test:site      # 构建并运行官网浏览器测试
-```
-
-`packages/site/dist` 可以单独部署到静态托管服务，支持网站根目录和子目录。首页是 `index.html`，独立体验入口是 `demo/index.html`；托管服务需要支持目录首页。开发与本地预览默认只监听本机。
-
-GitHub Pages 通过 `.github/workflows/pages.yml` 发布：推送到 `main` 后，自动安装依赖、检查并构建官网，再上传 `packages/site/dist`；也可在 Actions 中手动运行「Deploy website」。首次启用需在仓库 Settings → Pages 选择 GitHub Actions 作为发布来源。Pages 仅托管官网和本地模拟体验，运行 agent 的 hub 仍部署在自己的主机上。
-
-体验区进入可视范围或点击场景后才加载，手机保留内嵌交互并提供「全屏体验」。官网使用自己的轻量图标和静态资源目录，不复制 hub 的应用清单。安装区包含启动后打开工作台、输入 token 及远程访问说明。
-
-引导体验仅在浏览器内回放预置事件，不需要 daemon，不读取已保存的 hub token，不发送 `/api/` 请求，也不运行真实 agent。回复、命令结果和文件改动都是示例；切换任务可浏览不同流程，重新体验会清空本轮演示。普通 hub 的入口、登录和原有只读示例保持不变。官网独立构建，不由 `scripts/restart.sh` 部署。
-
-## 远程访问
+### 远程访问
 
 - 默认只监听 `127.0.0.1`。
-- 远程使用时，通过 VPN 访问。把 `CALLI_HOST` 设为 VPN 网卡的地址，不要设为 `0.0.0.0`。
-- 使用 HTTP + token。VPN 已加密传输，项目不额外处理证书。
-- 注意：`http://<IP>` 不是安全上下文，因此 PWA 的离线缓存和"添加到主屏幕"不可用，网页里的"拷贝"按钮需要降级处理。
+- 远程使用时请通过 VPN 访问，把 `CALLI_HOST` 设为 VPN 网卡地址，不要设为 `0.0.0.0`。
+- daemon 等同于远程 shell，只应暴露在可信网络中。所有 HTTP 接口除 `/api/health` 外均要求 `Authorization: Bearer <CALLI_TOKEN>`；本机私有 Unix socket 由系统用户文件权限保护；工作目录必须在 `CALLI_WORKDIRS` 白名单内。
+- 通过 `http://<IP>` 访问时不属于浏览器安全上下文，PWA 离线缓存与「添加到主屏幕」不可用，网页拷贝按钮会自动降级，实时语音开麦也需要 HTTPS 或 `localhost`。
 
-## 管理另一台机器
+### 管理另一台机器
 
-浏览器只连主 hub，其他机器上的 daemon 主动通过 relay 连到 hub。线程、文件和 agent 都留在各自机器上，节点无需开放入站端口。
+浏览器只连主 hub，其他机器上的 daemon 通过 relay 主动连接 hub。线程、文件和 Agent 留在各自机器上，节点无需开放入站端口。
 
-1. **浏览器**：打开「配置 → 机器 → 添加机器」，填写机器名称，生成接入配置。
-2. **节点**：安装 Calli，将 `CALLI_HUB_URL` 和 `CALLI_HUB_TOKEN` 写进 `~/.config/calli/.env`。保持私有 socket 开启，安装服务用 `scripts/install-service.sh`，已有服务重启用 `scripts/restart.sh`。
-3. **连接**：节点自动接入，浏览器在线程列表顶部切换机器。断线后节点自动重连。
-
-接入令牌只显示一次，hub 只保存其哈希；丢失后移除再添加。旧 SSH 机器登记会被忽略并提示重新添加，加载时不修改原 hosts.json，节点会话和文件不受影响。
+1. **浏览器**：打开「配置 → 机器 → 添加机器」，填写名称并生成接入配置。
+2. **节点**：安装 Calli，把 `CALLI_HUB_URL` 和 `CALLI_HUB_TOKEN` 写进 `~/.config/calli/.env`，保持 `CALLI_SOCKET` 开启，安装服务用 `scripts/install-service.sh`，已有服务重启用 `scripts/restart.sh`。
+3. **上线**：节点自动接入并在线程列表顶部切换，断线后自动重连。接入令牌只显示一次，hub 仅保存哈希；丢失后移除再重新添加。
 
 | 配置 | 用途 |
 | --- | --- |
 | `CALLI_HUB_URL` | 节点可访问的 hub 地址，建议 HTTPS |
-| `CALLI_HUB_TOKEN` | hub 为此节点生成的接入令牌，与浏览器登录 token 不同 |
-| `CALLI_SOCKET` | 本机私有 socket，默认 `~/.local/state/calli/daemon.sock`；接入节点不可设为 `off` |
+| `CALLI_HUB_TOKEN` | hub 为此节点生成的接入令牌，与浏览器登录 token 分开 |
+| `CALLI_SOCKET` | 本机私有 socket，默认 `~/.local/state/calli/daemon.sock`，接入节点不可设为 `off` |
 
-私有 socket 由本机用户文件权限保护。hub token 能操作登记的节点；节点令牌只能领取自己的 relay 任务。移除机器会撤销令牌，不删除节点线程和文件。
+跨机更新可使用 `scripts/update-hosts.sh [机器ID] [--check]` 经 relay 构建快照、等待空闲后切换并在失败时回滚，细节见 [多机管理设计](docs/multi-host-design.md)。
 
-`scripts/update-hosts.sh [机器ID] [--check]` 可经 relay 更新在线节点。节点需要 systemd 用户服务与仓库克隆（默认 `~/code/calli`，hosts.json 的 `repo` 可覆盖）。更新任务独立于节点服务运行，构建快照、等待空闲后切换、失败回滚；hub 在重连后读取结果。`--check` 会 fetch 并快进克隆，但不构建或切换服务。真实 systemd 更新与跨网络部署仍待验收，机制和限制见 [多机管理设计](docs/multi-host-design.md)。
-
-## 开机自启
+### 从源码开发与运维
 
 ```bash
-scripts/install-service.sh              # 装成 systemd 用户服务并启动；默认读 ~/.config/calli/.env
-scripts/install-service.sh --remove     # 停止并移除
-journalctl --user -u calli -f
+npm install
+npm run setup                                       # 生成仓库根目录的 .env 和随机 CALLI_TOKEN
+npm run build
+CALLI_ENV_FILE=../../.env npm start -w @calli/daemon # 默认监听 127.0.0.1:8787
 ```
 
-服务通过登录 shell 启动，所以 agent 能拿到你在 shell 配置里设置的 API key。不登录也要在开机时启动，需要执行一次 `loginctl enable-linger $USER`。
-
-更新代码后用 `scripts/restart.sh` 重启：先构建，构建失败就不动正在跑的服务；再等所有线程跑完这一轮，然后重启并检查健康状态。`--force` 不等，正在跑的那一轮会以错误结束。在 hub 的线程里由 agent 调用时，脚本会在后台等，等包括它自己在内的所有线程都空闲后再重启，日志在 `~/.local/state/calli/restart.log`。
-
-### 从 Limi 升级
-
-应用由 Limi（更早叫 remote-agent-hub）更名为 Calli。旧名字都还认：`limi` 命令是 `calli` 的别名；`RAH_*`、`LIMI_*` 环境变量按对应的 `CALLI_*` 读取（`LIMI_SOCKET`、`LIMI_KEY` 对应 `CALLI_TEAM_SOCKET`、`CALLI_TEAM_KEY`），同时设置时以新名字为准；只有旧目录 `~/.local/state/remote-agent-hub`、`~/.limi` 时继续用旧目录；浏览器里保存的 token、草稿和偏好在第一次打开新版时复制到新名字下。
-
-升级后照常用 `scripts/restart.sh` 重启也行，它会把旧服务指向改名后的 workspace。想把服务和目录也换成新名字，就运行：
+编辑 `.env` 中的 `CALLI_WORKDIRS` 可配置允许 Agent 工作的目录。前后端分开开发：
 
 ```bash
-scripts/migrate-name.sh --dry-run   # 只列出会改什么
-scripts/migrate-name.sh             # 构建，等线程空闲后切换，服务停几秒
+CALLI_ENV_FILE=../../.env npm run dev:daemon        # 后端
+npm run dev:web                                     # Vite，http://127.0.0.1:5173，/api 代理到后端
 ```
 
-脚本把服务 `remote-agent-hub` 改名为 `calli`，名为 `remote-agent-hub-*` 的附属服务改成 `calli-*`；把 `~/.config/remote-agent-hub` 和附属服务的目录移到新名字下，旧路径留一个指向新目录的链接；把 `.env` 里的键改成 `CALLI_*`，值不变，token 也不变。数据目录 `~/.local/state/remote-agent-hub` 和 `~/.limi` 不移动：线程在里面工作，agent 可能按所在目录找回会话。这两个目录保留原名，另建 `~/.local/state/calli` 链接到数据目录。新服务 30 秒内没有通过健康检查，脚本就把一切恢复原样，用这次的构建启动旧服务；备份在 `~/.local/state/remote-agent-hub/migrate-backup`。
-
-## 发布前检查
+常用开发、自启与检查命令：
 
 ```bash
-npm run check:publish
+scripts/init.sh                                     # 装依赖、构建并用假 Agent 跑冒烟测试，加 --check 跑完即停
+scripts/demo.sh                                     # 起一个浏览器可打开的假 Agent 体验 hub，stop 子命令清理
+npm run typecheck && npm test                       # 全量类型检查、单元测试与 API 测试，无需真实模型账号
+npm run test:e2e                                    # 统一构建一次并运行浏览器 E2E
+npm run check:publish                               # 发布前隐私与敏感信息扫描
+scripts/install-service.sh                          # 安装并启动 systemd 用户服务，加 --remove 移除
+scripts/restart.sh                                  # 先构建，等所有线程跑完当前轮后平滑重启
 ```
 
-扫描会被发布的文件，查找你的用户名、主机名、家目录路径、内网 IP、长密钥、邮箱地址。公司名、项目名这类私人词放在仓库外的 `~/.config/calli/publish-denylist`（每行一个），也会一起检查。
+不登录也要开机自启时，在 Linux 执行一次 `loginctl enable-linger $USER`。服务通过登录 shell 启动，以便读取 shell 配置中的环境变量；查看日志运行 `journalctl --user -u calli -f`。在 hub 线程内由 Agent 调用 `scripts/restart.sh` 时，脚本会在后台等所有线程空闲后再重启，日志写在 `~/.local/state/calli/restart.log`；加 `--force` 会立即中断正在运行的轮次。
 
-## 目录结构
+`npm run check:publish` 会扫描即将发布的文件中的用户名、主机名、家目录路径、内网 IP、长密钥与邮箱地址，并读取仓库外的 `~/.config/calli/publish-denylist` 一并检查。
 
+### 目录结构
+
+```text
+packages/daemon        网关：HTTP/SSE API、鉴权、SQLite 存储、relay 与各 Agent 适配器
+packages/web           界面：React + Vite，电脑与手机共用一套组件
+packages/ext-*         内置按需扩展：看板、自动取名、只读记忆、实时语音、LoopX 数据源
+packages/site          独立产品官网与浏览器本地交互体验
+packages/e2e           Playwright 浏览器端到端测试与截图脚本
+docs/                  愿景、架构、功能设计与界面参考
 ```
-packages/daemon   网关：HTTP/SSE API、鉴权、SQLite 存储、各 agent 的适配器
-packages/web      界面：React + Vite，手机与桌面共用一套组件
-docs/             计划与界面说明
-```
 
-## 开发
+<details>
+<summary>产品官网构建与部署</summary>
 
 ```bash
-scripts/init.sh   # 装依赖、构建，起一个用假 agent 的临时 hub 并跑一轮冒烟测试；加 --check 跑完即停
-scripts/demo.sh   # 起一个浏览器可打开的体验 hub：假 agent，绑定所有网卡，打印地址和 token；用 stop 子命令停止并清理
-npm test          # daemon 与 web 的全部单元测试和 API 测试
-npm run typecheck
-npm run test:e2e   # 统一构建一次，再运行浏览器 E2E（最多并行 2 个测试文件）
+npm run dev:site       # 开发官网，默认端口 5174
+npm run build:site     # 输出静态站点到 packages/site/dist
+npm run preview:site   # 本机预览构建后的静态站点
+npm run test:site      # 构建并运行官网浏览器测试
 ```
 
-测试不需要真实的模型账号：适配器测试使用 `packages/daemon/test/fixtures` 里的假 agent 进程。
+`packages/site/dist` 可部署到任意静态托管服务，支持根目录与子目录；首页为 `index.html`，独立体验入口为 `demo/index.html`。推送到 `main` 后，`.github/workflows/pages.yml` 会自动检查、构建并发布到 GitHub Pages。官网与 hub 独立构建，不由 `scripts/restart.sh` 部署。
 
-E2E 需要本机有 Playwright Chromium 或系统 Chrome。根目录的 `npm run test:e2e` 和 `npm test -w @calli/e2e` 共用入口，构建失败就停止；测试进程只消费构建产物，不再自行构建。`npm test` 也会验证这个入口的构建次数、执行顺序、并发上限和失败退出行为，不启动浏览器。
+</details>
 
-只跑部分 E2E 时，文件路径相对于 `packages/e2e`，Node 测试参数放在文件路径前，带值参数使用 `--参数=值`：
+<details>
+<summary>E2E 浏览器测试参数与复用构建说明</summary>
+
+E2E 需要本机装有 Playwright Chromium 或系统 Chrome。`npm run test:e2e` 与 `npm test -w @calli/e2e` 共用入口，构建一次后最多并行 2 个测试文件。只跑部分用例时，路径相对于 `packages/e2e`，Node 测试参数放在路径前并使用 `--参数=值`：
 
 ```bash
 npm run test:e2e -- test/smoke.spec.mjs test/appearance.spec.mjs
 npm test -w @calli/e2e -- --test-concurrency=1 test/smoke.spec.mjs
 ```
 
-需要复用已构建产物时，先单独运行一次 `npm run build`，再用 `node --test --test-concurrency=2 packages/e2e/test/*.spec.mjs`。截图脚本 `packages/e2e/shots.mjs` 和 `packages/e2e/overview-shots.mjs` 同样需要先构建。直接运行测试或截图脚本不会触发隐式构建；产物缺失时会提示先构建。以上限制针对单次 E2E 命令，不要同时启动多条 E2E 命令。
+复用已有构建产物时，先运行 `npm run build`，再执行 `node --test --test-concurrency=2 packages/e2e/test/*.spec.mjs`。截图脚本 `packages/e2e/shots.mjs` 与 `packages/e2e/overview-shots.mjs` 同样需要先完成构建，不要同时启动多条 E2E 命令。
 
-## 安全
+</details>
 
-- HTTP 监听上的 API 需要 `Authorization: Bearer <CALLI_TOKEN>`，`/api/health` 除外；仅本机用户能访问的私有 Unix socket 免 token，由本机用户文件权限保护。
-- daemon 等同于远程 shell。只把它暴露在可信网络（VPN）中。
-- 工作目录必须在 `CALLI_WORKDIRS` 白名单内。
+<details>
+<summary>安装为 Chrome 桌面应用</summary>
 
-## 许可证
+在 Chrome 中打开 Calli 后，可通过浏览器菜单安装为桌面应用，应用名为 Calli，图标为蓝白配色的小螃蟹。若此前安装的旧应用仍显示 Limi、AgentHub 或旧图标，先关闭所有应用窗口重新打开并接受更新；仍未生效时可卸载旧应用后重新安装，卸载时不要勾选清除网站数据，以保留本机登录和偏好。
 
-[MIT](LICENSE)
+</details>
 
-### 安装为桌面应用
+<details>
+<summary>从 Limi 或 remote-agent-hub 升级迁移</summary>
 
-在 Chrome 中打开 Calli 后，可通过浏览器菜单将它安装为应用。安装名称为 Calli，图标使用蓝白配色的大小钳小螃蟹。
+Calli 原名 Limi，更早叫 remote-agent-hub。旧命令 `limi`、旧环境变量 `RAH_*` 与 `LIMI_*`、以及旧数据目录 `~/.local/state/remote-agent-hub` 与 `~/.limi` 仍保持兼容，浏览器本地保存的 token、草稿与偏好会在首次打开新版时自动迁移。
 
-如果此前安装的应用仍显示 Limi、AgentHub 或旧图标，先尝试关闭所有应用窗口后重新打开，并接受 Chrome 提供的名称或图标更新。如果仍未更新，可卸载旧应用后从当前网页重新安装；卸载时不要勾选清除网站数据，以保留本机登录和偏好。
+如需将系统服务与配置目录一并切到新名字，可运行迁移脚本，30 秒内健康检查不通过会自动回滚并保留备份在 `~/.local/state/remote-agent-hub/migrate-backup`：
+
+```bash
+scripts/migrate-name.sh --dry-run   # 预览改动
+scripts/migrate-name.sh             # 构建并在线程空闲后切换
+```
+
+</details>
+
+---
+
+## 相关文档与许可
+
+- [愿景与设计思路](docs/VISION.md) · [架构与技术决定](docs/PLAN.md) · [开发进度 TODO](docs/TODO.md)
+- [分叉与接力继续](docs/fork-design.md) · [多机管理设计](docs/multi-host-design.md) · [扩展机制设计](docs/extensions-design.md)
+- [参与和插件指南](docs/contributing-extensions.md) · [写作模式设计](docs/writing-design.md) · [实时语音设计](docs/voice-design.md)
+
+基于 [MIT](LICENSE) 许可证开源。
