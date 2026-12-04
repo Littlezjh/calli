@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type Poi
 import { createPortal } from 'react-dom';
 import { savePicture, savePictureAsPng } from '../images';
 import { MAX_ZOOM, REST, fitted, panBy, zoomAt, type View } from '../zoom';
-import { IconArrowLeft, IconArrowRight, IconClose, IconDownload, IconMinus, IconPlus } from './icons';
+import { IconArrowLeft, IconArrowRight, IconClose, IconDownload, IconMinus, IconPlus, IconQuote } from './icons';
 import { t } from '../i18n';
 
 export interface LightboxGallery {
@@ -20,6 +20,10 @@ interface Props {
   name?: string;
   /** Present when browsing multiple images in one message. */
   gallery?: LightboxGallery;
+  /** Quotes the picture currently on screen into the active composer. */
+  onQuote?: () => void;
+  /** Whether the picture currently on screen is already quoted in the draft. */
+  quoted?: boolean;
   onClose: () => void;
 }
 
@@ -33,7 +37,7 @@ const STEP = 1.5;
  * wheel, a pinch or the buttons zoom towards the pointer; zoomed in, a drag moves the picture.
  * Diagrams stay open on single taps so that double taps can toggle between fit and detail.
  */
-export function Lightbox({ url = '', svg, name, gallery, onClose }: Props) {
+export function Lightbox({ url = '', svg, name, gallery, onQuote, quoted, onClose }: Props) {
   const [view, setView] = useState<View>(REST);
   /** Why the picture could not be saved, shown for a moment. */
   const [note, setNote] = useState<string | null>(null);
@@ -319,6 +323,25 @@ export function Lightbox({ url = '', svg, name, gallery, onClose }: Props) {
           <button type="button" aria-label={t('common.download')} title={t('common.download')} disabled={!url} onClick={save(savePicture)}>
             <IconDownload size={17} />
           </button>
+        )}
+        {onQuote && (
+          <>
+            <span className="lightbox-sep" aria-hidden="true" />
+            <button
+              type="button"
+              className={`lightbox-quote${quoted ? ' quoted' : ''}`}
+              aria-label={t(quoted ? 'lightbox.quoted' : 'view.quoteImage')}
+              title={t(quoted ? 'lightbox.quoted' : 'view.quoteImage')}
+              disabled={!ready}
+              onClick={() => {
+                onQuote();
+                onClose();
+              }}
+            >
+              <IconQuote size={15} />
+              <span>{t(quoted ? 'lightbox.quoted' : 'lightbox.quote')}</span>
+            </button>
+          </>
         )}
         </>}
       </div>

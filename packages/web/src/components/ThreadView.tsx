@@ -47,6 +47,8 @@ import {
   stepCommand,
   stepTitle,
   stepStatusLabel,
+  noteImageKey,
+  noteImageLabel,
   workHasFollowingOutput,
   workSections,
   mergeWorkEntries,
@@ -58,14 +60,16 @@ import {
   type ImageRef,
   type Item,
   type Note,
+  type NoteImage,
   type Step,
   type Thought,
   type WorkSection,
 } from '../timeline';
 import { VoiceCloud } from './VoiceOrb';
 import { Lightbox } from './Lightbox';
+import { ImageQuoteOverlay, NoteImageThumb } from './NoteImageThumb';
 import { PlanCopyButton, PlanDownloadButton } from './plan-tools';
-import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconInfo, IconPaperclip, IconQuote, IconRead, IconSparkle, IconTray, IconWorktree } from './icons';
+import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconImage, IconInfo, IconPaperclip, IconQuote, IconRead, IconSparkle, IconTray, IconWorktree } from './icons';
 import { t } from '../i18n';
 
 // The daemon's confirmation marker is replaced by the localized notice label.
@@ -102,6 +106,10 @@ interface Props {
   /** Opens the "Continue in new chat" composer sheet from the reply's overflow / context menu. */
   onHandoff?: () => void;
   onQuote?: (text: string, turnId: string, threadId?: string) => void;
+  /** Quotes an image out of the conversation into the active composer. */
+  onQuoteImage?: (image: NoteImage) => void;
+  /** Maps `noteImageKey(img)` -> 1-based note index for images currently quoted in the draft. */
+  quotedImageNumbers?: Map<string, number>;
   onMessageContext?: (text: string, turnId: string, threadId?: string) => Promise<void>;
   onHandToAssistant?: (text: string, turnId: string, threadId?: string) => Promise<void>;
   /**
@@ -161,7 +169,7 @@ const NEAR_TOP_PX = 600;
 /** Nearest scrollable container for a thread: panel scrollers first, falling back to the main page scroller. */
 const THREAD_SCROLLER = '.chat-flow, .agent-panel-body, .thread-peek-body, .side-chat-body, .scroller';
 
-export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, advance, memberThreadId, onOpenMemberThread, threads, onOpenThread }: Props) {
+export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onQuoteImage, quotedImageNumbers, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, advance, memberThreadId, onOpenMemberThread, threads, onOpenThread }: Props) {
   const machineId = useReferenceMachine(historyApi?.demo ? null : historyApi);
   const sourceTitle = historyTitle ?? threads?.find(thread => thread.id === historyThreadId)?.title ?? historyThreadId ?? '';
   const [selection, setSelection] = useState<{ text: string; turnId: string } | null>(null);
@@ -203,7 +211,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
     return client;
   }, [historyApi, historyThreadId]);
   const items = useMemo(() => loadedFiles.client === historyClient ? hydrateHistoryFiles(originalItems, loadedFiles.files) : originalItems, [originalItems, loadedFiles, historyClient]);
-  type LightboxState = { url: string; name?: string; gallery?: { images: ImageRef[]; index: number; failed?: boolean } };
+  type LightboxState = { url: string; name?: string; quoteImage?: NoteImage; gallery?: { images: ImageRef[]; index: number; failed?: boolean } };
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
   const lightboxRef = useRef<LightboxState | null>(null);
   lightboxRef.current = lightbox;
@@ -221,9 +229,9 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
     galleryOwned.current.clear();
     galleryCache.current.clear();
   }, []);
-  const show = useCallback((url: string, name?: string) => {
+  const show = useCallback((url: string, name?: string, quoteImage?: NoteImage) => {
     release();
-    const next: LightboxState = { url, name };
+    const next: LightboxState = { url, name, quoteImage };
     lightboxRef.current = next;
     setLightbox(next);
   }, [release]);
@@ -237,7 +245,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
       const url = await pictureUrl(await loadFile(path));
       release();
       fetched.current = url;
-      const next: LightboxState = { url, name: path };
+      const next: LightboxState = { url, name: path, quoteImage: { kind: 'file', path } };
       lightboxRef.current = next;
       setLightbox(next);
     },
@@ -247,16 +255,17 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
     (images: ImageRef[], index: number) => {
       const target = images[index];
       if (!target) return;
+      const quoteImage: NoteImage = { kind: 'attachment', id: target.id };
       const cached = galleryCache.current.get(target.id);
       if (cached) {
         gallerySeq.current += 1;
-        const next: LightboxState = { url: cached, gallery: { images, index } };
+        const next: LightboxState = { url: cached, quoteImage, gallery: { images, index } };
         lightboxRef.current = next;
         setLightbox(next);
         return;
       }
       const seq = ++gallerySeq.current;
-      const pending: LightboxState = { url: '', gallery: { images, index } };
+      const pending: LightboxState = { url: '', quoteImage, gallery: { images, index } };
       lightboxRef.current = pending;
       setLightbox(pending);
       loadImage(target.id)
@@ -265,13 +274,13 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           const url = URL.createObjectURL(blob);
           galleryOwned.current.add(url);
           galleryCache.current.set(target.id, url);
-          const loaded: LightboxState = { url, gallery: { images, index } };
+          const loaded: LightboxState = { url, quoteImage, gallery: { images, index } };
           lightboxRef.current = loaded;
           setLightbox(loaded);
         })
         .catch(() => {
           if (gallerySeq.current !== seq) return;
-          const failed: LightboxState = { url: '', gallery: { images, index, failed: true } };
+          const failed: LightboxState = { url: '', quoteImage, gallery: { images, index, failed: true } };
           lightboxRef.current = failed;
           setLightbox(failed);
         });
@@ -281,19 +290,20 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
   const openSentGallery = useCallback(
     (images: ImageRef[], index: number, initialUrl?: string) => {
       release();
+      const target = images[index];
+      if (!target) return;
+      const quoteImage: NoteImage = { kind: 'attachment', id: target.id };
       if (images.length <= 1) {
         if (initialUrl) {
-          const next: LightboxState = { url: initialUrl };
+          const next: LightboxState = { url: initialUrl, quoteImage };
           lightboxRef.current = next;
           setLightbox(next);
         }
         return;
       }
-      const target = images[index];
-      if (!target) return;
       if (initialUrl) {
         galleryCache.current.set(target.id, initialUrl);
-        const next: LightboxState = { url: initialUrl, gallery: { images, index } };
+        const next: LightboxState = { url: initialUrl, quoteImage, gallery: { images, index } };
         lightboxRef.current = next;
         setLightbox(next);
         return;
@@ -314,7 +324,10 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
     [loadGalleryEntry],
   );
   useEffect(() => release, [release]);
-  const pictures = useMemo(() => ({ openFile: openPicture, show, openText: onOpenFile }), [openPicture, show, onOpenFile]);
+  const pictures = useMemo(
+    () => ({ openFile: openPicture, show, openText: onOpenFile, quoteImage: onQuoteImage, quotedImageNumbers }),
+    [openPicture, show, onOpenFile, onQuoteImage, quotedImageNumbers],
+  );
   const groups = useMemo(() => groupByTurn(items), [items]);
   // "Show everything" is remembered per thread; switching threads starts folded again. Not keyed
   // on the first item: an earlier page put in front would fold away what is being read.
@@ -453,10 +466,16 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           return (
             <div key={item.key} className={`row user${item.voice ? ' voice' : ''}${item.streaming ? ' draft' : ''}`} data-turn={item.turnId} data-message-key={item.key} {...(item.optimistic ? { 'data-optimistic': 'true' } : {})}>
               {item.images.length > 0 && (
-                <SentImages images={item.images} load={loadImage} onOpen={openSentGallery} />
+                <SentImages
+                  images={item.images}
+                  load={loadImage}
+                  onOpen={openSentGallery}
+                  onQuoteImage={onQuoteImage}
+                  quotedImageNumbers={quotedImageNumbers}
+                />
               )}
               <ReferenceChips references={draft.references} />
-              {draft.notes.length > 0 && <SentNotes notes={draft.notes} />}
+              {draft.notes.length > 0 && <SentNotes notes={draft.notes} loadFile={loadFile} loadImage={loadImage} onOpen={show} />}
               {item.videos?.map(video => <SentVideo key={video.id} video={video} load={loadImage} />)}
               {quote !== null && (
                 <div className="bubble-quote" title={quote}>
@@ -633,6 +652,8 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           url={lightbox.url}
           name={lightbox.name}
           gallery={lightbox.gallery ? { index: lightbox.gallery.index, total: lightbox.gallery.images.length, failed: lightbox.gallery.failed, onStep: stepGallery } : undefined}
+          onQuote={onQuoteImage && lightbox.quoteImage ? () => onQuoteImage(lightbox.quoteImage!) : undefined}
+          quoted={lightbox.quoteImage ? quotedImageNumbers?.has(noteImageKey(lightbox.quoteImage)) : false}
           onClose={closeLightbox}
         />
       )}
@@ -1043,8 +1064,37 @@ const MAX_HIGHLIGHTED_BLOCK = 20_000;
  * browser (it is a file on the agent's host), so it is left out here and shown after its passage.
  */
 function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
+  const pictures = useContext(Pictures);
+  const [canOverlay, setCanOverlay] = useState(false);
   if (!src || !/^(https?:|data:image\/)/i.test(src)) return null;
-  return <img src={src} alt={alt ?? ''} loading="lazy" />;
+  const quotable: NoteImage | undefined = /^https?:\/\//i.test(src) ? { kind: 'url', url: src } : undefined;
+  const quotedNumber = quotable ? pictures?.quotedImageNumbers?.get(noteImageKey(quotable)) : undefined;
+  if (!pictures) return <img src={src} alt={alt ?? ''} loading="lazy" />;
+  return (
+    <span className={`img-frame${quotedNumber !== undefined ? ' is-quoted' : ''}`}>
+      <button
+        type="button"
+        className="img-open md-image-open"
+        aria-label={t('view.enlarge')}
+        onClick={() => pictures.show(src, alt || undefined, quotable)}
+      >
+        <img
+          src={src}
+          alt={alt ?? ''}
+          loading="lazy"
+          onLoad={(e) => setCanOverlay(e.currentTarget.clientWidth >= 64 && e.currentTarget.clientHeight >= 56)}
+        />
+      </button>
+      {quotable && pictures.quoteImage && (canOverlay || quotedNumber !== undefined) && (
+        <ImageQuoteOverlay
+          quotedNumber={quotedNumber}
+          downloadUrl={src}
+          downloadName={alt || undefined}
+          onQuote={() => pictures.quoteImage!(quotable)}
+        />
+      )}
+    </span>
+  );
 }
 
 /**
@@ -1055,9 +1105,13 @@ function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
  */
 const Pictures = createContext<{
   openFile: (path: string) => Promise<void>;
-  show: (url: string, name?: string) => void;
+  show: (url: string, name?: string, quoteImage?: NoteImage) => void;
   /** Opens any other file in the file viewer; rejects when the thread cannot show it. */
   openText?: (path: string) => Promise<void>;
+  /** Quotes an image out of the conversation into the active composer. */
+  quoteImage?: (image: NoteImage) => void;
+  /** Maps `noteImageKey(img)` -> 1-based note index in the active draft. */
+  quotedImageNumbers?: Map<string, number>;
 } | null>(null);
 
 /**
@@ -1152,7 +1206,7 @@ function MarkdownLink({ href, title, children }: { href?: string; title?: string
 }
 
 /** How a finished answer's own pictures are fetched and opened, for the strips placed in its text. */
-const FileImages = createContext<{ roots: string[]; load: (path: string) => Promise<Blob>; onOpen: (url: string, name?: string) => void } | null>(null);
+const FileImages = createContext<{ roots: string[]; load: (path: string) => Promise<Blob>; onOpen: (url: string, name?: string, quoteImage?: NoteImage) => void } | null>(null);
 
 /** A `div` in an answer is a strip of its pictures, put after the passage that names them. */
 function MarkdownDiv({ node: _node, ...props }: ComponentProps<'div'> & { node?: unknown }) {
@@ -1218,7 +1272,7 @@ interface AssistantProps {
   done: boolean;
   roots: string[];
   loadFile: (path: string) => Promise<Blob>;
-  onOpen: (url: string, name?: string) => void;
+  onOpen: (url: string, name?: string, quoteImage?: NoteImage) => void;
   /** Names of the other threads this message may cite; `null` where none can be linked. */
   threadLinks?: ThreadLinkIndex | null;
 }
@@ -1307,13 +1361,16 @@ const DeliveredNote = memo(function DeliveredNote({ turnId, note, text, memberTh
 
 /** An image file the answer points at. Shown only if the daemon confirms it is one; the name
  * stays behind as the record of it when it cannot be read, the words that named it being gone. */
-function FileImage({ path, roots, load, onOpen }: { path: string; roots: string[]; load: (path: string) => Promise<Blob>; onOpen: (url: string, name?: string) => void }) {
+function FileImage({ path, roots, load, onOpen }: { path: string; roots: string[]; load: (path: string) => Promise<Blob>; onOpen: (url: string, name?: string, quoteImage?: NoteImage) => void }) {
+  const pictures = useContext(Pictures);
   const [url, setUrl] = useState<string | null>(null);
   const [gone, setGone] = useState(false);
+  const [canOverlay, setCanOverlay] = useState(false);
 
   useEffect(() => {
     let alive = true;
     let made: string | null = null;
+    setCanOverlay(false);
     load(path)
       .then(pictureUrl)
       .then((address) => {
@@ -1338,11 +1395,27 @@ function FileImage({ path, roots, load, onOpen }: { path: string; roots: string[
       </figure>
     );
   }
+  const ref: NoteImage = { kind: 'file', path };
+  const quotedNumber = pictures?.quotedImageNumbers?.get(noteImageKey(ref));
   return (
     <figure className="file-image">
-      <button type="button" onClick={() => onOpen(url, path)} aria-label={t('view.enlargePath', path)}>
-        <img src={url} alt={path} />
-      </button>
+      <span className={`img-frame${quotedNumber !== undefined ? ' is-quoted' : ''}`}>
+        <button type="button" className="img-open" onClick={() => onOpen(url, path, ref)} aria-label={t('view.enlargePath', path)}>
+          <img
+            src={url}
+            alt={path}
+            onLoad={(e) => setCanOverlay(e.currentTarget.clientWidth >= 64 && e.currentTarget.clientHeight >= 56)}
+          />
+        </button>
+        {pictures?.quoteImage && (canOverlay || quotedNumber !== undefined) && (
+          <ImageQuoteOverlay
+            quotedNumber={quotedNumber}
+            downloadUrl={url}
+            downloadName={path}
+            onQuote={() => pictures.quoteImage!(ref)}
+          />
+        )}
+      </span>
     </figure>
   );
 }
@@ -1463,7 +1536,19 @@ function PlanCard({ item }: { item: Extract<Item, { kind: 'plan' }> }) {
 
 const MAX_SENT_IMAGES = 4;
 
-function SentImages({ images, load, onOpen }: { images: ImageRef[]; load: (id: string) => Promise<Blob>; onOpen: (images: ImageRef[], index: number, url?: string) => void }) {
+function SentImages({
+  images,
+  load,
+  onOpen,
+  onQuoteImage,
+  quotedImageNumbers,
+}: {
+  images: ImageRef[];
+  load: (id: string) => Promise<Blob>;
+  onOpen: (images: ImageRef[], index: number, url?: string) => void;
+  onQuoteImage?: (image: NoteImage) => void;
+  quotedImageNumbers?: Map<string, number>;
+}) {
   const multi = images.length > 1;
   const shown = images.length > MAX_SENT_IMAGES ? images.slice(0, MAX_SENT_IMAGES) : images;
   const extra = images.length - shown.length;
@@ -1474,23 +1559,44 @@ function SentImages({ images, load, onOpen }: { images: ImageRef[]; load: (id: s
           key={img.id}
           image={img}
           load={load}
+          multi={multi}
           more={index === shown.length - 1 ? extra : 0}
           onOpen={(url) => onOpen(images, index, url)}
+          onQuoteImage={onQuoteImage}
+          quotedNumber={quotedImageNumbers?.get(noteImageKey({ kind: 'attachment', id: img.id }))}
         />
       ))}
     </div>
   );
 }
 
-function SentImage({ image, load, onOpen, more = 0 }: { image: ImageRef; load: (id: string) => Promise<Blob>; onOpen: (url?: string) => void; more?: number }) {
+function SentImage({
+  image,
+  load,
+  multi,
+  onOpen,
+  more = 0,
+  onQuoteImage,
+  quotedNumber,
+}: {
+  image: ImageRef;
+  load: (id: string) => Promise<Blob>;
+  multi: boolean;
+  onOpen: (url?: string) => void;
+  more?: number;
+  onQuoteImage?: (image: NoteImage) => void;
+  quotedNumber?: number;
+}) {
   const [url, setUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const [canOverlay, setCanOverlay] = useState(false);
 
   useEffect(() => {
     let alive = true;
     let made: string | null = null;
     setUrl(null);
     setFailed(false);
+    setCanOverlay(false);
     load(image.id)
       .then((blob) => {
         if (!alive) return;
@@ -1525,11 +1631,28 @@ function SentImage({ image, load, onOpen, more = 0 }: { image: ImageRef; load: (
       </div>
     );
   }
-  return (
-    <button type="button" className="sent-image" onClick={() => onOpen(url)} aria-label={label}>
-      <img src={url} alt={t('view.sentImage')} />
+  const btn = (
+    <button type="button" className="sent-image img-open" onClick={() => onOpen(url)} aria-label={label}>
+      <img
+        src={url}
+        alt={t('view.sentImage')}
+        onLoad={(e) => setCanOverlay(multi || (e.currentTarget.clientWidth >= 64 && e.currentTarget.clientHeight >= 56))}
+      />
       {overlay}
     </button>
+  );
+  if (!onQuoteImage || more > 0) return btn;
+  return (
+    <span className={`img-frame${quotedNumber !== undefined ? ' is-quoted' : ''}`}>
+      {btn}
+      {(canOverlay || quotedNumber !== undefined) && (
+        <ImageQuoteOverlay
+          quotedNumber={quotedNumber}
+          downloadUrl={multi ? undefined : url}
+          onQuote={() => onQuoteImage({ kind: 'attachment', id: image.id })}
+        />
+      )}
+    </span>
   );
 }
 
@@ -1909,27 +2032,46 @@ export function optionLabel(option: ApprovalOption): string {
 }
 
 /** The notes a message went out with: one quiet chip, opened to read them, like Codex. */
-function SentNotes({ notes }: { notes: Note[] }) {
+function SentNotes({
+  notes,
+  loadFile,
+  loadImage,
+  onOpen,
+}: {
+  notes: Note[];
+  loadFile: (path: string) => Promise<Blob>;
+  loadImage: (id: string) => Promise<Blob>;
+  onOpen: (url: string, name?: string, quoteImage?: NoteImage) => void;
+}) {
   const [open, setOpen] = useState(false);
+  const singleImage = notes.length === 1 ? notes[0].image : undefined;
+  const chipLabel = singleImage
+    ? t('view.quotedImageChip', noteImageLabel(singleImage, t('composer.quotedImage')))
+    : t('composer.notes', notes.length);
   return (
     <>
       <button type="button" className="notes-chip" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        <IconQuote size={12} />
-        {t('composer.notes', notes.length)}
+        {singleImage ? <IconImage size={12} /> : <IconQuote size={12} />}
+        {chipLabel}
         <IconChevron size={12} open={open} />
       </button>
       {open && (
         <ol className="sent-notes">
-          {notes.map((n, i) => (
-            <li key={i} className="note-strip">
-              <span className="note-num">{i + 1}</span>
-              <span className="note-body">
-                {n.file && <span className="note-file" title={n.file}>{n.file}</span>}
-                <span className="note-quote">{n.quote}</span>
-                {n.comment && <span className="note-comment">{n.comment}</span>}
-              </span>
-            </li>
-          ))}
+          {notes.map((n, i) => {
+            const imgLabel = n.image ? noteImageLabel(n.image, t('composer.quotedImage')) : '';
+            const imgFile = n.image?.kind === 'file' ? n.image.path : n.image?.kind === 'url' ? n.image.url : n.file;
+            return (
+              <li key={i} className={`note-strip${n.image ? ' has-thumb' : ''}`}>
+                <span className="note-num">{i + 1}</span>
+                {n.image && <NoteImageThumb image={n.image} loadFile={loadFile} loadImage={loadImage} onOpen={onOpen} />}
+                <span className="note-body">
+                  {imgFile && <span className="note-file" title={imgFile}>{imgFile}</span>}
+                  {(n.quote || imgLabel) && <span className="note-quote">{n.quote || imgLabel}</span>}
+                  {n.comment && <span className="note-comment">{n.comment}</span>}
+                </span>
+              </li>
+            );
+          })}
         </ol>
       )}
     </>

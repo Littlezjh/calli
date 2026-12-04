@@ -48,6 +48,7 @@ import type { GoalSnapshot } from './adapters/native-goal.js';
 import { findFiles, listDir, readText, type Listing, type TextFile } from './browse.js';
 import { referencedFile } from './artifacts.js';
 import { imagePathNote, isVideoType, MAX_IMAGES, sniffImageType, sniffSvg, type AttachmentStore, type StoredAttachment, type StoredVideo } from './attachments.js';
+import { extractQuotedImages, resolveQuotedImages } from './quoted-images.js';
 import { HttpError } from './errors.js';
 import { buildForkAnchor, handoverBrief, synthesizeBrief, type ChainSegment } from './handover.js';
 import { McpManager } from './mcp.js';
@@ -3207,6 +3208,14 @@ export class ThreadManager {
     return { turnId: newTurnId, revision: this.store.history.latest(threadId) };
   }
 
+  private async canSeeImages(agent: string, model: string | null): Promise<boolean> {
+    const adapter = this.adapters.get(agent);
+    if (!adapter?.capabilities.images) return false;
+    let option = await this.modelOption(adapter, model);
+    if (adapter.modelForImages) option = await adapter.modelForImages(model);
+    return !(option?.images === false && !option.imagesVia);
+  }
+
   /** Check before creating a team task or reopening one; invalid pictures must not change its state. */
   async checkImages(agent: string, model: string | null, images: unknown[]): Promise<void> {
     if (!images.length) return;
@@ -3366,14 +3375,31 @@ export class ThreadManager {
     const askProgress = !bare && !slashCommand && Boolean(rawText) && this.progressWanted();
     const text = askProgress ? progressInstructions(contextual, gate) : contextual;
 
+    const hasQuotedImages = !slashCommand && extractQuotedImages(rawText).length > 0;
+    let canSeeQuoted = false;
     if (rawImages.length > 0) {
       await this.checkImages(thread.agent, thread.model, rawImages);
+      canSeeQuoted = true;
+    } else if (hasQuotedImages) {
+      canSeeQuoted = await this.canSeeImages(thread.agent, thread.model);
+    }
+    if (rawImages.length > 0 || hasQuotedImages) {
       // The model lookup above can take a moment, so check again before claiming the thread.
       if (this.running.has(threadId)) throw new HttpError(409, 'a turn is already running in this thread');
       if (this.changingModes.has(threadId) || input.workMode === undefined && this.getThread(threadId).workMode !== thread.workMode) throw new HttpError(409, '工作模式已变化，请重新发送');
     }
     this.git.assertTurnAllowed(thread.cwd);
     const { stored, images } = this.attachments.save(threadId, rawImages);
+    const quoted = hasQuotedImages
+      ? resolveQuotedImages(text, {
+          canSee: canSeeQuoted,
+          existingCount: images.length,
+          readAttachment: (id) => this.attachments.image(threadId, id)?.image ?? null,
+          readFileImage: (path) => {
+            try { return this.getThreadImage(threadId, path); } catch { return null; }
+          },
+        })
+      : { text, images: [] };
     const personalHuman = this.personal.router.status().threadId === threadId && input.fromUser === true
       && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation;
     const personalWorker = this.personal.router.status().threadId === threadId
@@ -3381,8 +3407,9 @@ export class ThreadManager {
     const context = (personalHuman || personalWorker) && !slashCommand
       ? await this.personal.router.context(threadId, { includeCalendar: personalHuman })
       : null;
-    const suffix = context?.suffix && !text.includes('<calli-personal-router>') ? context.suffix : '';
-    const promptText = (context?.text ?? '') + text + suffix + this.attachments.videoNote(threadId, storedVideos);
+    const suffix = context?.suffix && !quoted.text.includes('<calli-personal-router>') ? context.suffix : '';
+    const promptText = (context?.text ?? '') + quoted.text + suffix + this.attachments.videoNote(threadId, storedVideos);
+    const modelImages = quoted.images.length ? [...images, ...quoted.images] : images;
     // Internal callers may attach protocol context. Only the person's words (or a channel
     // summary) belong in the conversation, its queue, and later replay/continuation views.
     const displayText = referenceDisplay(delivery?.displayText ?? input.displayText ?? reference.displayText.split('\n\n[指定协作对象]')[0], reference.references);
@@ -3444,7 +3471,7 @@ export class ThreadManager {
         });
       });
     } catch (err) { restoreSeat?.(); this.running.delete(threadId); this.reportTurns.delete(turnId); throw err; }
-    void this.runTurn(thread, turnId, { text: promptText, images });
+    void this.runTurn(thread, turnId, { text: promptText, images: modelImages });
     return { turnId };
   }
 

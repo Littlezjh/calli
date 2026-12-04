@@ -51,7 +51,7 @@ import { attentionCount, pageTitle } from './notices';
 import { folderName } from './paths';
 import { ThreadPlace } from './components/ThreadPlace';
 import { PERMISSION_LABELS, PERMISSION_ORDER, permissionHint, startingPermission } from './permissions';
-import { buildTimeline, toMarkdown, turnPreviews, type StoredEvent, type Timeline } from './timeline';
+import { buildTimeline, noteImageKey, toMarkdown, turnPreviews, type NoteImage, type StoredEvent, type Timeline } from './timeline';
 import { newerBuildAvailable } from './version';
 import { AppearancePanel } from './components/AppearancePanel';
 import { ActionSheet, type SheetTarget } from './components/ActionSheet';
@@ -72,6 +72,7 @@ import { FilesPanel, type FilesTarget } from './components/FilesPanel';
 import { PreviewPanel } from './components/PreviewPanel';
 import { DockPanel } from './components/DockPanel';
 import { PictureDock } from './components/PictureDock';
+import { makeImageNote, quotedImageNumbersOf } from './components/NoteImageThumb';
 import { fileRef } from './files';
 import { AddAgentDialog } from './components/AddAgentDialog';
 import { OnboardingDialog } from './components/OnboardingDialog';
@@ -853,6 +854,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   // Notes waiting in the box, and a tick each time one is picked out of the file panel — the phone's
   // full-screen page cannot show the box, so it counts them at its foot instead.
   const [noteCount, setNoteCount] = useState(0);
+  const [notesTick, setNotesTick] = useState(0);
   const [filesNotePulse, setFilesNotePulse] = useState(0);
   const onNotesChangeFor = useCallback((target: string, notes: DraftNote[]) => {
     if (notes.length) notesByTarget.current.set(target, notes);
@@ -869,10 +871,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       });
     }
     for (const id of [...noteRanges.current.keys()]) if (!allIds.has(id) && id !== pendingNoteId.current) noteRanges.current.delete(id);
-    setNoteCount(total);
-    setNoteMarks(marks);
+    setNoteCount(total); setNotesTick((v) => v + 1); setNoteMarks(marks);
   }, []);
   const onNotesChange = useCallback((notes: DraftNote[]) => onNotesChangeFor(composerDraftKey, notes), [composerDraftKey, onNotesChangeFor]);
+  const quotedImageNumbers = useMemo(() => quotedImageNumbersOf(notesByTarget.current.get(composerDraftKey) ?? []), [composerDraftKey, notesTick]);
+  const quoteImage = useCallback((image: NoteImage) => setNoteSignal({ draftKey: composerDraftKey, note: makeImageNote(image) }), [composerDraftKey]);
   useEffect(() => () => onNotesChangeFor(composerDraftKey, []), [composerDraftKey, onNotesChangeFor]);
   // The passage a side chat was opened for, if one is open.
   const [sideAsk, setSideAsk] = useState<{ text: string; nonce: number; source?: Thread } | null>(null);
@@ -3321,10 +3324,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               key={`thread:${selected.id}`}
               onOpenFinds={onRouterThread ? () => openDesk(true) : undefined}
               historyApi={api ?? undefined}
-              onQuote={(quote, turnId, threadId) => {
-                const id = `note-${Date.now()}`;
-                setNoteSignal({ draftKey: composerDraftKey, note: { id, quote, comment: '', nonce: Date.now(), ...(threadId && threadId !== selectedId ? { source: { threadId, turnId } } : {}) } });
-              }}
+              onQuote={(quote, turnId, threadId) => setNoteSignal({ draftKey: composerDraftKey, note: { id: `note-${Date.now()}`, quote, comment: '', nonce: Date.now(), ...(threadId && threadId !== selectedId ? { source: { threadId, turnId } } : {}) } })}
+              onQuoteImage={quoteImage} quotedImageNumbers={quotedImageNumbers}
               onMessageContext={!demo && !voice.state.active && !writing ? async (text, turnId, threadId) => {
                 const scope = composerScope;
                 const source = await messageSnapshot(text, turnId, threadId);
@@ -3546,6 +3547,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           note={noteSignal?.draftKey === composerDraftKey ? noteSignal.note : null}
           onNoteConsumed={consumeNote}
           onNotesChange={onNotesChange}
+          noteImages={selected ? { loadFile, loadImage } : undefined}
           // A quote copied in another thread here carries where to read it in full; one from this thread needs nothing.
           quoteSource={(threadId, turnId) => threadId !== selectedId && threads.some(x => x.id === threadId) ? { threadId, turnId, elsewhere: true } : undefined}
           lastSent={selected ? lastSent : null}
@@ -3614,6 +3616,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       </div>
       {picture && api && !compact && picture.threadId === selected?.id && (
         <PictureDock key={`${hostId ?? ''}:${picture.threadId}:${picture.path}`} path={picture.path} name={picture.name} load={loadFile}
+          onQuote={() => quoteImage({ kind: 'file', path: picture.path })} quoted={quotedImageNumbers.has(noteImageKey({ kind: 'file', path: picture.path }))}
           onClose={() => { setPicture(null); setOverviewDetail(null); }} onBack={activeOverviewDetail ? () => setPicture(null) : undefined} />
       )}
       {preview && api && (

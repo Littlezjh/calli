@@ -16,6 +16,7 @@ import { Composer, type DraftNote } from './Composer';
 import { ConversationSkeleton } from './ConversationSkeleton';
 import { AgentPicker, ModelPicker, effortsForModel } from './Pickers';
 import { ThreadView } from './ThreadView';
+import { useImageQuotes } from './NoteImageThumb';
 import { ThreadPeek } from './ThreadPeek';
 import { DeskPage } from './DeskPage';
 import { PlanView } from './PlanView';
@@ -629,14 +630,16 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
   const onNotesChangeRef = useRef(onNotesChange);
   onNotesChangeRef.current = onNotesChange;
   const handleAssistantNotes = useCallback((notes: DraftNote[]) => { onNotesChangeRef.current?.('assistant-home', notes); }, []);
+  const assistantImageQuotes = useImageQuotes(noteSignal?.draftKey === 'assistant-home' ? noteSignal.note : null, onNoteConsumed, handleAssistantNotes);
   useEffect(() => () => { onNotesChangeRef.current?.('assistant-home', []); }, []);
 
   const composer = <div className="chat-composer">
     {askCards}
     <Composer attachBlocked={null} attachmentsBlocked={threadId ? undefined : t('desk.chatAttachFirst')} restore={restore}
-      note={noteSignal?.draftKey === 'assistant-home' ? noteSignal.note : null}
-      onNoteConsumed={onNoteConsumed}
-      onNotesChange={onNotesChange ? handleAssistantNotes : undefined}
+      note={assistantImageQuotes.note}
+      onNoteConsumed={assistantImageQuotes.onNoteConsumed}
+      onNotesChange={assistantImageQuotes.onNotesChange}
+      noteImages={threadId ? { loadFile, loadImage } : undefined}
       draftKey="assistant-home" running={running && !handingTo} placeholder={t('desk.chatPlaceholder')}
       onSend={async (text, images, _mentions, videos = []) => {
         await send(text, images.map(({ data, mimeType }) => ({ data, mimeType })), videos.map(video => video.file));
@@ -691,6 +694,7 @@ export function AssistantHome({ api, todos, loading, error, threads, threadsKnow
             {loaded && threadId && <ThreadView historyApi={api} historyThreadId={threadId} historyTitle={thread?.title}
               threads={threads} onOpenThread={openPreview}
               items={timeline.items} roots={thread ? [thread.cwd, thread.cwdReal] : []} loadImage={loadImage} loadFile={loadFile}
+              onQuoteImage={assistantImageQuotes.quoteImage} quotedImageNumbers={assistantImageQuotes.quotedImageNumbers}
               onOpenFile={onOpenFile && threadId ? openAssistantFile : undefined}
               autoRetry={!api.demo && thread?.autoRetry ? {
                 ...thread.autoRetry, busy: retryBusy,
