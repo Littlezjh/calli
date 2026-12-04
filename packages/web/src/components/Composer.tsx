@@ -686,9 +686,9 @@ export function Composer({
     const previous = previousDraftKey.current;
     previousDraftKey.current = draftKey;
     // Creating a thread changes its draft key before uploads finish. Keep any follow-up typed
-    // during creation across `'new' -> 'optimistic:...' -> realId`.
+    // during creation across `'new' -> 'optimistic:...' -> realId` (including remote `host:<id>:` keys).
     const firstMessage = previous !== draftKey && sendingRef.current
-      && (/(?:^|:)new(?::team:.*)?$/.test(previous ?? '') || isOptimisticThreadId(previous));
+      && (/(?:^|:)new(?::team:.*)?$/.test(previous ?? '') || /(?:^|:)optimistic:/.test(previous ?? ''));
     const saved = draftKey === undefined ? undefined : loadDraft(draftKey) ?? (firstMessage ? draftRef.current : undefined);
     const next: Draft = saved ?? { text: '', notes: [], references: [], mentions: [], images: [], videos: [] };
     loadedScope.current = scope;
@@ -1025,13 +1025,19 @@ export function Composer({
   const pendingImeSend = useRef(false);
   const imeSendTask = useRef<number | null>(null);
   const imeFallbackTask = useRef<number | null>(null);
+  // Touch ghost-click suppression tracks the physical tap gesture, so it must survive optimistic
+  // `'new' -> 'optimistic:...'` draftKey transitions; only clear on unmount (or the next pointerdown).
   useEffect(() => () => {
     if (sendClickReset.current !== null) window.clearTimeout(sendClickReset.current);
+    sendClickReset.current = null;
+    sendPress.current = null;
+    suppressSendClick.current = false;
+  }, []);
+  useEffect(() => () => {
     if (imeSendTask.current !== null) window.clearTimeout(imeSendTask.current);
     if (imeFallbackTask.current !== null) window.clearTimeout(imeFallbackTask.current);
-    sendClickReset.current = imeSendTask.current = imeFallbackTask.current = null;
-    sendPress.current = null;
-    suppressSendClick.current = composing.current = pendingImeSend.current = false;
+    imeSendTask.current = imeFallbackTask.current = null;
+    composing.current = pendingImeSend.current = false;
   }, [draftKey]);
   const modelQueueNotice = modelQueue
     ? {
