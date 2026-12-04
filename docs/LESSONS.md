@@ -1,4 +1,4 @@
-<!-- reviewed-through: 1ea71c9 (2026-12-03) -->
+<!-- reviewed-through: 98ca0b8 (2026-12-04) -->
 # 从已合入的改动里学到的
 
 这个仓库的代码大多由 agent 写、改、合入。这里记的是：哪些改动后来又要返工，返工的那一类问题本该被哪条规则拦住。改代码前先读一遍。
@@ -73,8 +73,9 @@
 - 手势：`41cdf16`（11-07）、`68dc732`（11-10）
 - 工具栏点击后键盘收起：`5832e41`（10-27）
 - 运行中发送后幽灵点击误触停止或相邻控件：`ea5e758`（11-26）发送键在 pointerup 卸载后，移动端合成 click 击中停止键；将停止键固定于末角并在容器级捕获过滤幽灵点击（`composer-touch-send.spec.mjs`）
+- 乐观发送过渡再次破坏同一抑制：`9486e1f`（11-29）draftKey 从 `new` 切到 `optimistic:` 时，按 `[draftKey]` 清理的 effect 把抑制状态误重置，手机上新建线程点发送后合成 click 击中停止键，把刚建的线程取消并删除；抑制改为只随卸载与下一次 pointerdown 清理，并补手机上下文 e2e（`optimistic-send.spec.mjs`）
 
-出现天数：9。**规则**：改触摸、手势、输入、键盘相关代码，e2e 要用 `isMobile: true, hasTouch: true` 的上下文测；涉及输入法的，要测 `compositionstart`/`compositionend` 里按回车。
+出现天数：10。**已升级**：`AGENTS.md` 界面节（改触摸、手势、输入、键盘相关代码要用手机上下文 e2e）。**规则**：改触摸、手势、输入、键盘相关代码，e2e 要用 `isMobile: true, hasTouch: true` 的上下文测；涉及输入法的，要测 `compositionstart`/`compositionend` 里按回车。
 
 ### 5. 修一个入口，要把同类入口一起修
 
@@ -208,6 +209,15 @@
 
 出现天数：1。**规则**：改时间线折行、取消/出错终态或工作块 `note` 提升逻辑时，必须同步检查后端 `partitionHistory`/`HistoryStore.work` 与前端 `buildTimeline`/`hydrateWork`；复用 `buildTimeline` 渲染局部切片（如工作块详情）时须显式关闭全轮次提升逻辑，并在 `packages/web/test/history.test.ts` 中覆盖原始事件、实时流转、刷新重载、工作块展开（含陈旧快照）四路径的可见正文、`steps`、`thoughts` 与 `notes` 一致性。
 
+### 19. 跟随 React 状态的镜像 ref 要在更新点同步写，乐观过渡要测「结算早于渲染」的快速路径
+
+为什么：乐观新建线程（`1c8ca2b`，11-25）用 `shownThread` ref 镜像当前选中线程，但 ref 只在渲染期赋值（`shownThread.current = selectedId`）。`createThread` 在微任务内快速返回时，迁移/回滚回调先于 React 提交渲染执行，读到陈旧 ID：成功时选中没切到真实线程，失败时把用户已切到的线程清掉。
+
+证据：
+- `8b8e968`（11-28）`shownThread` 改为在 `setSelectedId` 内与所有乐观过渡点（迁移、回滚、取消）同步更新，并在 `packages/web/test/optimistic.test.ts` 补「createThread 早于 React 渲染结算」的成功与失败用例
+
+出现天数：1。**规则**：跟随状态的镜像 ref 不能只在渲染期赋值，setter 与异步过渡（临时 ID → 真实 ID、回滚、取消）处必须同步更新；乐观过渡要为结算早于渲染提交的快速路径单独写用例。
+
 ## 2026-11-23 复盘
 
 范围 `c1b3aa0..8a60023`：含 merge 共 30 条，非 merge 17 条，其中 fix 8 条、无 revert。跳过 3 条 fix：`1f5c907`（11-19）是条目 9 的修复动作本身、`fc8fe24`（11-20）是条目 10 的修复动作本身、`05e7708` 的 VNC discovery 修复是一次性缺陷（未认证探测，无同类）。归类：
@@ -310,4 +320,17 @@
 归类：无新增归类。
 
 本次没有条目新满 3 天需要升级。
+
+## 2026-12-04 复盘
+
+范围 `1ea71c9..98ca0b8`：含 merge 共 8 条，非 merge 6 条，其中 fix 2 条、feat 1 条、refactor 1 条、docs 2 条、无 revert（两条 fix 的提交日期为 11-28/11-29，经 PR #33 于 12-04 合入 main）。跳过 4 条：
+- 跳过 1 条 feat：`98ca0b8`（12-04，角标药丸与灯箱引用图片），正常新功能接入，无返工说明。
+- 跳过 1 条 refactor：`691de5b`（12-04，下线 borrowed-tools 自动 prompt 注入），有意的功能移除并同步文档与测试。
+- 跳过 2 条 docs：`0030e9f`（12-04，README 重写）、`68e950c`（12-03，前一次每晚复盘记录）。
+
+归类：
+- `9486e1f`（11-29，乐观 draftKey 过渡重置触摸抑制，手机幽灵点击把新建线程取消并删除）→ 条目 4 追加证据，天数 9 → 10。
+- `8b8e968`（11-28，乐观过渡读陈旧 `shownThread` 导致迁移/回滚清错线程）→ 新建条目 19，天数 1。
+
+本次升级：条目 4 已满 3 天（10 天）且尚未升级，规则升级进 `AGENTS.md` 界面节（触摸/手势/输入/键盘改动用手机上下文 e2e）并补「已升级」标记；新条目 19 出现天数 1，未触发升级。
 
