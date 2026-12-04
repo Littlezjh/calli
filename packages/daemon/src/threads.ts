@@ -3338,7 +3338,7 @@ export class ThreadManager {
       && input.displayText === undefined
       ? this.interruptedFollowupContext(threadId)
       : null;
-    const discoverable = slashCommand || !rawText || bare ? coordinated : this.personal.instructions(threadId, this.borrowing?.instructions(threadId, coordinated, gate) ?? coordinated, gate);
+    const discoverable = slashCommand || !rawText || bare ? coordinated : this.personal.instructions(threadId, coordinated, gate);
     // With the board's consent, the agent is asked to say where the work stands; read back at the end.
     // Writing mode's way of working for its stage; an edit the person made is mentioned once.
     const writing = !slashCommand && rawText ? thread.writing : null;

@@ -79,13 +79,13 @@ test('Claude ACP process borrows native image generation through the scoped CLI,
     await wait(() => h.manager.threadView(h.root.id).status !== 'running');
     const events = h.store.listEvents(h.root.id, 0, -1);
     const entry = events.find(e => e.type === 'turn.started')!;
-    assert.equal(entry.data.displayText, 'borrow-image');
-    assert.ok(String(entry.data.text).length < 180, 'only the short discovery hint is introduced');
+    assert.equal(entry.data.text, 'borrow-image', 'does not inject a calli-tools prompt block');
+    assert.equal(entry.data.displayText, undefined);
     const again = await h.manager.startTurn(h.root.id, { text: 'next request' });
     assert.ok('turnId' in again);
     await wait(() => h.manager.threadView(h.root.id).status !== 'running');
     const second = h.store.listEventsOfType(h.root.id, 'turn.started').at(-1)!;
-    assert.equal(second.data.text, 'next request', 'do not repeat the hint');
+    assert.equal(second.data.text, 'next request');
     assert.equal((await h.runCli(['tools', 'skill'])).name, 'calli-tools');
     const job = JSON.parse(turnAnswer(events, started.turnId));
     assert.equal(job.state, 'succeeded');

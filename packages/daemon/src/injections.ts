@@ -10,7 +10,7 @@ import type { Store } from './store.js';
  * is worth a reminder. What was attached lives in the database, so a restart does not repeat it.
  */
 
-export type InjectionKind = 'coordination' | 'forks' | 'fork-anchor' | 'progress' | 'tools' | 'todo';
+export type InjectionKind = 'coordination' | 'forks' | 'fork-anchor' | 'progress' | 'todo';
 
 /** Whether a block must ride along with this message. */
 export type InjectionGate = (kind: InjectionKind, block: string) => boolean;
@@ -18,8 +18,8 @@ export type InjectionGate = (kind: InjectionKind, block: string) => boolean;
 /** Turns after which a block already read is attached once more. */
 export const REMIND_EVERY = 12;
 
-const TRACKED = ['coordination', 'forks', 'progress', 'tools', 'todo'] as const;
-const BLOCK = /<calli-(coordination|forks|progress|tools|todo)>[\s\S]*?<\/calli-\1>/;
+const TRACKED = ['coordination', 'forks', 'progress', 'todo'] as const;
+const BLOCK = /<calli-(coordination|forks|progress|todo)>[\s\S]*?<\/calli-\1>/;
 const digest = (block: string) => createHash('sha256').update(block).digest('hex').slice(0, 16);
 
 export class Injections {

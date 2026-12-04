@@ -9,7 +9,6 @@ import { turnAnswer } from './coordination.js';
 import { HttpError } from './errors.js';
 import type { StoredEvent } from './events.js';
 import type { HostRegistry } from './hosts.js';
-import type { InjectionGate } from './injections.js';
 import { turnOutcome } from './lifecycle.js';
 import type { PersonalBrowser } from './personal-browser.js';
 import { signalArchiveKey } from './personal.js';
@@ -86,13 +85,6 @@ export class BorrowingService {
     const id = this.byThread.get(threadId);
     const job = id ? this.store.toolJobs.get(id) : undefined;
     return job ? this.tool(job.tool).spec.name : undefined;
-  }
-
-  /** A discovery hint the agent reads once (see injections.ts); schemas and the Skill stay out of context. */
-  instructions(threadId: string, text: string, gate?: InjectionGate): string {
-    if (this.byThread.has(threadId) || (!this.browser && ![...this.adapters.values()].some(a => a.borrowedTools?.length))) return text;
-    const block = '<calli-tools>可按需借用其他 Agent 的能力：calli tools search 关键词。用 calli tools skill 读取使用说明。</calli-tools>';
-    return gate?.('tools', block) === false ? text : `${text}\n\n${block}`;
   }
 
   caller(key: string): string {
