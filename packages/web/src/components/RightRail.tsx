@@ -1,9 +1,7 @@
 import { t } from '../i18n';
-import { IconDesktop, IconFiles, IconOverview, IconTerminal, IconTrace, IconWorktree } from './icons';
+import { IconDesktop, IconFiles, IconTerminal, IconTrace, IconWorktree } from './icons';
 
 interface Props {
-  teamNeeds: number;
-  onOverview: () => void;
   onFiles: () => void;
   onTerminal: () => void;
   onGit?: () => void;
@@ -12,22 +10,12 @@ interface Props {
 }
 
 /**
- * Slim Alma-style vertical tool rail along the desktop right edge: keeps overview, files,
- * terminal, Git, trace and remote desktop one click away while leaving the conversation pure.
+ * Slim Alma-style vertical tool rail along the desktop right edge: keeps files, terminal,
+ * Git, trace and remote desktop one click away while overview stays in the top bar.
  */
-export function RightRail({ teamNeeds, onOverview, onFiles, onTerminal, onGit, onTrace, onDesktop }: Props) {
+export function RightRail({ onFiles, onTerminal, onGit, onTrace, onDesktop }: Props) {
   return (
     <aside className="right-rail" aria-label={t('overview.label')}>
-      <button
-        type="button"
-        className={`right-rail-btn${teamNeeds > 0 ? ' attention' : ''}`}
-        aria-label={t('overview.label')}
-        title={teamNeeds ? t('overview.needsYou', teamNeeds) : t('overview.label')}
-        onClick={onOverview}
-      >
-        <IconOverview size={15} />
-        {teamNeeds > 0 && <span className="right-rail-dot" aria-hidden="true" />}
-      </button>
       <button type="button" className="right-rail-btn" aria-label={t('files.files')} title={t('files.files')} onClick={onFiles}>
         <IconFiles size={15} />
       </button>

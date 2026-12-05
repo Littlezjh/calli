@@ -26,6 +26,9 @@
   --lg-filter: blur(18px) saturate(160%);
   --lg-composer-filter: blur(20px) saturate(160%);
   --lg-pop-filter: blur(22px) saturate(160%);
+  --seg-track: var(--hover);
+  --seg-active: var(--surface);
+  --seg-active-rim: var(--border);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -43,6 +46,9 @@
     --lg-pop-rim:
       inset 0 0 0 1px var(--border-strong),
       var(--shadow-pop);
+    --seg-track: rgba(0, 0, 0, 0.28);
+    --seg-active: var(--active);
+    --seg-active-rim: var(--border-strong);
   }
 }
 
@@ -61,6 +67,9 @@
   --lg-pop-rim:
     inset 0 0 0 1px var(--border-strong),
     var(--shadow-pop);
+  --seg-track: rgba(0, 0, 0, 0.28);
+  --seg-active: var(--active);
+  --seg-active-rim: var(--border-strong);
 }
 
 /* ---------- Shared content craft (desktop + mobile) ---------- */
@@ -123,6 +132,195 @@
   font-weight: 500;
 }
 
+/* ---------- Alma-style top-left segmented mode switcher & horizontal workspace filter ---------- */
+
+.side-nav {
+  padding-bottom: 4px;
+}
+
+.side-seg-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.side-seg {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--seg-track);
+}
+
+.side-link.side-seg-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 26px;
+  height: 26px;
+  justify-content: center;
+  gap: 5px;
+  padding: 0 6px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  transition: background 0.12s, color 0.12s, box-shadow 0.12s;
+}
+
+.side-link.side-seg-btn > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.side-link.side-seg-btn:hover {
+  background: transparent;
+  color: var(--text);
+}
+
+.side-link.side-seg-btn.active {
+  background: var(--seg-active);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow:
+    0 1px 2px rgba(24, 24, 27, 0.06),
+    inset 0 0 0 1px var(--seg-active-rim);
+}
+
+.side-seg-row > .side-more {
+  flex: none;
+  width: 28px;
+  min-height: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 7px;
+  color: var(--muted);
+}
+
+.compact .side-seg {
+  padding: 3px;
+  border-radius: 11px;
+}
+
+.compact .side-link.side-seg-btn {
+  min-height: 34px;
+  height: 34px;
+  font-size: 13px;
+  border-radius: 8px;
+}
+
+.compact .side-seg-row > .side-more {
+  width: 36px;
+  min-height: 36px;
+  height: 36px;
+}
+
+.sidebar-ws {
+  padding: 4px 0 8px;
+}
+
+.sidebar-ws-label {
+  padding: 0 6px 4px;
+  color: var(--faint);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+}
+
+.sidebar-ws-pills {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.sidebar-ws-pills::-webkit-scrollbar {
+  display: none;
+}
+
+.sidebar-ws-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 450;
+  white-space: nowrap;
+  transition: background 0.12s, color 0.12s, box-shadow 0.12s;
+}
+
+.sidebar-ws-pill:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.sidebar-ws-pill.active {
+  background: var(--seg-active);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow:
+    0 1px 2px rgba(24, 24, 27, 0.05),
+    inset 0 0 0 1px var(--seg-active-rim);
+}
+
+.sidebar-ws-dot {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--warn);
+}
+
+.compact .sidebar-ws {
+  padding: 6px 0 10px;
+}
+
+.compact .sidebar-ws-pill {
+  height: 32px;
+  padding: 0 11px;
+  font-size: 13px;
+}
+
+/* Desktop topbar project / title breadcrumb (replaces folder icon). */
+.place-icon.place-breadcrumb {
+  width: auto;
+  max-width: 180px;
+  height: 28px;
+  padding: 0 4px;
+  margin-right: -4px;
+  gap: 6px;
+  border-radius: 7px;
+  color: var(--muted);
+  font-size: 13.5px;
+  font-weight: 450;
+}
+
+.place-crumb {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.place-sep {
+  flex: none;
+  color: var(--faint);
+  font-weight: 400;
+}
+
 /* Crisp menus, popovers & dialogs with hairline framing instead of thick specular glass. */
 .menu-panel,
 .pop-panel.anchored-pop,
@@ -148,25 +346,37 @@
 
 @media (min-width: 900px) {
   /* Sleek sidebar brand & quiet ghost header controls. */
+  .sidebar-inner:not(.compact) {
+    padding-top: var(--sidebar-top-pad, 8px);
+  }
+
   .sidebar-top {
-    min-height: 44px;
-    padding: 0 12px 4px 16px;
+    min-height: 38px;
+    padding: 0 10px 4px 12px;
+    gap: 6px;
   }
 
   .brand {
-    font-size: 16px;
-    gap: 7px;
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    gap: 6px;
   }
 
   .brand-icon {
-    width: 24px;
-    height: 24px;
+    width: 19px;
+    height: 19px;
+  }
+
+  .sidebar-top-actions {
+    gap: 1px;
   }
 
   .sidebar-top-actions .round-btn {
-    width: 30px;
-    height: 30px;
-    border-radius: var(--radius-sm);
+    width: 26px;
+    height: 26px;
+    border: 0;
+    border-radius: 7px;
     background: transparent;
     box-shadow: none;
     color: var(--muted);
@@ -179,19 +389,103 @@
     color: var(--text);
   }
 
+  .sidebar-scroll {
+    padding: 2px 8px calc(68px + var(--safe-bottom));
+  }
+
+  /* Tight Alma-grade sidebar typography & hierarchy. */
+  .group-label {
+    margin: 10px 8px 3px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--faint);
+  }
+
+  .group-label-row {
+    min-height: 18px;
+    margin: 10px 2px 2px 8px;
+  }
+
+  .group-head-row {
+    border-radius: 7px;
+  }
+
+  .group-head {
+    min-height: 22px;
+    padding: 0 8px;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--faint);
+  }
+
+  .group-empty {
+    margin: 2px 8px 6px;
+    font-size: 11.5px;
+  }
+
+  .thread-row {
+    border-radius: 8px;
+  }
+
+  .thread-item {
+    min-height: 30px;
+    padding: 3px 8px;
+    gap: 6px;
+    border-radius: 8px;
+  }
+
+  .thread-title {
+    font-size: 13px;
+    line-height: 1.35;
+    letter-spacing: -0.005em;
+  }
+
+  .thread-note {
+    font-size: 11px;
+    font-weight: 500;
+  }
+
+  .thread-note.waiting {
+    color: color-mix(in srgb, var(--warn) 82%, var(--muted));
+  }
+
+  .handover-group.open {
+    margin: 4px 0;
+    padding: 3px;
+    border-radius: 10px;
+    border-color: var(--border);
+    background: color-mix(in srgb, var(--surface) 74%, var(--sidebar));
+  }
+
+  .handover-member {
+    min-height: 28px;
+    padding: 3px 7px;
+    border-radius: 7px;
+    font-size: 12.5px;
+  }
+
+  .handover-member-time {
+    font-size: 11px;
+  }
+
   /* Quiet hairline floating controls at bottom of desktop sidebar (preserves geometry & isolation). */
+  .sidebar-float {
+    padding: 0 10px 10px;
+  }
+
   .sidebar-float .done-fold-pill,
   .sidebar-float .round-btn {
-    height: 34px;
+    height: 30px;
     border: 1px solid var(--border);
     background: var(--surface);
-    box-shadow: var(--shadow-card);
+    box-shadow: none;
+    font-size: 12px;
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
 
   .sidebar-float .round-btn {
-    width: 34px;
+    width: 30px;
   }
 
   .sidebar-float .done-fold-pill:hover,
@@ -200,9 +494,58 @@
     border-color: var(--border-strong);
   }
 
-  .thread-item {
-    min-height: 34px;
-    padding: 3px 9px;
+  /* Desktop topbar & prose typography precision (Alma 13.5px header, 14px prose, 12.5px work trace). */
+  .topbar-heading {
+    gap: 6px;
+  }
+
+  .topbar-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+
+  .main .thread {
+    font-size: 14px;
+    line-height: 1.65;
+  }
+
+  .main .bubble {
+    padding: 8px 13px;
+    border-radius: 14px;
+    font-size: 14px;
+    line-height: 1.55;
+  }
+
+  .work-toggle {
+    min-height: 24px;
+    font-size: 12.5px;
+  }
+
+  .thinking-toggle {
+    min-height: 24px;
+    font-size: 12.5px;
+  }
+
+  .step-head {
+    min-height: 26px;
+    gap: 7px;
+    font-size: 12.5px;
+  }
+
+  .demo-bar {
+    padding: 5px 6px 5px 12px;
+    border-radius: 10px;
+    background: var(--surface-2);
+    box-shadow: none;
+    font-size: 12.5px;
+  }
+
+  .demo-bar .demo-bar-btn {
+    min-height: 26px;
+    padding: 0 11px;
+    border-radius: 7px;
+    font-size: 12px;
   }
 
   /* Flat opaque desktop topbar: scrolled prose clips cleanly below it without glass pill clutter. */
@@ -279,7 +622,7 @@
     backdrop-filter: none;
   }
 
-  /* Flat precision desktop composer: 14px corners, 1px crisp border, zero pointer sheen or heavy blur. */
+  /* Flat precision desktop composer: 14px corners, 1px crisp border, compact Alma controls. */
   .glass-chat > :is(.composer-slot, .chat-composer) .composer-box,
   .app:not(.in-titlebar) .chat-home > .agent-panel > .composer .composer-box {
     border: 1px solid var(--border-strong);
@@ -290,9 +633,46 @@
     backdrop-filter: none;
   }
 
+  .glass-chat > :is(.composer-slot, .chat-composer) .composer-box textarea,
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .composer .composer-box textarea {
+    min-height: 44px;
+    padding: 11px 14px 4px;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+
   .glass-chat > :is(.composer-slot, .chat-composer) .composer-box .composer-context {
+    min-height: 34px;
+    padding: 3px 8px;
     border-radius: 13px 13px 0 0;
     background: var(--surface-2);
+    font-size: 12.5px;
+  }
+
+  .glass-chat > :is(.composer-slot, .chat-composer) .composer-box .context-btn {
+    min-height: 26px;
+    padding: 0 7px;
+    font-size: 12.5px;
+  }
+
+  .glass-chat > :is(.composer-slot, .chat-composer) .composer-bar,
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .composer .composer-bar {
+    padding: 4px 8px 7px;
+    gap: 2px;
+  }
+
+  .glass-chat > :is(.composer-slot, .chat-composer) .composer-bar .composer-permission,
+  .glass-chat > :is(.composer-slot, .chat-composer) .composer-bar .icon-btn,
+  .glass-chat > :is(.composer-slot, .chat-composer) .composer-bar .send-btn,
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .composer .composer-bar .send-btn {
+    width: 30px;
+    height: 30px;
+  }
+
+  .glass-chat > :is(.composer-slot, .chat-composer) .composer-bar .model-control-trigger {
+    height: 28px;
+    font-size: 12.5px;
+    border-radius: 8px;
   }
 
   .glass-chat > :is(.composer-slot, .chat-composer) .composer-sheen,
@@ -300,9 +680,10 @@
     display: none;
   }
 
-  /* Precision inline-style approval & question cards matching the flat desktop composer. */
+  /* Precision inline-style approval & question cards matching Alma's compact confirmation card. */
   .action-sheet-card,
   .approval-sheet .action-sheet-card {
+    padding: 14px 16px 12px;
     border: 1px solid var(--border-strong);
     border-radius: 14px;
     background: var(--surface);
@@ -311,10 +692,45 @@
     backdrop-filter: none;
   }
 
+  .sheet-title {
+    margin: 2px 0 6px;
+    font-size: 14.5px;
+    font-weight: 600;
+  }
+
   .sheet-command {
+    padding: 9px 12px;
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     background: var(--surface-2);
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+
+  .sheet-option {
+    padding: 9px 8px;
+  }
+
+  .sheet-option-name {
+    font-size: 13.5px;
+    font-weight: 500;
+  }
+
+  .sheet-option-desc {
+    font-size: 12px;
+  }
+
+  .sheet-approval-footer {
+    margin-top: 10px;
+    padding-top: 10px;
+  }
+
+  .sheet-approval-actions > button {
+    min-height: 32px;
+    height: 32px;
+    padding: 0 14px;
+    border-radius: 8px;
+    font-size: 13px;
   }
 
   /* Align overview dock cleanly now that the 8px outer desktop frame is gone. */

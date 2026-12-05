@@ -66,7 +66,7 @@ test('scrolled agent stack chips stay behind the floating done pill on desktop a
   const browser = await launchBrowser();
   try {
     const threads = [];
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 26; i++) {
       threads.push(await (await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'agy', cwd: daemon.workdir, title: `列表话题 ${i + 1}` }) })).json());
     }
     const finished = await (await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'agy', cwd: daemon.workdir, title: '已完成归档' }) })).json();

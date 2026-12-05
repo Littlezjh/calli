@@ -14,7 +14,7 @@ import { Menu } from './Menu';
 import { PetBustImage, type PetBust } from './Pet';
 import type { HostIconName } from '@calli/extension-api';
 import { HostIcon } from '../extensions/ui';
-import { AgentMark, IconAgents, IconBell, IconCheck, IconCheckCircle, IconChevron, IconClock, IconClose, IconDesktop, IconEdit, IconFork, IconHandover, IconFolder, IconList, IconMore, IconPin, IconPlus, IconSearch, IconSettings, IconSidebar, IconSideChat, IconSparkle, IconServer } from './icons';
+import { AgentMark, IconAgents, IconBell, IconCheck, IconCheckCircle, IconChevron, IconClock, IconClose, IconDesktop, IconEdit, IconFork, IconHandover, IconFolder, IconMore, IconPin, IconPlus, IconSearch, IconSettings, IconSidebar, IconSideChat, IconServer } from './icons';
 import { t } from '../i18n';
 import './fork-subchat.css';
 import './done-fold.css';
@@ -357,10 +357,33 @@ export function Sidebar({
   }, [doneOpen]);
   // This machine's sessions that are not threads yet mix into the list by their time; every
   // machine's own list (the merged view) shows threads only.
+  const [workspace, setWorkspace] = useState<string | null>(null);
   const withExternal = merged ? threads : withExternalSessions(threads, external);
-  const model = buildSidebar(withExternal, sections, search);
+  // Extract distinct project workspaces for Alma-style single-row quick filtering.
+  const workspaces = (() => {
+    const map = new Map<string, { key: string; name: string; attention: boolean; updatedAt: string }>();
+    for (const thread of withExternal) {
+      if (thread.doneAt || thread.scratch || thread.archivedAt) continue;
+      const dir = projectDir(thread);
+      const key = dir.real;
+      const name = key === personalDirectory ? t('personal.private') : folderName(dir.cwd);
+      const attn = Boolean(thread.waiting || thread.status === 'error');
+      const prev = map.get(key);
+      if (!prev) map.set(key, { key, name, attention: attn, updatedAt: thread.updatedAt });
+      else {
+        if (attn) prev.attention = true;
+        if (thread.updatedAt > prev.updatedAt) prev.updatedAt = thread.updatedAt;
+      }
+    }
+    return [...map.values()].sort((a, b) => (a.updatedAt < b.updatedAt ? 1 : -1));
+  })();
+  const activeWorkspace = workspace && workspaces.some((w) => w.key === workspace) ? workspace : null;
+  const visibleExternal = activeWorkspace && !search.trim()
+    ? withExternal.filter((t) => t.doneAt || (!t.scratch && projectDir(t).real === activeWorkspace))
+    : withExternal;
+  const model = buildSidebar(visibleExternal, sections, search);
   const mergedModel = merged ? buildMerged(merged, search, new Date(), selectedId) : null;
-  const activity = byActivity && !mergedModel ? buildActivity(withExternal, search, new Date(), selectedId, { forks, members }) : null;
+  const activity = byActivity && !mergedModel ? buildActivity(visibleExternal, search, new Date(), selectedId, { forks, members }) : null;
   // Out of their project groups, rows say where they are and what was asked last.
   const flat = byActivity || Boolean(mergedModel);
   // The machine on screen being down hides its list, unless every machine is listed.
@@ -973,11 +996,16 @@ export function Sidebar({
                 title={byActivity ? t('sidebar.byProject') : wanted > 0 ? t('sidebar.byActivityCount', wanted) : t('sidebar.byActivity')}
                 onClick={toggleActivity}
               >
-                <IconBell size={compact ? 20 : 16} />
+                <IconBell size={compact ? 20 : 15} />
               </button>
               <button className="round-btn" aria-label={t('sidebar.search')} title={t('sidebar.search')} onClick={() => setSearching(true)}>
-                <IconSearch size={compact ? 20 : 16} />
+                <IconSearch size={compact ? 20 : 15} />
               </button>
+              {!compact && (
+                <button className="round-btn" aria-label={t('sidebar.newThread')} title={t('sidebar.newThread')} onClick={onNew}>
+                  <IconEdit size={15} />
+                </button>
+              )}
             </span>
           </>
         )}
@@ -990,34 +1018,22 @@ export function Sidebar({
         {!down && !search.trim() && (
           <div className="side-nav">
             {(() => {
-              const links = [
-                // On a wide screen a new thread is the first row, like Codex; a phone keeps the floating button by the thumb.
-                !compact && (
-                  <button key="new" className="side-link" onClick={onNew}>
-                    <IconEdit size={17} /> {t('sidebar.newThread')}
-                  </button>
-                ),
-                onOpenDesk && <button key="desk" className={`side-link${deskActive ? ' active' : ''}`} aria-current={deskActive ? 'page' : undefined} onClick={onOpenDesk}>
-                  {petBust ? <PetBustImage bust={petBust} height={compact ? 30 : 24} slot={compact ? 21 : 17} /> : <IconSparkle size={compact ? 21 : 17} />} {t('pet.name')}
-                </button>,
-                onOpenTodos && <button key="todos" className={`side-link${todosActive ? ' active' : ''}`} aria-current={todosActive ? 'page' : undefined} onClick={onOpenTodos}>
-                  <IconList size={compact ? 21 : 17} /> {t('todos.title')}
-                </button>,
-                // Views an extension pins (the board) keep a row of their own; the machines wait behind "more".
+              const agentsActive = !deskActive && !todosActive && !extensionNav.some((e) => e.active) && !pagesShown.some((p) => p.active);
+              const showSeg = Boolean(onOpenDesk || onOpenTodos);
+              const extraLinks = [
                 ...extensionNav.map((entry) => (
                   <button key={entry.key} className={`side-link${entry.active ? ' active' : ''}`} aria-current={entry.active ? 'page' : undefined} onClick={entry.onOpen}>
-                    <HostIcon name={entry.icon} size={compact ? 21 : 17} /> {entry.label}
+                    <HostIcon name={entry.icon} size={compact ? 19 : 15} /> {entry.label}
                   </button>
                 )),
                 ...pagesShown.map((page) => (
                   <button key={page.key} className={`side-link${page.active ? ' active' : ''}`} aria-current={page.active ? 'page' : undefined} title={page.live ? page.liveLabel : undefined} onClick={page.onOpen}>
-                    <page.icon size={compact ? 21 : 17} /> {page.label}
+                    <page.icon size={compact ? 19 : 15} /> {page.label}
                     {page.live && <span className="side-desktop-live" role="img" aria-label={page.liveLabel} />}
                   </button>
                 )),
-              ].filter(Boolean);
-              if (!pagesHidden.length) return links;
-              const more = (
+              ];
+              const more = pagesHidden.length > 0 ? (
                 <button
                   key="more"
                   className="side-link side-more"
@@ -1027,11 +1043,45 @@ export function Sidebar({
                   aria-expanded={pagesMenu !== null}
                   onClick={(e) => setPagesMenu(below(e))}
                 >
-                  <IconMore size={compact ? 20 : 17} />
+                  <IconMore size={compact ? 18 : 15} />
                 </button>
+              ) : null;
+              return (
+                <>
+                  {showSeg && (
+                    <div className="side-seg-row">
+                      <div className="side-seg" role="group" aria-label={t('app.name')}>
+                        {onOpenDesk && (
+                          <button type="button" className={`side-link side-seg-btn${deskActive ? ' active' : ''}`} aria-current={deskActive ? 'page' : undefined} onClick={onOpenDesk}>
+                            {petBust ? <PetBustImage bust={petBust} height={compact ? 20 : 15} slot={compact ? 18 : 14} /> : null}
+                            <span>{t('pet.name')}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className={`side-link side-seg-btn${agentsActive ? ' active' : ''}`}
+                          aria-current={agentsActive ? 'page' : undefined}
+                          onClick={() => {
+                            if (selectedId) onSelect(selectedId);
+                            else if (threads[0]) onSelect(threads[0].id);
+                            else onNew();
+                          }}
+                        >
+                          <span>{t('sidebar.agentsTab')}</span>
+                        </button>
+                        {onOpenTodos && (
+                          <button type="button" className={`side-link side-seg-btn${todosActive ? ' active' : ''}`} aria-current={todosActive ? 'page' : undefined} onClick={onOpenTodos}>
+                            <span>{t('todos.title')}</span>
+                          </button>
+                        )}
+                      </div>
+                      {more}
+                    </div>
+                  )}
+                  {!showSeg && more}
+                  {extraLinks}
+                </>
               );
-              // The "more" button shares the last row instead of taking one of its own.
-              return [...links.slice(0, -1), <div key="last" className="side-nav-row">{links.at(-1)}{more}</div>];
             })()}
             {pagesMenu && (
               <Menu
@@ -1042,6 +1092,33 @@ export function Sidebar({
                 onClose={() => setPagesMenu(null)}
               />
             )}
+          </div>
+        )}
+        {!down && !search.trim() && !mergedModel && (workspaces.length > 0 || loading) && (
+          <div className="sidebar-ws">
+            <div className="sidebar-ws-label">{t('sidebar.workspaces')}</div>
+            <div className="sidebar-ws-pills" role="group" aria-label={t('sidebar.workspaces')}>
+              <button
+                type="button"
+                className={`sidebar-ws-pill${activeWorkspace === null ? ' active' : ''}`}
+                aria-pressed={activeWorkspace === null}
+                onClick={() => setWorkspace(null)}
+              >
+                {t('sidebar.allWorkspaces')}
+              </button>
+              {workspaces.map((ws) => (
+                <button
+                  key={ws.key}
+                  type="button"
+                  className={`sidebar-ws-pill${activeWorkspace === ws.key ? ' active' : ''}`}
+                  aria-pressed={activeWorkspace === ws.key}
+                  onClick={() => setWorkspace((prev) => (prev === ws.key ? null : ws.key))}
+                >
+                  {ws.attention && <span className="sidebar-ws-dot" aria-hidden="true" />}
+                  <span>{ws.name}</span>
+                </button>
+              ))}
+            </div>
           </div>
         )}
         {!down && groups}
