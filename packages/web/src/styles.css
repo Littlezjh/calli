@@ -6,26 +6,20 @@
  * the two attributes gets that look for itself, which is how the appearance panel draws its previews.
  */
 :root,
-[data-palette='paper'] {
-  /* One translucent material for navigation and transient controls. Content keeps an opaque surface.
-     Light, strong blur, a light rim instead of a dark outline, almost no cast shadow. */
-  --glass-bg: color-mix(in srgb, var(--surface) 70%, transparent);
-  --glass-lighting: linear-gradient(160deg, rgba(255, 255, 255, 0.19), rgba(255, 255, 255, 0) 55%);
-  --glass-rim: inset 0 0 0 1px rgba(255, 255, 255, 0.275), inset 0 1px 1px rgba(255, 255, 255, 0.55);
-  --glass-lift: 0 2px 10px rgba(31, 30, 28, 0.08);
+[data-palette='pure'] {
+  /* One translucent material for mobile navigation and transient overlays. Desktop keeps crisp flat hairlines. */
+  --glass-bg: color-mix(in srgb, var(--surface) 76%, transparent);
+  --glass-lighting: linear-gradient(160deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0) 55%);
+  --glass-rim: inset 0 0 0 1px rgba(255, 255, 255, 0.28), inset 0 1px 1px rgba(255, 255, 255, 0.5);
+  --glass-lift: 0 2px 8px rgba(24, 24, 27, 0.06);
   --glass-shadow: var(--glass-rim), var(--glass-lift);
   --glass-pop-shadow: var(--glass-rim), var(--shadow-pop);
-  --glass-filter: blur(24px) saturate(180%);
-  /* The screen's top and bottom edges. Where text scrolls out under the top bar or the composer, the
-     page colour closes over it: thickest at the very edge, gone a short way in. --glass-edge is how much of
-     it covers the text behind the controls, --glass-edge-blur how far that stretch is blurred. */
+  --glass-filter: blur(22px) saturate(170%);
   --glass-edge: 92%;
   --glass-edge-blur: 8px;
-  /* The top bar on a wide screen: frosted, but far less see-through than the phone's bands. */
-  --glass-bar: 80%;
+  --glass-bar: 86%;
   --glass-bar-blur: 14px;
-  /* On a wide screen the composer's own soft shadow does the same job, following its round corners. */
-  --glass-halo: 0 10px 40px rgba(31, 30, 28, 0.11), 0 2px 8px rgba(31, 30, 28, 0.05);
+  --glass-halo: 0 8px 28px rgba(24, 24, 27, 0.08), 0 2px 6px rgba(24, 24, 27, 0.04);
   --thread-peek-width: min(560px, 44vw);
   --z-thread-peek: 40;
   --z-desk-spread: 44;
@@ -46,23 +40,23 @@
   --voice-cloud: #ffffff;
   --voice-bg: color-mix(in srgb, #4775df 9%, var(--surface));
   --voice-fg: color-mix(in srgb, #3158aa 72%, var(--text));
-  --bg: #f8f6f1;
-  --sidebar: #f1efe9;
+  --bg: #ffffff;
+  --sidebar: #f5f4f7;
   --surface: #ffffff;
-  --surface-2: #fbfaf7;
-  --text: #1f1e1c;
-  --muted: #827f77;
-  --faint: #a9a69e;
-  --border: #e5e2da;
-  --border-strong: #d6d2c8;
-  --hover: rgba(31, 30, 28, 0.045);
-  --active: rgba(31, 30, 28, 0.08);
-  --accent: #1f1e1c;
+  --surface-2: #f9f9fb;
+  --text: #18181b;
+  --muted: #6e6e78;
+  --faint: #9898a3;
+  --border: #eae9ef;
+  --border-strong: #dcdbe3;
+  --hover: rgba(24, 24, 27, 0.04);
+  --active: #e7e6eb;
+  --accent: #18181b;
   --accent-fg: #ffffff;
   /* The accent taken down a notch, for a large filled control that should not be the darkest thing on the page. Follows the theme. */
   --accent-soft: color-mix(in srgb, var(--accent) 66%, var(--bg));
   --on-color: #ffffff;
-  --positive: #2f7d5b;
+  --positive: #237a54;
   /* Chart lines: the total, then one hue per instance in this order (validated as a set, see observability-design.md). */
   --chart-total: #25805a;
   --chart-1: #2a78d6;
@@ -74,35 +68,35 @@
   --usage-output: #eb6834;
   --usage-cache-write: #6250d6;
   --usage-cache-read: #1baf7a;
-  --user-bg: #eceae4;
-  --positive-bg: #e6f3eb;
-  --lightbox: rgba(18, 17, 16, 0.9);
+  --user-bg: #f1f1f4;
+  --positive-bg: #e7f4ed;
+  --lightbox: rgba(18, 17, 20, 0.9);
   /* What a drawing with no background of its own is shown on. White in every theme: that is what it was drawn for. */
   --picture-bg: #ffffff;
-  --code-bg: #efede7;
+  --code-bg: #f9f9fb;
   /* Syntax colours for the file viewer and code in answers. Mixed with the text colour, so every palette keeps its own tone. */
-  --syn-keyword: color-mix(in srgb, #a4387a 82%, var(--text));
-  --syn-string: color-mix(in srgb, #a3342b 85%, var(--text));
-  --syn-comment: color-mix(in srgb, #3d8a4a 70%, var(--muted));
-  --syn-number: color-mix(in srgb, #b25a12 85%, var(--text));
-  --syn-title: color-mix(in srgb, #3557b5 85%, var(--text));
-  --syn-type: color-mix(in srgb, #8a5a00 85%, var(--text));
-  --syn-attr: color-mix(in srgb, #1b6f87 85%, var(--text));
-  --warn: #c2410c;
+  --syn-keyword: color-mix(in srgb, #a4387a 84%, var(--text));
+  --syn-string: color-mix(in srgb, #237a4b 88%, var(--text));
+  --syn-comment: color-mix(in srgb, #6e7280 75%, var(--muted));
+  --syn-number: color-mix(in srgb, #b85d19 86%, var(--text));
+  --syn-title: color-mix(in srgb, #3557b5 86%, var(--text));
+  --syn-type: color-mix(in srgb, #8a5a00 86%, var(--text));
+  --syn-attr: color-mix(in srgb, #1b6f87 86%, var(--text));
+  --warn: #c76b30;
   --writing-todo-bg: color-mix(in srgb, var(--warn) 9%, transparent);
   --danger: #b42318;
   --danger-bg: #fdecea;
-  --scrim: rgba(24, 23, 21, 0.32);
-  --shadow-pop: 0 14px 40px rgba(31, 30, 28, 0.14), 0 2px 6px rgba(31, 30, 28, 0.06);
-  --shadow-card: 0 1px 2px rgba(31, 30, 28, 0.04), 0 6px 20px rgba(31, 30, 28, 0.05);
+  --scrim: rgba(24, 24, 27, 0.3);
+  --shadow-pop: 0 12px 32px rgba(24, 24, 27, 0.11), 0 2px 6px rgba(24, 24, 27, 0.05);
+  --shadow-card: 0 1px 2px rgba(24, 24, 27, 0.03), 0 4px 12px rgba(24, 24, 27, 0.03);
   --radius-pill: 999px;
   --shadow-radio: inset 0 0 0 3px var(--surface);
   --shadow-selected: inset 0 0 0 1px var(--border-strong);
   --radius-sm: 8px;
   --radius: 12px;
-  --radius-lg: 18px;
-  --radius-xl: 30px;
-  --sidebar-w: 288px;
+  --radius-lg: 16px;
+  --radius-xl: 28px;
+  --sidebar-w: 268px;
   --content-w: 780px;
   /* The home-indicator inset; App.tsx sets it to 0 while a phone keyboard covers that edge. */
   --safe-bottom: env(safe-area-inset-bottom);
@@ -117,13 +111,20 @@
   --viewer-rim: rgba(255, 255, 255, 0.12);
   --viewer-glass: rgba(12, 12, 12, 0.65);
   --viewer-glass-rim: rgba(255, 255, 255, 0.18);
-  /* Below the app on a phone: the browser's own bottom-bar area. A clear step deeper than the
-     page so the strip reads as the screen's edge, not empty space under the composer. */
-  --below: #e9e6dd;
+  /* Below the app on a phone: clean page edge without a muddy grey strip. */
+  --below: #ffffff;
   --font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Helvetica Neue', 'Noto Sans CJK SC',
     'Microsoft YaHei', sans-serif;
   --mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
   color-scheme: light;
+}
+
+/* On phones, the pure palette paints both list and chat pure white (Alma iOS clarity). */
+@media (max-width: 899.98px) {
+  :root,
+  [data-palette='pure'] {
+    --sidebar: #ffffff;
+  }
 }
 
 /* English set in a CJK face gets its full-width quotes and punctuation: Latin faces come first, CJK only for what they lack. */
@@ -154,21 +155,22 @@
   --voice-low: #293d6a;
   --voice-bg: color-mix(in srgb, #628ff0 9%, var(--surface));
   --voice-fg: color-mix(in srgb, #9fbfff 72%, var(--text));
-  --bg: #1b1a18;
-    --sidebar: #161514;
-    --surface: #252422;
-    --surface-2: #201f1d;
-    --text: #ecebe7;
-    --muted: #9a978f;
-    --faint: #6f6c65;
-    --border: #32302c;
-    --border-strong: #423f3a;
-    --hover: rgba(236, 235, 231, 0.06);
-    --active: rgba(236, 235, 231, 0.1);
-    --accent: #ecebe7;
-    --accent-fg: #1b1a18;
+  --bg: #1b1a1f;
+    --sidebar: #1b1a1f;
+    --below: #1b1a1f;
+    --surface: #232227;
+    --surface-2: #1f1f24;
+    --text: #ededf0;
+    --muted: #93929d;
+    --faint: #64636e;
+    --border: #2a2930;
+    --border-strong: #393842;
+    --hover: rgba(255, 255, 255, 0.045);
+    --active: #29282e;
+    --accent: #ededf0;
+    --accent-fg: #1b1a1f;
     --on-color: #ffffff;
-    --positive: #3f9a72;
+    --positive: #3fa074;
     --chart-total: #3f9a72;
     --chart-1: #3987e5;
     --chart-2: #d95926;
@@ -178,32 +180,32 @@
     --usage-output: #d95926;
     --usage-cache-write: #9085e9;
     --usage-cache-read: #199e70;
-    --user-bg: #2f2d2a;
+    --user-bg: #2d2c33;
   --positive-bg: #1d3327;
   --lightbox: rgba(0, 0, 0, 0.92);
-    --code-bg: #201f1d;
+    --code-bg: #1f1f24;
     --syn-keyword: color-mix(in srgb, #e58ac0 85%, var(--text));
-    --syn-string: color-mix(in srgb, #e48b84 85%, var(--text));
-    --syn-comment: color-mix(in srgb, #7fbf7a 70%, var(--muted));
+    --syn-string: color-mix(in srgb, #7cc997 85%, var(--text));
+    --syn-comment: color-mix(in srgb, #858899 75%, var(--muted));
     --syn-number: color-mix(in srgb, #f0a46a 85%, var(--text));
     --syn-title: color-mix(in srgb, #86aaf5 85%, var(--text));
     --syn-type: color-mix(in srgb, #e3c178 85%, var(--text));
     --syn-attr: color-mix(in srgb, #7fcbdc 85%, var(--text));
-    --warn: #f0935a;
+    --warn: #d9874c;
     --danger: #f97066;
     --danger-bg: #3b1f1c;
     --scrim: rgba(0, 0, 0, 0.55);
-    --shadow-pop: 0 14px 40px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.3);
-    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.3), 0 6px 20px rgba(0, 0, 0, 0.25);
-    --glass-rim: inset 0 0 0 1px rgba(255, 255, 255, 0.066), inset 0 1px 1px rgba(255, 255, 255, 0.12);
-    --glass-lift: 0 2px 10px rgba(0, 0, 0, 0.2);
-    --glass-halo: 0 10px 40px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.3);
+    --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.44), 0 2px 6px rgba(0, 0, 0, 0.28);
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24), 0 4px 14px rgba(0, 0, 0, 0.2);
+    --glass-rim: inset 0 0 0 1px rgba(255, 255, 255, 0.07), inset 0 1px 1px rgba(255, 255, 255, 0.12);
+    --glass-lift: 0 2px 8px rgba(0, 0, 0, 0.22);
+    --glass-halo: 0 8px 28px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.24);
     color-scheme: dark;
   }
 }
 
 :root[data-theme='dark'],
-[data-palette='paper'][data-theme='dark'] {
+[data-palette='pure'][data-theme='dark'] {
   --desk-clear: transparent;
   --desk-dot: color-mix(in srgb, var(--border-strong) 65%, transparent);
   --desk-bg: color-mix(in srgb, var(--sidebar) 70%, var(--bg));
@@ -217,22 +219,22 @@
   --voice-low: #293d6a;
   --voice-bg: color-mix(in srgb, #628ff0 9%, var(--surface));
   --voice-fg: color-mix(in srgb, #9fbfff 72%, var(--text));
-  --bg: #1b1a18;
-  --sidebar: #161514;
-  --below: #151413;
-  --surface: #252422;
-  --surface-2: #201f1d;
-  --text: #ecebe7;
-  --muted: #9a978f;
-  --faint: #6f6c65;
-  --border: #32302c;
-  --border-strong: #423f3a;
-  --hover: rgba(236, 235, 231, 0.06);
-  --active: rgba(236, 235, 231, 0.1);
-  --accent: #ecebe7;
-  --accent-fg: #1b1a18;
+  --bg: #1b1a1f;
+  --sidebar: #1b1a1f;
+  --below: #1b1a1f;
+  --surface: #232227;
+  --surface-2: #1f1f24;
+  --text: #ededf0;
+  --muted: #93929d;
+  --faint: #64636e;
+  --border: #2a2930;
+  --border-strong: #393842;
+  --hover: rgba(255, 255, 255, 0.045);
+  --active: #29282e;
+  --accent: #ededf0;
+  --accent-fg: #1b1a1f;
   --on-color: #ffffff;
-  --positive: #3f9a72;
+  --positive: #3fa074;
   --chart-total: #3f9a72;
   --chart-1: #3987e5;
   --chart-2: #d95926;
@@ -242,35 +244,53 @@
   --usage-output: #d95926;
   --usage-cache-write: #9085e9;
   --usage-cache-read: #199e70;
-  --user-bg: #2f2d2a;
+  --user-bg: #2d2c33;
   --positive-bg: #1d3327;
   --lightbox: rgba(0, 0, 0, 0.92);
-  --code-bg: #201f1d;
+  --code-bg: #1f1f24;
   --syn-keyword: color-mix(in srgb, #e58ac0 85%, var(--text));
-  --syn-string: color-mix(in srgb, #e48b84 85%, var(--text));
-  --syn-comment: color-mix(in srgb, #7fbf7a 70%, var(--muted));
+  --syn-string: color-mix(in srgb, #7cc997 85%, var(--text));
+  --syn-comment: color-mix(in srgb, #858899 75%, var(--muted));
   --syn-number: color-mix(in srgb, #f0a46a 85%, var(--text));
   --syn-title: color-mix(in srgb, #86aaf5 85%, var(--text));
   --syn-type: color-mix(in srgb, #e3c178 85%, var(--text));
   --syn-attr: color-mix(in srgb, #7fcbdc 85%, var(--text));
-  --warn: #f0935a;
+  --warn: #d9874c;
   --danger: #f97066;
   --danger-bg: #3b1f1c;
   --scrim: rgba(0, 0, 0, 0.55);
-  --shadow-pop: 0 14px 40px rgba(0, 0, 0, 0.5), 0 2px 6px rgba(0, 0, 0, 0.3);
-  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.3), 0 6px 20px rgba(0, 0, 0, 0.25);
-  --glass-rim: inset 0 0 0 1px rgba(255, 255, 255, 0.066), inset 0 1px 1px rgba(255, 255, 255, 0.12);
-  --glass-lift: 0 2px 10px rgba(0, 0, 0, 0.2);
-  --glass-halo: 0 10px 40px rgba(0, 0, 0, 0.5), 0 2px 8px rgba(0, 0, 0, 0.3);
+  --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.44), 0 2px 6px rgba(0, 0, 0, 0.28);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24), 0 4px 14px rgba(0, 0, 0, 0.2);
+  --glass-rim: inset 0 0 0 1px rgba(255, 255, 255, 0.07), inset 0 1px 1px rgba(255, 255, 255, 0.12);
+  --glass-lift: 0 2px 8px rgba(0, 0, 0, 0.22);
+  --glass-halo: 0 8px 28px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.24);
   color-scheme: dark;
 }
 
 /*
- * Palettes. "paper" above is the default and spells every token out. Each of the others names six
+ * Palettes. "pure" above is the default and spells every token out. Each of the others names six
  * colours for light and six for dark (page, sidebar, text, quiet text, accent, what is written on
  * the accent) and the rest is mixed from those further down. Status colours, scrims and shadows
  * stay the theme's own. The names shown for these are in src/appearance.ts.
  */
+[data-palette='paper'] {
+  --p-bg: #f8f6f1;
+  --p-side: #f1efe9;
+  --p-fg: #1f1e1c;
+  --p-dim: #827f77;
+  --p-accent: #1f1e1c;
+  --p-accent-fg: #ffffff;
+  --p-soft: color-mix(in srgb, var(--p-accent) 66%, var(--p-bg));
+}
+
+[data-palette='paper'][data-theme='dark'] {
+  --p-bg: #1b1a18;
+  --p-side: #161514;
+  --p-fg: #ecebe7;
+  --p-dim: #9a978f;
+  --p-accent: #ecebe7;
+  --p-accent-fg: #1b1a18;
+}
 [data-palette='graphite'] {
   --p-bg: #f7f7f8;
   --p-side: #efeff1;
@@ -399,9 +419,10 @@
   --p-accent-fg: #282c34;
 }
 
-[data-palette]:not([data-palette='paper']) {
+[data-palette]:not([data-palette='pure']) {
   --bg: var(--p-bg);
   --sidebar: var(--p-side);
+  --below: var(--p-side);
   --surface: color-mix(in srgb, var(--p-bg) 40%, #ffffff);
   --surface-2: color-mix(in srgb, var(--p-bg) 72%, #ffffff);
   --text: var(--p-fg);
@@ -420,7 +441,8 @@
   --danger-bg: color-mix(in srgb, var(--danger) 10%, var(--p-bg));
 }
 
-[data-palette]:not([data-palette='paper'])[data-theme='dark'] {
+[data-palette]:not([data-palette='pure'])[data-theme='dark'] {
+  --below: var(--p-side);
   --surface: color-mix(in srgb, var(--p-fg) 5%, var(--p-bg));
   --surface-2: color-mix(in srgb, var(--p-fg) 2.5%, var(--p-bg));
   --faint: color-mix(in srgb, var(--p-dim) 62%, var(--p-bg));
@@ -533,14 +555,12 @@ button:disabled {
 
 @media (min-width: 641px) {
   .app {
-    padding: 8px;
-    background: var(--sidebar);
+    padding: 0;
+    background: var(--bg);
   }
 
   .shell {
     overflow: hidden;
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
     background: var(--bg);
   }
 }
@@ -1957,11 +1977,9 @@ html.list-open body {
 }
 .turn-ruler.cramped { display: none; }
 
-/* Work summary: one quiet line with a hairline under it, expanded on demand. */
+/* Work summary: one quiet line without a distracting full-width rule, expanded on demand. */
 .row.work {
   gap: 2px;
-  padding-bottom: 10px;
-  border-bottom: 1px solid var(--border);
 }
 
 /* The draft's "归入分区" chip next to the directory button. */
@@ -4241,9 +4259,9 @@ input.picker-search {
   padding: 0 10px;
   border: 0;
   background: transparent;
-  color: var(--text);
+  color: var(--muted);
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
   text-align: left;
 }
 
@@ -6497,21 +6515,21 @@ div.file-card:hover { background: var(--surface); }
   position: relative;
   margin: 0 0 0.9em;
   border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--surface-2);
+  border-radius: var(--radius);
+  background: var(--code-bg);
   overflow: hidden;
 }
 
-/* One card, as Codex draws it: the language named in plain type over the code, copy at its right. */
+/* One card: quiet language label over the code, copy at its right, no heavy chrome. */
 .code-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 40px;
-  padding: 6px 8px 0 18px;
-  color: var(--text);
-  font-size: 13.5px;
+  min-height: 34px;
+  padding: 5px 8px 0 14px;
+  color: var(--muted);
+  font-size: 12.5px;
 }
 
 .code-lang {
@@ -6524,7 +6542,7 @@ div.file-card:hover { background: var(--surface); }
 
 .markdown .code-block pre {
   margin: 0;
-  padding: 6px 18px 16px;
+  padding: 6px 14px 14px;
   border-radius: 0;
   background: transparent;
 }
@@ -6539,8 +6557,8 @@ div.file-card:hover { background: var(--surface); }
   min-height: 0;
   padding: 5px 5px 0 16px;
   /* A long line scrolls away under it, fading out instead of running into the button. */
-  background: linear-gradient(to right, transparent, var(--surface-2) 14px);
-  border-radius: 0 var(--radius-lg) var(--radius-lg) 0;
+  background: linear-gradient(to right, transparent, var(--code-bg) 14px);
+  border-radius: 0 var(--radius) var(--radius) 0;
 }
 
 .markdown .code-block.bare pre {
@@ -7046,21 +7064,15 @@ div.file-card:hover { background: var(--surface); }
   }
 
   /* Centred in the window, the column still has to clear the standing panel: half the column,
-     plus the panel's 340px and its 20px inset and a 12px gap, less the paper's 8px band. The
-     result is at most 142px at the narrowest window that offers the dock, so no cap is needed. */
+     plus the panel's 340px, its 16px right inset and a 14px gap on the full-bleed canvas. */
   .app.sidebar-hidden .main.lean.overview-room {
-    --column-shift: max(0px, calc(var(--content-w, 780px) / 2 + 364px - var(--main-w, 0px) / 2));
+    --column-shift: max(0px, calc(var(--content-w, 780px) / 2 + 370px - var(--main-w, 0px) / 2));
   }
 
-  /* The overview stands 12px off the window's right edge and is 340px wide, so the column needs
-     364px of blank to its right. Where the lean does not free that much, the column moves further
-     left — up to the 174px (348px of padding) that leaves 12px between text and panel even when
-     the window is only just wide enough to offer the panel at all. The constant is the window
-     width whose natural centring leaves exactly 364px; above it the panel clears the column
-     without help. On a wide window the lean is the larger of the two, and must not be lost: the
-     panel asks for a shift, it does not replace the lean. */
+  /* The overview stands 16px off the window's right edge and is 340px wide, so the column needs
+     370px of blank to its right (leaving 14px between text and panel). */
   .main.lean.overview-room {
-    --column-shift: max(var(--lean-shift), clamp(0px, calc((1500px - var(--main-w, 0px)) / 2), 174px));
+    --column-shift: max(var(--lean-shift), clamp(0px, calc((1520px - var(--main-w, 0px)) / 2), 174px));
     /* All the freed room goes to the panel; code and tables must not grow under it. */
     --column-extra: 0px;
   }
@@ -10760,8 +10772,10 @@ div.file-card:hover { background: var(--surface); }
    the card shadow rather than the popover's lift. Its own text stays small and plain; colour is
    kept for what asks for the person, failed, running, and the adds and removals. */
 .pop-panel.overview-panel {
-  background: color-mix(in srgb, var(--surface) 40%, var(--bg));
-  box-shadow: var(--shadow-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  box-shadow: none;
 }
 .thread-overview { display: flex; flex-direction: column; }
 /* A standing panel with nothing to report is one faint line, not a card that failed to draw. */

@@ -1289,7 +1289,16 @@ function BreakableCode({ children, ...props }: ComponentProps<'code'>) {
   );
 }
 
-const MARKDOWN_COMPONENTS = { pre: CodeBlock, img: MarkdownImage, a: MarkdownLink, div: MarkdownDiv, code: BreakableCode };
+/** Wraps Markdown tables so they get a rounded hairline frame and scroll cleanly on narrow screens. */
+function MarkdownTable({ node: _node, ...props }: ComponentProps<'table'> & { node?: unknown }) {
+  return (
+    <div className="md-table-wrap">
+      <table {...props} />
+    </div>
+  );
+}
+
+const MARKDOWN_COMPONENTS = { pre: CodeBlock, img: MarkdownImage, a: MarkdownLink, div: MarkdownDiv, code: BreakableCode, table: MarkdownTable };
 const MARKDOWN_PLUGINS = [remarkGfm, remarkCalliMath, trimAutolinkJunk, preserveNonHtmlTags];
 const QUOTE_REMARK_PLUGINS = [remarkGfm, preserveNonHtmlTags];
 

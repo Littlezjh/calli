@@ -1,0 +1,358 @@
+/*
+ * Alma-inspired Precision Chrome (Direction A):
+ * - Desktop (>= 900px): full-bleed pure canvas, flat hairline chrome, no floating glass pills or
+ *   heavy cast shadows, quiet sidebar hierarchy, and unobtrusive hover-revealed message actions.
+ * - Mobile (< 900px): pure white / unified dark canvas with restrained lightweight iOS glass pills
+ *   and crisp hairline surfaces, preserving the fixed .status-bar-cap for iOS WebKit sampling.
+ * - Shared content craft: framed rounded Markdown tables with tinted header rows and sharp bubbles.
+ */
+
+/* ---------- Refined lightweight glass tokens (used on mobile and transient overlays) ---------- */
+
+:root {
+  --lg-fill: color-mix(in srgb, var(--surface) 84%, transparent);
+  --lg-composer-fill: color-mix(in srgb, var(--surface) 90%, transparent);
+  --lg-pop-fill: color-mix(in srgb, var(--surface) 92%, transparent);
+  --lg-sheen: none;
+  --lg-rim:
+    inset 0 0 0 1px var(--border),
+    0 2px 10px rgba(24, 24, 27, 0.06);
+  --lg-composer-rim:
+    inset 0 0 0 1px var(--border-strong),
+    0 6px 22px rgba(24, 24, 27, 0.07);
+  --lg-pop-rim:
+    inset 0 0 0 1px var(--border),
+    var(--shadow-pop);
+  --lg-filter: blur(18px) saturate(160%);
+  --lg-composer-filter: blur(20px) saturate(160%);
+  --lg-pop-filter: blur(22px) saturate(160%);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --lg-fill: color-mix(in srgb, var(--surface) 78%, transparent);
+    --lg-composer-fill: color-mix(in srgb, var(--surface) 86%, transparent);
+    --lg-pop-fill: color-mix(in srgb, var(--surface) 90%, transparent);
+    --lg-sheen: none;
+    --lg-rim:
+      inset 0 0 0 1px var(--border-strong),
+      0 2px 10px rgba(0, 0, 0, 0.28);
+    --lg-composer-rim:
+      inset 0 0 0 1px var(--border-strong),
+      0 8px 26px rgba(0, 0, 0, 0.36);
+    --lg-pop-rim:
+      inset 0 0 0 1px var(--border-strong),
+      var(--shadow-pop);
+  }
+}
+
+:root[data-theme='dark'],
+[data-theme='dark'] {
+  --lg-fill: color-mix(in srgb, var(--surface) 78%, transparent);
+  --lg-composer-fill: color-mix(in srgb, var(--surface) 86%, transparent);
+  --lg-pop-fill: color-mix(in srgb, var(--surface) 90%, transparent);
+  --lg-sheen: none;
+  --lg-rim:
+    inset 0 0 0 1px var(--border-strong),
+    0 2px 10px rgba(0, 0, 0, 0.28);
+  --lg-composer-rim:
+    inset 0 0 0 1px var(--border-strong),
+    0 8px 26px rgba(0, 0, 0, 0.36);
+  --lg-pop-rim:
+    inset 0 0 0 1px var(--border-strong),
+    var(--shadow-pop);
+}
+
+/* ---------- Shared content craft (desktop + mobile) ---------- */
+
+.bubble {
+  padding: 9px 14px;
+  border-radius: 15px;
+}
+
+/* Framed Alma-style Markdown tables: full width, subtle outer hairline, tinted header, horizontal scroll when wide. */
+.markdown .md-table-wrap {
+  margin: 0 0 1em;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+}
+
+.markdown .md-table-wrap table {
+  display: table;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  border-collapse: collapse;
+  font-size: 13.5px;
+}
+
+.main.lean .thread .markdown .md-table-wrap {
+  margin-right: calc(-1 * var(--column-extra, 0px));
+}
+
+.main.lean .thread .markdown .md-table-wrap table {
+  width: 100%;
+  max-width: none;
+}
+
+.markdown .md-table-wrap th {
+  padding: 9px 14px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.markdown .md-table-wrap td {
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.markdown .md-table-wrap tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+/* Quiet attention typography: readable emphasis without every row shouting in heavy bold. */
+.thread-row.attention .thread-title {
+  font-weight: 500;
+}
+
+/* Crisp menus, popovers & dialogs with hairline framing instead of thick specular glass. */
+.menu-panel,
+.pop-panel.anchored-pop,
+.command-menu,
+.coord-mention-menu,
+.quick-switch-panel,
+.chat-tray {
+  border-radius: 14px;
+}
+
+.menu-row,
+.pop-item,
+.pop-item.compact,
+.quick-switch-card {
+  border-radius: 9px;
+}
+
+.dialog:not(.desk-spread) {
+  border-radius: 18px;
+}
+
+/* ---------- Desktop (>= 900px): flat hairline Alma chrome ---------- */
+
+@media (min-width: 900px) {
+  /* Sleek sidebar brand & quiet ghost header controls. */
+  .sidebar-top {
+    min-height: 44px;
+    padding: 0 12px 4px 16px;
+  }
+
+  .brand {
+    font-size: 16px;
+    gap: 7px;
+  }
+
+  .brand-icon {
+    width: 24px;
+    height: 24px;
+  }
+
+  .sidebar-top-actions .round-btn {
+    width: 30px;
+    height: 30px;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    box-shadow: none;
+    color: var(--muted);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .sidebar-top-actions .round-btn:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+
+  /* Quiet hairline floating controls at bottom of desktop sidebar (preserves geometry & isolation). */
+  .sidebar-float .done-fold-pill,
+  .sidebar-float .round-btn {
+    height: 34px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .sidebar-float .round-btn {
+    width: 34px;
+  }
+
+  .sidebar-float .done-fold-pill:hover,
+  .sidebar-float .round-btn:hover {
+    background: var(--surface-2);
+    border-color: var(--border-strong);
+  }
+
+  .thread-item {
+    min-height: 34px;
+    padding: 3px 9px;
+  }
+
+  /* Flat opaque desktop topbar: scrolled prose clips cleanly below it without glass pill clutter. */
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top) {
+    background: var(--bg);
+    border-bottom: 0;
+  }
+
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top)::before,
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top)::after {
+    display: none;
+  }
+
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top) .menu-btn,
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top) .topbar-actions,
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top) .topbar-lead,
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top):has(.topbar-actions, .topbar-desk, .chat-entries) .topbar-title-pill {
+    height: 34px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top):has(.topbar-actions, .topbar-desk, .chat-entries) .topbar-title-pill {
+    padding: 0 6px 0 0;
+  }
+
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top) .topbar-actions {
+    gap: 2px;
+    padding: 0;
+  }
+
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top) .topbar-actions .icon-btn,
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top) .topbar-lead .icon-btn {
+    border-radius: var(--radius-sm);
+  }
+
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top) .topbar-chip {
+    height: 28px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top) .topbar-chip.attention {
+    border-color: color-mix(in srgb, var(--warn) 32%, var(--border));
+    background: color-mix(in srgb, var(--warn) 8%, var(--bg));
+    box-shadow: none;
+  }
+
+  /* Same flat topbar treatment in side-by-side Assistant split view. */
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .agent-panel-head {
+    background: var(--surface);
+  }
+
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .agent-panel-head::before,
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .agent-panel-head::after {
+    display: none;
+  }
+
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .agent-panel-head > .agent-panel-heading,
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .agent-panel-head > .agent-panel-head-actions {
+    height: 34px;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  /* Flat precision desktop composer: 14px corners, 1px crisp border, zero pointer sheen or heavy blur. */
+  .glass-chat > :is(.composer-slot, .chat-composer) .composer-box,
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .composer .composer-box {
+    border: 1px solid var(--border-strong);
+    border-radius: 14px;
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .glass-chat > :is(.composer-slot, .chat-composer) .composer-box .composer-context {
+    border-radius: 13px 13px 0 0;
+    background: var(--surface-2);
+  }
+
+  .glass-chat > :is(.composer-slot, .chat-composer) .composer-sheen,
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .composer .composer-sheen {
+    display: none;
+  }
+
+  /* Precision inline-style approval & question cards matching the flat desktop composer. */
+  .action-sheet-card,
+  .approval-sheet .action-sheet-card {
+    border: 1px solid var(--border-strong);
+    border-radius: 14px;
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .sheet-command {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+  }
+
+  /* Align overview dock cleanly now that the 8px outer desktop frame is gone. */
+  .pop-panel.overview-dock {
+    top: calc(var(--titlebar-row, calc(52px + env(safe-area-inset-top))) + 6px);
+    right: 16px;
+  }
+}
+
+/* ---------- Hover-capable desktop: quiet assistant message toolbar until needed ---------- */
+
+@media (hover: hover) {
+  .row.message-actions {
+    opacity: 0.26;
+    transition: opacity 0.14s ease;
+  }
+
+  .row.message-actions:hover,
+  .row.message-actions:focus-within,
+  .row.assistant:hover + .row.message-actions {
+    opacity: 1;
+  }
+}
+
+/* ---------- Mobile (< 900px): calmer edge handle & crisp approval card ---------- */
+
+@media (max-width: 899.98px) {
+  .quick-switch-handle {
+    opacity: 0.42;
+  }
+
+  .approval-sheet .action-sheet-card {
+    border: 1px solid var(--border-strong);
+    border-radius: 18px;
+  }
+
+  .sheet-command {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+  }
+}

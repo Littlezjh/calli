@@ -42,33 +42,30 @@ test('glass chrome has scrolling content behind it without hiding either end of 
       assert.ok(bounds.scroller.top <= bounds.top.top + 1, 'content scrolls behind the top controls');
       assert.ok(bounds.scroller.bottom >= bounds.input.bottom, 'content scrolls behind the floating glass composer');
       if (!mobile) {
-        // Wide screens use Option A floating liquid glass pills for top controls and a floating
-        // liquid glass composer, with no hanging wash curtain below the top bar.
-        const glass = await page.evaluate(() => {
+        // Wide screens use flat precision hairline chrome (Direction A): clean opaque topbar
+        // and flat bordered composer without floating glass capsules or hover-sheen haze.
+        const flat = await page.evaluate(() => {
           const top = document.querySelector('.main > .topbar');
           const titlePill = document.querySelector('.topbar-title-pill');
           const pill = document.querySelector('.topbar-actions');
           const box = document.querySelector('.composer-box');
           const sheen = box.querySelector('.composer-sheen');
-          const textarea = box.querySelector('textarea');
           const cs = (el, pseudo) => getComputedStyle(el, pseudo);
           return {
             border: cs(top).borderBottomWidth,
-            washHeight: Number.parseFloat(cs(top, '::after').height),
-            barHeight: top.getBoundingClientRect().height,
+            topBg: cs(top).backgroundColor,
             titlePill: cs(titlePill).backdropFilter,
             pill: cs(pill).backdropFilter,
             box: cs(box).backdropFilter,
-            sheenZ: Number(cs(sheen).zIndex),
-            textareaZ: Number(cs(textarea).zIndex),
+            sheenDisplay: cs(sheen).display,
           };
         });
-        assert.equal(glass.border, '0px', 'the top bar draws no hairline');
-        assert.ok(glass.washHeight <= glass.barHeight, 'no wash curtain hangs below the top bar');
-        assert.notEqual(glass.titlePill, 'none', 'the title wears a floating liquid glass capsule');
-        assert.notEqual(glass.pill, 'none', 'the top bar buttons keep their liquid glass capsule');
-        assert.notEqual(glass.box, 'none', 'the desktop composer wears floating liquid glass');
-        assert.ok(glass.sheenZ < glass.textareaZ, 'the hover sheen stays behind typed text so it never hazes letters');
+        assert.equal(flat.border, '0px', 'the top bar draws no heavy divider');
+        assert.notEqual(flat.topBg, 'rgba(0, 0, 0, 0)', 'the desktop topbar keeps an opaque canvas surface');
+        assert.equal(flat.titlePill, 'none', 'the desktop title stays flat without a glass capsule');
+        assert.equal(flat.pill, 'none', 'the desktop topbar actions stay flat without a glass capsule');
+        assert.equal(flat.box, 'none', 'the desktop composer stays flat without glass blur');
+        assert.equal(flat.sheenDisplay, 'none', 'the desktop hover sheen is hidden');
       }
       await scroller.evaluate(el => { el.scrollTop = 0; });
       bounds = await measure();
@@ -120,8 +117,10 @@ test('glass chrome has scrolling content behind it without hiding either end of 
       const ring = await page.locator('.topbar-more').evaluate(el => ({ offset: getComputedStyle(el).outlineOffset, style: getComputedStyle(el).outlineStyle }));
       assert.equal(ring.style, 'solid');
       assert.equal(ring.offset, '-2px', 'the top bar buttons hug their focus ring instead of wearing a stray box');
-      await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-transparency', value: 'reduce' }] });
-      assert.equal(await page.locator('.composer-box').evaluate(el => getComputedStyle(el).backdropFilter), 'none', 'reduced transparency keeps the opaque fallback');
+      if (mobile) {
+        await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-transparency', value: 'reduce' }] });
+        assert.equal(await page.locator('.composer-box').evaluate(el => getComputedStyle(el).backdropFilter), 'none', 'reduced transparency keeps the opaque fallback on mobile');
+      }
       await cdp.detach();
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false);
       assert.deepEqual(errors, []);

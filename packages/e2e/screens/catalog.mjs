@@ -73,7 +73,7 @@ export async function newScreenPage(browser, viewport, theme) {
     reducedMotion: 'reduce',
   });
   await context.addInitScript(([mode, token]) => {
-    localStorage.setItem('calli.appearance', JSON.stringify({ mode, palette: 'paper' }));
+    localStorage.setItem('calli.appearance', JSON.stringify({ mode, palette: 'pure' }));
     localStorage.setItem('calli.token', token);
     window.__shifts = [];
     try {

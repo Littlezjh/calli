@@ -768,7 +768,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const listOpen = drawer && compact;
   useListSwipe(compact, listOpen, setDrawer);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
-  const [appearance, setAppearance, theme] = useAppearance(showcase ? 'calli.showcase.appearance' : undefined, showcase ? { mode: showcase.theme, palette: 'paper' } : undefined);
+  const [appearance, setAppearance, theme] = useAppearance(showcase ? 'calli.showcase.appearance' : undefined, showcase ? { mode: showcase.theme, palette: 'pure' } : undefined);
   // An error belongs to the thread (or new-thread page) it happened in, so other threads stay clean.
   // The closure keeps the thread that was open when the failing request started.
   const [errorState, setErrorState] = useState<{ text: string; thread: string | null } | null>(null);

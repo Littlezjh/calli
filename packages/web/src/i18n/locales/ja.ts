@@ -938,6 +938,7 @@ export const ja: Messages = {
   'appearance.mode.system': 'システム',
   'appearance.mode.light': 'ライト',
   'appearance.mode.dark': 'ダーク',
+  'appearance.palette.pure': 'ピュア',
   'appearance.palette.paper': 'ペーパー',
   'appearance.palette.graphite': 'グラファイト',
 

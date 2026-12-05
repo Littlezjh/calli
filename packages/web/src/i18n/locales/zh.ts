@@ -940,6 +940,7 @@ export const zh = {
   'appearance.mode.system': '跟随系统',
   'appearance.mode.light': '浅色',
   'appearance.mode.dark': '深色',
+  'appearance.palette.pure': '素白',
   'appearance.palette.paper': '纸',
   'appearance.palette.graphite': '石墨',
 

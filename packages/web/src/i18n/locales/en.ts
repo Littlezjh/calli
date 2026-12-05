@@ -940,6 +940,7 @@ export const en: Messages = {
   'appearance.mode.system': 'System',
   'appearance.mode.light': 'Light',
   'appearance.mode.dark': 'Dark',
+  'appearance.palette.pure': 'Pure',
   'appearance.palette.paper': 'Paper',
   'appearance.palette.graphite': 'Graphite',
 
