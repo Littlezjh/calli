@@ -1375,6 +1375,23 @@ export function createHttpServer(deps: HttpDeps): Server {
         manager.autoAdvance.drop(threadId);
         return sendJson(res, 200, { advance: manager.autoAdvance.view(threadId) });
       }
+      // GET/PUT/DELETE /api/threads/:id/supervision: topic main-chat supervision watch & recurring wakeup.
+      if (sub === 'supervision' && !parts[4]) {
+        manager.getThread(threadId);
+        if (method === 'GET') {
+          const listing = manager.topicSupervision.enrichRelated(threadId, manager.forkFamilyList(threadId));
+          return sendJson(res, 200, { watch: listing.watch, threads: listing.threads });
+        }
+        if (method === 'PUT') {
+          const body = await readJson(req);
+          const result = manager.topicSupervision.watch(threadId, { mode: 'on', ...body }, { emitTimeline: false });
+          return sendJson(res, 200, result);
+        }
+        if (method === 'DELETE') {
+          const stopped = manager.topicSupervision.disableWatch(threadId, false);
+          return sendJson(res, 200, { watch: null, stopped });
+        }
+      }
       if (method === 'POST' && sub === 'handback') {
         return sendJson(res, 200, manager.handbackAutomaticHandover(threadId));
       }

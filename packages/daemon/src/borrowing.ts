@@ -138,7 +138,14 @@ export class BorrowingService {
       case 'references.read': return this.manager.references.read(owner, input);
       case 'history':
       case 'handover':
-      case 'related': return this.manager.references.command(owner, input);
+      case 'related':
+      case 'related.answer':
+      case 'related.say':
+      case 'related.spawn':
+      case 'related.takeover':
+      case 'related.stop':
+      case 'related.watch':
+      case 'related.finish': return this.manager.references.command(owner, input);
       case 'signals.show': {
         if (owner === 'operator') throw new HttpError(403, 'signals require thread-scoped credentials');
         return this.scopedSignal(owner, signalArchiveKey(input.key));

@@ -8,6 +8,7 @@ import { PushSettingsDialog } from './components/PushSettingsDialog';
 import { FeishuSettingsDialog } from './components/FeishuSettingsDialog';
 import { GeneralSettingsDialog } from './components/GeneralSettingsDialog';
 import { AutoHandoverNotice, HandoverSettingsDialog } from './components/AutoHandover';
+import { TopicSupervisionDock, topicFamilyBuckets } from './components/SupervisionFeed';
 import { useWorkSources, WorkSummary } from './extensions/work';
 import { HostIcon } from './extensions/ui';
 import { historyPage, mergeHistory, mergeHistoryPage, peekCachedPage, prependHistory, refreshHistoryPage, watchHistory } from './history';
@@ -3450,6 +3451,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         {!onPage && !(host && !hostUp) && (
         <div className={`composer-slot${voice.state.active || voice.state.error ? ' voice-mode' : ''}`}>
         {selectedId && <WorkSummary items={workSources} />}
+        {selected && !onPage && !voice.state.active && <TopicSupervisionDock api={api} thread={selected} threads={threads} onOpenThread={openThreadById} onRefresh={refreshThreads} onError={handleError} />}
         {(voice.state.active || voice.state.error) && <VoiceOrb session={voice.state} provider={agentLabel(voice.state.providerId ?? selected?.agent ?? '')}
           levels={voice.levels} empty={timeline.items.length === 0} awaitingApproval={Boolean(waitingOn) || teamWaiting}
           tasks={[...(running && selected ? [{ id: selected.id, title: selected.title, since: selected.runningSince }] : []), ...(coordination?.members.filter(m => m.thread?.status === 'running').map(m => ({ id: m.id, title: m.name, since: m.thread?.runningSince })) ?? [])]}
@@ -3531,6 +3533,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           commands={commandsByKey[commandsKey] ?? []}
           goal={activeCaps?.goal}
           goalState={goalView}
+          supervise={selected && !selected.archivedAt && !draftTeam ? { hasBranches: topicFamilyBuckets(selected, threads).total > 0 } : undefined}
           actions={hubActions}
           hiddenCommands={hiddenCommands}
           onAction={runHubAction}

@@ -665,10 +665,10 @@ test('calli related lists full linked conversations (>12 siblings, teammates, ar
     const childReadsTeam = await runCalli(['history', teammateId, '--turns', '6'], childToolsEnv);
     assert.ok(childReadsTeam.turns.some((t: any) => String(t.question).includes('full32 交替 A/B')));
 
-    // 6. Extra arguments to `calli related` are rejected cleanly.
+    // 6. Unknown subcommands to `calli related` are rejected cleanly.
     await assert.rejects(
       execFileAsync(process.execPath, [calliBin, 'related', 'unexpected'], { env: { ...process.env, ...rootToolsEnv } }),
-      /Use calli related without arguments/,
+      /Use calli related \[answer\|say\|spawn\|takeover\|stop\|watch\|finish\]/,
     );
   } finally {
     await borrowing.dispose();
@@ -694,8 +694,8 @@ test('<calli-forks> deduplicates unchanged turns via injections and re-injects w
     await h.manager.startTurn(root.id, { text: '第一轮', fromUser: true });
     await h.idle(root.id);
     const turn1 = String(h.store.listEventsOfType(root.id, 'turn.started').at(-1)!.data.text);
-    assert.match(turn1, /<calli-forks>[\s\S]*子线 A[\s\S]*<\/calli-forks>/);
-    assert.doesNotMatch(turn1, /calli related/);
+    assert.match(turn1, /<calli-forks>[\s\S]*子线 A[\s\S]*calli related answer[\s\S]*<\/calli-forks>/);
+    assert.doesNotMatch(turn1, /未列出/);
 
     // Turn 2: siblings unchanged -> <calli-forks> is skipped by injection dedup.
     await h.manager.startTurn(root.id, { text: '第二轮', fromUser: true });

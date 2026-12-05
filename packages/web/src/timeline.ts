@@ -5,7 +5,7 @@
 import type { ContextReference } from './context-references';
 import { diffStats } from './diff';
 import { IMAGE_FILE, relativePath } from './paths';
-import type { TurnChannel, TurnPart, VideoRef } from './api';
+import type { SupervisorAttribution, TurnChannel, TurnPart, VideoRef } from './api';
 import { formatDate, formatList, t } from './i18n';
 import { withVoiceItems, type VoiceTranscript } from './voice-timeline';
 
@@ -200,7 +200,142 @@ export function withoutProgress(text: string): string {
     .trim();
 }
 
-export type { TurnChannel, TurnPart };
+export type { SupervisorAttribution, TurnChannel, TurnPart };
+
+export type SupervisionAction =
+  | {
+      action: 'answer';
+      targetId: string;
+      targetTitle: string;
+      requestId: string;
+      requestKind: 'approval' | 'question' | 'plan';
+      question: string;
+      picked: string;
+      allowed?: boolean;
+      reason: string;
+      at: string;
+    }
+  | {
+      action: 'say';
+      targetId: string;
+      targetTitle: string;
+      interrupted: boolean;
+      text: string;
+      at: string;
+    }
+  | {
+      action: 'stop';
+      targetId: string;
+      targetTitle: string;
+      at: string;
+    }
+  | {
+      action: 'watch';
+      active: boolean;
+      mode?: 'watch' | 'loop';
+      intervalMinutes?: number | null;
+      goal?: string | null;
+      nextAt?: string | null;
+      at: string;
+    }
+  | {
+      action: 'finish';
+      visibility: 'silent' | 'user';
+      summary: string;
+      at: string;
+    }
+  | {
+      action: 'branch';
+      targetId: string;
+      targetTitle: string;
+      tag?: string | null;
+      forkKind?: 'fork' | 'handoff' | 'ask' | null;
+      wake: 'created' | 'continued' | 'resumed';
+      at: string;
+    };
+
+function parseAnsweredBy(raw: unknown): SupervisorAttribution | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const { kind, threadId, title, reason } = raw as Record<string, unknown>;
+  if (kind !== 'supervisor' || typeof threadId !== 'string' || !threadId) return undefined;
+  return {
+    kind: 'supervisor',
+    threadId,
+    title: typeof title === 'string' && title ? title : threadId,
+    ...(typeof reason === 'string' && reason.trim() ? { reason: reason.trim() } : {}),
+  };
+}
+
+function parseSupervisionAction(raw: unknown, fallbackTs: string): SupervisionAction | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const d = raw as Record<string, unknown>;
+  const at = typeof d.at === 'string' && d.at ? d.at : fallbackTs;
+  switch (d.action) {
+    case 'answer':
+      if (typeof d.targetId !== 'string') return null;
+      return {
+        action: 'answer',
+        targetId: d.targetId,
+        targetTitle: typeof d.targetTitle === 'string' && d.targetTitle ? d.targetTitle : d.targetId,
+        requestId: typeof d.requestId === 'string' ? d.requestId : '',
+        requestKind: d.requestKind === 'approval' || d.requestKind === 'plan' ? d.requestKind : 'question',
+        question: typeof d.question === 'string' ? d.question : '',
+        picked: typeof d.picked === 'string' ? d.picked : '',
+        ...(typeof d.allowed === 'boolean' ? { allowed: d.allowed } : {}),
+        reason: typeof d.reason === 'string' ? d.reason : '',
+        at,
+      };
+    case 'say':
+      if (typeof d.targetId !== 'string') return null;
+      return {
+        action: 'say',
+        targetId: d.targetId,
+        targetTitle: typeof d.targetTitle === 'string' && d.targetTitle ? d.targetTitle : d.targetId,
+        interrupted: d.interrupted === true,
+        text: typeof d.text === 'string' ? d.text : '',
+        at,
+      };
+    case 'stop':
+      if (typeof d.targetId !== 'string') return null;
+      return {
+        action: 'stop',
+        targetId: d.targetId,
+        targetTitle: typeof d.targetTitle === 'string' && d.targetTitle ? d.targetTitle : d.targetId,
+        at,
+      };
+    case 'watch':
+      return {
+        action: 'watch',
+        active: d.active === true,
+        ...(d.mode === 'watch' || d.mode === 'loop' ? { mode: d.mode } : {}),
+        ...(typeof d.intervalMinutes === 'number' || d.intervalMinutes === null ? { intervalMinutes: d.intervalMinutes as number | null } : {}),
+        ...(typeof d.goal === 'string' || d.goal === null ? { goal: d.goal as string | null } : {}),
+        ...(typeof d.nextAt === 'string' || d.nextAt === null ? { nextAt: d.nextAt as string | null } : {}),
+        at,
+      };
+    case 'finish':
+      if (d.visibility !== 'silent' && d.visibility !== 'user') return null;
+      return {
+        action: 'finish',
+        visibility: d.visibility,
+        summary: typeof d.summary === 'string' ? d.summary : '',
+        at,
+      };
+    case 'branch':
+      if (typeof d.targetId !== 'string') return null;
+      return {
+        action: 'branch',
+        targetId: d.targetId,
+        targetTitle: typeof d.targetTitle === 'string' && d.targetTitle ? d.targetTitle : d.targetId,
+        tag: typeof d.tag === 'string' && d.tag.trim() ? d.tag.trim() : null,
+        forkKind: d.forkKind === 'fork' || d.forkKind === 'handoff' || d.forkKind === 'ask' ? d.forkKind : null,
+        wake: d.wake === 'continued' || d.wake === 'resumed' ? d.wake : 'created',
+        at,
+      };
+    default:
+      return null;
+  }
+}
 
 function turnPart(raw: unknown): TurnPart | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -212,26 +347,33 @@ function turnPart(raw: unknown): TurnPart | null {
 
 export function turnChannel(raw: unknown): TurnChannel | null {
   if (!raw || typeof raw !== 'object') return null;
-  const { kind, count, parts: rawParts } = raw as Record<string, unknown>;
+  const { kind, count, parts: rawParts, mode, label } = raw as Record<string, unknown>;
   if (typeof kind !== 'string' || !kind) return null;
   const parts = Array.isArray(rawParts) ? rawParts.map(turnPart).filter((part): part is TurnPart => part !== null) : [];
   // A batch that cannot say what it holds is shown as a plain message, so a person's words never turn into a quiet line.
   if (kind === 'mixed' && !parts.length) return null;
-  return { kind, count: typeof count === 'number' && Number.isFinite(count) ? count : 0, ...(parts.length ? { parts } : {}) };
+  return {
+    kind,
+    count: typeof count === 'number' && Number.isFinite(count) ? count : 0,
+    ...(parts.length ? { parts } : {}),
+    ...(mode === 'watch' || mode === 'loop' ? { mode } : {}),
+    ...(typeof label === 'string' && label.trim() ? { label: label.trim() } : {}),
+  };
 }
 
 /** The quiet line for what a channel brought; null for a channel this client has no words for. */
-export function channelLabel(kind: string, count: number): string | null {
+export function channelLabel(kind: string, count: number, label?: string): string | null {
   if (kind === 'lark') return t('view.channelLark', count);
   if (kind === 'worker') return t('view.channelWorker', count);
   if (kind === 'meeting-prep') return t('view.channelMeetingPrep', count);
+  if (kind === 'supervise') return label?.trim() || t('supervise.channelWake', count);
   return null;
 }
 
 /** What a channel turn shows, in order: a person's words stay words, the rest are quiet lines. */
 export function channelRows(channel: TurnChannel, text: string): Array<{ kind: 'person' | 'note'; text: string }> {
   if (channel.parts) return channel.parts.map(part => part.kind === 'person' ? { kind: 'person', text: part.text } : { kind: 'note', text: channelLabel(part.kind, part.count) ?? '' });
-  return [{ kind: 'note', text: channelLabel(channel.kind, channel.count) ?? text }];
+  return [{ kind: 'note', text: channelLabel(channel.kind, channel.count, channel.label) ?? text }];
 }
 
 export type Item =
@@ -247,7 +389,9 @@ export type Item =
    * A question or plan approval the agent asked. `ended` on a cancelled answer means the turn ran
    * out under it (stopped, failed), not that the user chose to leave it unanswered.
    */
-  | { kind: 'input'; key: string; turnId: string; inputId: string; title: string; inputKind?: string; plan?: string; questions: import('./api').UserQuestion[]; answer: import('./api').UserInputAnswer | { cancelled: true; ended: true } | null; auto?: boolean }
+  | { kind: 'input'; key: string; turnId: string; inputId: string; title: string; inputKind?: string; plan?: string; questions: import('./api').UserQuestion[]; answer: import('./api').UserInputAnswer | { cancelled: true; ended: true } | null; auto?: boolean; answeredBy?: SupervisorAttribution }
+  /** Structured topic main-chat supervision event (auto-answer, push instruction, watch toggle, silent finish). */
+  | { kind: 'supervision'; key: string; turnId: string; data: SupervisionAction }
   | { kind: 'voice-recap'; key: string; turnId: null; sessionId: string; seconds: number; count: number }
   | { kind: 'user'; voice?: boolean; background?: boolean; streaming?: boolean; optimistic?: boolean; handoverCollapsed?: boolean; workMode?: string; key: string; turnId: string; text: string; images: ImageRef[]; videos?: VideoRef[]; fromTerminal?: boolean; scheduled?: boolean; coordination?: CoordinationNote; channel?: TurnChannel }
   /** The turn's answer: the text after everything the agent did. */
@@ -292,6 +436,8 @@ export type Item =
       diffs: FileDiff[];
       /** The shell command about to run, when the request is for one. */
       command: string | null;
+      /** Present when a supervising main conversation answered this approval. */
+      answeredBy?: SupervisorAttribution;
     }
   /** The agent's task list for a turn. Later updates replace the entries in place. */
   | { kind: 'plan'; key: string; turnId: string; entries: PlanEntry[]; done: boolean }
@@ -679,6 +825,15 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
     if (ev.type === 'handover.model') { items.push({ kind: 'model-switch', key, turnId: turn, model: String(ev.data.model ?? ''), previous: String(ev.data.previous ?? ''), reason: String(ev.data.reason ?? 'near') }); continue; }
     if (ev.type === 'handover.resume') { items.push({ kind: 'quota-resume', key, turnId: turn, ...(ev.data.resetsAt ? { resetsAt: String(ev.data.resetsAt) } : {}) }); continue; }
     if (ev.type === 'turn.retry') { items.push({ kind: 'turn-retry', key, turnId: turn, attempt: Number(ev.data.attempt ?? 1) || 1, max: Number(ev.data.max ?? 1) || 1 }); continue; }
+    if (ev.type === 'supervision.action') {
+      const action = parseSupervisionAction(ev.data, ev.ts);
+      if (action) {
+        // Keep chronological order with streamed text identical to daemon partitionHistory().
+        open.answer = null;
+        items.push({ kind: 'supervision', key, turnId: turn, data: action });
+      }
+      continue;
+    }
     // Keep complete events received after a historical snapshot. They also hydrate deferred
     // entries when expanded, including updates for tools whose starts predate this connection.
     if (ev.type === 'tool.update' || ev.type === 'tool.end') {
@@ -932,6 +1087,8 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
         for (const it of items) if (it.kind === 'input' && it.inputId === ev.data.inputId) {
           // `reason: 'ended'`: the turn ran out under the question, not that the user skipped it.
           it.answer = ev.data.reason === 'ended' ? { cancelled: true, ended: true } : ev.data.answer;
+          const by = parseAnsweredBy(ev.data.answeredBy);
+          if (by) it.answeredBy = by;
         }
         break;
 
@@ -956,8 +1113,12 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
 
       case 'approval.resolved': {
         const id = String(ev.data.approvalId);
+        const by = parseAnsweredBy(ev.data.answeredBy);
         for (const it of items) {
-          if (it.kind === 'approval' && it.approvalId === id) it.decision = ev.data.decision ?? null;
+          if (it.kind === 'approval' && it.approvalId === id) {
+            it.decision = ev.data.decision ?? null;
+            if (by) it.answeredBy = by;
+          }
         }
         break;
       }
