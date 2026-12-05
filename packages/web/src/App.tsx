@@ -84,6 +84,7 @@ import { QuotaNavigation, quotaPushed } from './quota-reading';
 import { noteSource, SelectionMenu } from './components/SelectionMenu';
 import { AgentPanel } from './components/AgentPanel';
 import { memberProgress, ThreadOverview, type OverviewSection } from './components/ThreadOverview';
+import { RightRail } from './components/RightRail';
 import { prepareOverview } from './overview-reading';
 import { ChangeDiffDialog } from './components/ChangeDiffDialog';
 import { AgentsPage } from './components/AgentsPage';
@@ -1743,10 +1744,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const filesSeq = useRef(0);
   useEffect(() => { setFiles(null); setFilesThreadId(null); setFilesDraftKey(null); setTraceOpen(false); }, [selectedId, onDesk]);
 
-  // The overview: a popover on narrow screens and the pages, a standing panel beside the
-  // conversation on a wide one. Its switch is remembered here, and starts open.
+  // The overview: closed by default (Alma-style clean canvas), opening beside the conversation
+  // on wide screens or as a popover on narrower ones, with the user's choice remembered here.
   const overviewDock = useMinWidth(OVERVIEW_DOCK_MIN_WIDTH) && !onPage;
-  const [overviewOpen, setOverviewOpen] = useStoredFlag(OVERVIEW_OPEN_KEY, true);
+  const [overviewOpen, setOverviewOpen] = useStoredFlag(OVERVIEW_OPEN_KEY, false);
   const [overviewDetail, setOverviewDetail] = useState<{ api: Api; threadId: string; section: OverviewSection; returnToPreview: boolean } | null>(null);
   const [overviewSignal, setOverviewSignal] = useState(0);
   const [overviewLoading, setOverviewLoading] = useState(false);
@@ -3586,13 +3587,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         {activeOverviewDetail && compact && overviewBody(closeOverviewDetail, true, activeOverviewDetail.section)}
       </main>
 
-      {/* The overview standing beside the conversation: a layer of its own, put away only by the
-          button directly above it. It sits below the top bar on the window's right edge. */}
-      {overviewShown && (
-        <div className="pop-panel overview-panel overview-dock" role="menu" aria-label={t('overview.label')}>
-          {overviewBody(closeOverview, true)}
-        </div>
-      )}
+      {overviewShown && <div className="pop-panel overview-panel overview-dock" role="menu" aria-label={t('overview.label')}>{overviewBody(closeOverview, true)}</div>}
+      {!compact && selected && api && hostUp && !onPage && !sideOpen && desktop !== 'open' && !overviewShown && !activeOverviewDetail && !isOptimisticThreadId(selected.id) && <RightRail teamNeeds={teamNeeds} onOverview={() => (overviewDock ? setOverviewOpen(true) : setOverviewSignal(s => s + 1))} onFiles={() => { setAgentsOpen(false); setTraceOpen(false); setFilesThreadId(selected.id); setFiles({ path: null, seq: ++filesSeq.current }); }} onTerminal={() => (demo ? askToConnect() : openTerminal())} onGit={!demo ? () => { setFiles(null); setTraceOpen(false); setAgentsOpen(false); setGitOpen(true); } : undefined} onTrace={() => { setAgentsOpen(false); setFiles(null); setTraceOpen(true); }} onDesktop={hasDesktop ? () => openDesktop() : undefined} />}
 
       {agentsOpen && coordination && <AgentPanel key={`${coordination.rootId}:${agentsStart ?? ''}`} start={agentsStart} api={api} memberApi={(id) => new Api(token ?? '', '', id)} team={coordination} agents={agents} memberModel={(thread, part) => {
         const a = agents.find((v) => v.id === thread.agent);

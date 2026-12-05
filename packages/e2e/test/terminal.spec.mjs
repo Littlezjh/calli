@@ -48,8 +48,9 @@ test('the header button opens a terminal that runs commands and survives closing
   const page = await ctx.newPage();
   try {
     await openThreadWithTerminalButton(page, '终端桌面');
-    // At wide dock width the standing overview card starts open; opening the terminal must make
-    // it step aside instead of floating on top of the terminal, then bring it back on close.
+    // Open the standing overview card; opening the terminal must make it step aside instead of
+    // floating on top of the terminal, then bring it back on close.
+    await page.locator('.topbar-overview').click();
     await page.locator('.overview-panel.overview-dock').waitFor();
     await openTerminalMenu(page);
     await page.locator('.term-panel').waitFor();

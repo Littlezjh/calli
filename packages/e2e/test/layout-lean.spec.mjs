@@ -36,13 +36,10 @@ test('a running conversation leans toward the middle of a wide screen; a new thr
       assert.ok(Math.abs((await box(page, '.composer-box')).center - areaCenter) <= 1, 'the new thread page stays centred');
       if (shots) await page.screenshot({ path: join(shots, `lean-new-${colorScheme}.png`) });
 
-      // A conversation: everything that lines up with the column moves left together, by half
-      // of the way to the screen's middle (90px here), and the top bar stays where it was.
+      // A conversation: open the standing overview explicitly to measure the lean with it in place.
       await page.locator('.thread-item', { hasText: '居中对比' }).click();
       await page.locator('.thread').waitFor();
-      // The standing overview is open by default; that is the state people see, so the lean is
-      // measured with it in place. The panel may ask the column to move further left, never back
-      // toward the middle: the column's left edge must stay at or left of the lean's own position.
+      await page.locator('.topbar-overview').click();
       const openDock = page.locator('.overview-panel.overview-dock');
       await openDock.waitFor();
       await page.waitForTimeout(450);
@@ -130,6 +127,7 @@ test('a running conversation leans toward the middle of a wide screen; a new thr
     await openUi(narrow, daemon);
     await narrow.locator('.thread-item', { hasText: '居中对比' }).click();
     await narrow.locator('.thread').waitFor();
+    await narrow.locator('.topbar-overview').click();
     await narrow.locator('.overview-panel.overview-dock').waitFor();
     await narrow.getByRole('button', { name: '隐藏侧边栏' }).first().click();
     await narrow.waitForTimeout(500);

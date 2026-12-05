@@ -46,10 +46,15 @@ test('the overview panel reads the thread from one top-bar button, and a change 
     assert.equal(await page.locator('.topbar-actions button.icon-btn').count(), 2, 'two top-bar buttons');
     assert.equal(await page.locator('.topbar-agents, .topbar-plan, .topbar-trace').count(), 0, 'no old buttons came back');
 
-    // The panel: open by default, standing beside the conversation, plan, changes, images and
-    // files in that order.
+    // The panel starts closed by default (Alma-style clean canvas) with the slim right rail visible;
+    // clicking the overview button opens it beside the conversation, plan, changes, images and files in order.
+    assert.equal(await page.locator('.overview-panel.overview-dock').count(), 0, 'the overview starts closed by default');
+    assert.equal(await page.locator('.topbar-overview').getAttribute('aria-pressed'), 'false');
+    await page.locator('.right-rail').waitFor();
+    await page.locator('.topbar-overview').click();
     const panel = page.locator('.overview-panel.overview-dock');
     await panel.waitFor();
+    assert.equal(await page.locator('.right-rail').count(), 0, 'the right rail steps aside while overview is open');
     assert.equal(await page.locator('.topbar-overview').getAttribute('aria-pressed'), 'true');
     // The column's move lasts 0.3s; measure it at rest.
     await page.waitForTimeout(450);
@@ -175,11 +180,12 @@ test('a full team and thirteen changes fold into the room the panel has, with no
     const page = await context.newPage();
     await page.goto(`${daemon.base}/`);
     await page.locator('.thread-row', { hasText: '上线前收尾' }).click();
+    // The badge counts only what asks for the person, even while the overview starts collapsed.
+    assert.equal((await page.locator('.topbar-overview .topbar-badge').innerText()).trim(), '1');
+    await page.locator('.topbar-overview').click();
     const panel = page.locator('.overview-panel.overview-dock');
     await panel.waitFor();
     await panel.locator('.overview-member', { hasText: '深色核对' }).waitFor();
-    // The badge counts only what asks for the person.
-    assert.equal((await page.locator('.topbar-overview .topbar-badge').innerText()).trim(), '1');
     // A tall overview keeps one real member, with needs and failures visible in its summary.
     assert.equal(await panel.locator('.overview-member').count(), 1);
     await panel.locator('.overview-more').first().waitFor();
@@ -281,6 +287,7 @@ test('a team that lands after the panel joins it without a reopen, and the readi
     await page.route('**/api/threads/*/coordination*', async route => { await gate; await route.continue(); });
     await openUi(page, daemon);
     await page.locator('.thread-row', { hasText: '晚到的团队' }).click();
+    await page.locator('.topbar-overview').click();
     const panel = page.locator('.overview-panel.overview-dock');
     await panel.waitFor();
     await panel.locator('[data-ready=true]').waitFor();

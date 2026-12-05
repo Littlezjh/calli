@@ -88,8 +88,9 @@
   font-size: 13.5px;
 }
 
-.main.lean .thread .markdown .md-table-wrap {
-  margin-right: calc(-1 * var(--column-extra, 0px));
+.main.lean .thread .markdown .md-table-wrap,
+.main.lean .thread .markdown .code-block {
+  margin-right: 0;
 }
 
 .main.lean .thread .markdown .md-table-wrap table {
@@ -320,6 +321,69 @@
   .pop-panel.overview-dock {
     top: calc(var(--titlebar-row, calc(52px + env(safe-area-inset-top))) + 6px);
     right: 16px;
+  }
+
+  /* Alma-style slim right-edge vertical tool rail (only when wide enough not to crowd prose). */
+  .right-rail {
+    position: fixed;
+    top: calc(var(--titlebar-row, 52px) + 8px);
+    right: 14px;
+    z-index: 6;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    width: 34px;
+    padding: 4px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--bg);
+    transition: opacity 0.14s ease;
+  }
+
+  .right-rail-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--muted);
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .right-rail-btn:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+
+  .right-rail-btn.attention {
+    color: var(--text);
+  }
+
+  .right-rail-dot {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--warn);
+  }
+
+  body:has(.menu-float) .right-rail {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+@media (max-width: 1179.98px) {
+  .right-rail {
+    display: none;
   }
 }
 

@@ -59,7 +59,7 @@ test('adaptive overview waits at its trigger, fits without scrolling and preserv
           };
           sample();
         });
-        if (mobile) await page.locator('.topbar-overview').click();
+        await page.locator('.topbar-overview').click();
         await page.waitForFunction(() => document.querySelector('.topbar-overview')?.getAttribute('aria-busy') === 'true');
         assert.equal(await page.locator('.overview-panel:visible').count(), 0, 'cold load stays at the existing button');
         await answer();
@@ -211,7 +211,7 @@ test('five categories retain important summaries and extremely short windows can
         await page.goto(daemon.base);
         if (mobile) await page.locator('.menu-btn').click();
         await page.locator('.thread-row', { hasText: '上线前收尾' }).click();
-        if (mobile) await page.locator('.topbar-overview').click();
+        await page.locator('.topbar-overview').click();
         const panel = page.locator('.overview-panel');
         await panel.locator('.thread-overview[data-ready="true"]').waitFor();
         await page.waitForTimeout(200);
