@@ -277,7 +277,14 @@ export class ContextReferences {
     if (input.op === 'handover') return { threadId: owner, scope: 'self-and-ancestors',
       segments: await Promise.all(chain.map(async segment => ({ ...segment, ...await this.manager.handoverLocation(segment.id),
         command: `calli history ${shellArgument(segment.id)} --user-inputs` }))), missingSource: null };
-    if (input.op === 'related') return this.related(owner, chain);
+    if (input.op === 'related') return this.manager.topicSupervision.enrichRelated(owner, this.related(owner, chain));
+    if (input.op === 'related.answer') return this.manager.topicSupervision.answer(owner, input);
+    if (input.op === 'related.say') return this.manager.topicSupervision.say(owner, input);
+    if (input.op === 'related.spawn') return this.manager.topicSupervision.spawn(owner, input);
+    if (input.op === 'related.takeover') return this.manager.topicSupervision.takeover(owner, input);
+    if (input.op === 'related.stop') return this.manager.topicSupervision.stop(owner, input);
+    if (input.op === 'related.watch') return this.manager.topicSupervision.watch(owner, input);
+    if (input.op === 'related.finish') return this.manager.topicSupervision.finish(owner, input);
     if (input.op !== 'history') throw new HttpError(403, 'history credentials are read-only');
     if (typeof input.target !== 'string' || !input.target) throw new HttpError(400, 'thread id is required');
     let segments = chain.filter(segment => segment.id === input.target);

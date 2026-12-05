@@ -316,3 +316,84 @@ test('interrupting a background-timer turn keeps streamed text visible across re
     );
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('supervision.action, silent supervision channel, and answeredBy stay isomorphic across raw, live, reload, and work hydration', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'calli-sup-iso-'));
+  const store = new Store(dir);
+  store.createThread({ id: 'th', agent: 'pi', cwd: dir, title: '主线', permissionMode: 'default', model: null, effort: null });
+  const add = (turnId: string, type: EventType, data: Record<string, unknown>) => store.appendEvent('th', turnId, type, data);
+  try {
+    add('t1', 'turn.started', {
+      text: '<calli-supervision-wake>\ncheck\n</calli-supervision-wake>',
+      displayText: '督办巡检 · 2 个分支',
+      channel: { kind: 'supervise', count: 2, mode: 'watch', label: '督办巡检 · 2 个分支' },
+    });
+    add('t1', 'tool.start', { id: 'call-1', kind: 'execute', title: 'calli related answer', status: 'in_progress' });
+    add('t1', 'tool.end', { id: 'call-1', kind: 'execute', title: 'calli related answer', status: 'completed', output: '{}' });
+    add('t1', 'message.delta', { text: '先巡检分支：' });
+    add('t1', 'supervision.action', {
+      action: 'answer',
+      targetId: 'child-1',
+      targetTitle: '分支 A',
+      requestId: 'req-1',
+      requestKind: 'question',
+      question: '缓存选哪种？',
+      picked: '方案：LRU 内存缓存',
+      allowed: true,
+      reason: '按推荐项选择',
+      at: '2026-12-04T14:00:00.000Z',
+    });
+    const runningPage = await store.history.page('th');
+    const liveTail = [
+      add('t1', 'tool.start', { id: 'call-2', kind: 'execute', title: 'calli related finish', status: 'in_progress' }),
+      add('t1', 'tool.end', { id: 'call-2', kind: 'execute', title: 'calli related finish', status: 'completed', output: '{}' }),
+      add('t1', 'supervision.action', {
+        action: 'branch',
+        targetId: 'child-1',
+        targetTitle: '分支 A',
+        tag: '续接',
+        forkKind: 'handoff',
+        wake: 'continued',
+        at: '2026-12-04T14:00:04.000Z',
+      }),
+      add('t1', 'supervision.action', {
+        action: 'finish',
+        visibility: 'silent',
+        summary: '已代答分支 A 的缓存选型',
+        at: '2026-12-04T14:00:05.000Z',
+      }),
+      add('t1', 'turn.done', { stopReason: 'end_turn' }),
+    ];
+
+    // Also verify supervisor attribution survives projection on child-style resolved events.
+    add('t2', 'turn.started', { text: '子线任务' });
+    add('t2', 'input.request', { inputId: 'in-1', title: '选择', questions: [{ id: 'q1', question: '选啥', options: [{ value: 'a', label: 'A' }] }] });
+    add('t2', 'input.resolved', { inputId: 'in-1', answer: { answers: { q1: ['a'] } }, answeredBy: { kind: 'supervisor', threadId: 'root', title: '主线', reason: '推荐项' } });
+    add('t2', 'approval.request', { approvalId: 'ap-1', title: '运行测试', options: [{ optionId: 'once', name: '允许', kind: 'allow_once' }], toolCall: {} });
+    add('t2', 'approval.resolved', { approvalId: 'ap-1', decision: { optionId: 'once' }, answeredBy: { kind: 'supervisor', threadId: 'root', title: '主线', reason: '本地单测' } });
+    add('t2', 'turn.done', { stopReason: 'end_turn' });
+
+    const liveMerged = buildTimeline(mergeHistory(runningPage.events, liveTail));
+    const reloadedPage = await store.history.page('th');
+    const reloadedTl = buildTimeline(reloadedPage.events);
+    const rawTl = buildTimeline(store.listEvents('th'));
+
+    assert.deepEqual(visible(reloadedTl.items), visible(rawTl.items));
+    const t1Reloaded = visible(reloadedTl.items.filter(i => i.turnId === 't1'));
+    const t1Live = visible(liveMerged.items.filter(i => i.turnId === 't1'));
+    assert.deepEqual(t1Live, t1Reloaded);
+
+    const work = reloadedTl.items.find((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work' && i.turnId === 't1')!;
+    const workDetail = await store.history.work('th', 't1', work.deferred!.id);
+    const hydratedWork = buildTimeline(workDetail.events).items.find((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work')!;
+    assert.equal(hydratedWork.steps.length, 2);
+
+    const inputItem = reloadedTl.items.find((i): i is Extract<Item, { kind: 'input' }> => i.kind === 'input')!;
+    assert.equal(inputItem.answeredBy?.kind, 'supervisor');
+    assert.equal(inputItem.answeredBy?.reason, '推荐项');
+
+    const approvalItem = reloadedTl.items.find((i): i is Extract<Item, { kind: 'approval' }> => i.kind === 'approval')!;
+    assert.equal(approvalItem.answeredBy?.kind, 'supervisor');
+    assert.equal(approvalItem.answeredBy?.reason, '本地单测');
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});

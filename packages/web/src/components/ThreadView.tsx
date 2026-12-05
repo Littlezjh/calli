@@ -5,7 +5,7 @@ import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '
 import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
 import { advanceStatus } from '../advance';
-import { ApiError, type Api } from '../api';
+import { ApiError, type Api, type Thread } from '../api';
 import { hydrateWork, HistoryClient, type HistoryDetail, type HistoryWork, type ResourceKind, type WorkFiles } from '../history';
 import { Children, createContext, Fragment, isValidElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
@@ -69,7 +69,16 @@ import { VoiceCloud } from './VoiceOrb';
 import { Lightbox } from './Lightbox';
 import { ImageQuoteOverlay, NoteImageThumb } from './NoteImageThumb';
 import { PlanCopyButton, PlanDownloadButton } from './plan-tools';
-import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconImage, IconInfo, IconPaperclip, IconQuote, IconRead, IconSparkle, IconTray, IconWorktree } from './icons';
+import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconImage, IconInfo, IconPaperclip, IconQuote, IconRead, IconRefresh, IconSparkle, IconTray, IconWorktree } from './icons';
+import { groupSupervisionItems, silentSupervisionTurn } from '../supervision';
+import {
+  SilentSupervisionTurn,
+  SupervisionAnswerGroup,
+  SupervisionBranchCards,
+  SupervisionInstructionCard,
+  SupervisionStopLine,
+  SupervisionWatchLine,
+} from './SupervisionFeed';
 import { t } from '../i18n';
 
 // The daemon's confirmation marker is replaced by the localized notice label.
@@ -152,7 +161,7 @@ interface Props {
    * it, or a whole id): enough to turn such mentions into jump links. Absent where nothing can
    * be opened (a peek, a panel).
    */
-  threads?: Array<{ id: string; title: string }>;
+  threads?: Array<Pick<Thread, 'id' | 'title'> & Partial<Thread>>;
   /** Opens the thread such a mention names, as the person's own navigation would. */
   onOpenThread?: (threadId: string) => void;
   /** The history this view was built from; an edit is sent against it. */
@@ -432,8 +441,35 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
   const lastActionsKey = [...items].reverse().find((it) => it.kind === 'actions')?.key ?? null;
 
   const renderItems = (list: Item[]) =>
-    list.map((item, idx) => {
+    groupSupervisionItems(list).map((entry) => {
+      if (entry.kind === 'supervision-answers') {
+        return (
+          <SupervisionAnswerGroup
+            key={entry.key}
+            targetId={entry.targetId}
+            targetTitle={entry.targetTitle}
+            entries={entry.entries}
+            onOpenThread={onOpenThread}
+          />
+        );
+      }
+      if (entry.kind === 'supervision-branches') {
+        return (
+          <SupervisionBranchCards
+            key={entry.key}
+            entries={entry.entries}
+            threads={threads}
+            onOpenThread={onOpenThread}
+          />
+        );
+      }
+      const { item, originalIndex: idx } = entry;
       switch (item.kind) {
+        case 'supervision':
+          if (item.data.action === 'say') return <SupervisionInstructionCard key={item.key} data={item.data} onOpenThread={onOpenThread} />;
+          if (item.data.action === 'stop') return <SupervisionStopLine key={item.key} data={item.data} onOpenThread={onOpenThread} />;
+          if (item.data.action === 'watch') return <SupervisionWatchLine key={item.key} data={item.data} />;
+          return null;
         case 'voice-recap': return <VoiceRecap key={item.key} item={item} render={renderItems} />;
         case 'handover-summary': return <HandoverSummary key={item.key} item={item} />;
         case 'notice': {
@@ -458,7 +494,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           // Nobody said this either: a channel handed over what it read. A quiet line, not a bubble.
           if (item.channel) return channelRows(item.channel, item.text).map((row, index) => row.kind === 'person'
             ? <div key={`${item.key}:${index}`} className="row user" data-turn={item.turnId}><div className="bubble">{row.text}</div></div>
-            : <div key={`${item.key}:${index}`} className="row channel-note" data-turn={item.turnId}><IconTray size={13} /><span>{row.text}</span></div>);
+            : <div key={`${item.key}:${index}`} className="row channel-note" data-turn={item.turnId}>{item.channel!.kind === 'supervise' ? <IconRefresh size={13} /> : <IconTray size={13} />}<span>{row.text}</span></div>);
           if (item.coordination) return <DeliveredNote key={item.key} turnId={item.turnId} note={item.coordination} text={item.text} memberThreadId={memberThreadId} onOpenMemberThread={onOpenMemberThread} />;
           // Notes (and the older single quote) ride in the message text; drawn apart here.
           const draft = parseReferenceDraft(item.text);
@@ -636,10 +672,25 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           </div>
         )}
         {beforeItems}
-        {shown.map(
+        {shown.map((g) => {
           // 按每组首条消息保持身份；前插历史不能重建旧消息和重置已加载的图片。
-          (g) => <Fragment key={g.items[0].key}>{renderItems(g.items)}</Fragment>,
-        )}
+          const silent = silentSupervisionTurn(g.items);
+          if (silent) {
+            return (
+              <SilentSupervisionTurn
+                key={g.items[0].key}
+                summary={silent.summary}
+                mode={silent.mode}
+                at={silent.at}
+                answerCount={silent.answerCount}
+                sayCount={silent.sayCount}
+              >
+                {() => renderItems(g.items)}
+              </SilentSupervisionTurn>
+            );
+          }
+          return <Fragment key={g.items[0].key}>{renderItems(g.items)}</Fragment>;
+        })}
         {advance && <div className="advance-line">
           <span role="status">{advanceStatus(advance)}</span>
           <button onClick={advance.onCancel} disabled={advance.busy}>{t('view.advanceCancel')}</button>
@@ -1477,6 +1528,9 @@ function questionTrace(item: Extract<Item, { kind: 'input' }>): Trace {
     const note = q.note ? (answer.answers[q.note.id] ?? [])[0] : undefined;
     return `${q.header || q.question}：${note && said ? `${said} · ${note}` : note ?? said}`;
   });
+  if (item.answeredBy?.kind === 'supervisor') {
+    return { icon: 'check', text: t('trace.supervisorAnswered', parts, item.answeredBy.reason) };
+  }
   return { icon: 'check', text: t('trace.answered', parts) };
 }
 
@@ -1489,7 +1543,10 @@ function planTrace(item: Extract<Item, { kind: 'input' }>): Trace {
   if (item.auto) return { icon: 'check', text: t('trace.planAuto') };
   const q = item.questions[0];
   const said = q ? (answer.answers[q.id] ?? [])[0] ?? '' : '';
-  if (q && said === q.options[0]?.value) return { icon: 'check', text: t('trace.planConfirmed') };
+  if (q && said === q.options[0]?.value) {
+    if (item.answeredBy?.kind === 'supervisor') return { icon: 'check', text: t('trace.supervisorPlanConfirmed', item.answeredBy.reason) };
+    return { icon: 'check', text: t('trace.planConfirmed') };
+  }
   return { icon: 'hand', text: t('trace.planReturned', said) };
 }
 
@@ -1499,6 +1556,12 @@ function approvalTrace(item: Extract<Item, { kind: 'approval' }>, roots: string[
   if (!decision) return null;
   const title = shortenPaths(item.title, roots);
   const allowed = 'optionId' in decision && item.options.find((o) => o.optionId === decision.optionId)?.kind.startsWith('allow');
+  if (item.answeredBy?.kind === 'supervisor') {
+    return {
+      icon: allowed ? 'check' : 'hand',
+      text: allowed ? t('trace.supervisorAllowed', title, item.answeredBy.reason) : t('trace.supervisorRejected', title, item.answeredBy.reason),
+    };
+  }
   return { icon: allowed ? 'check' : 'hand', text: allowed ? t('trace.allowed', title) : t('trace.rejected', title) };
 }
 

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { UserInputAnswer, UserInputRequest } from './adapters/types.js';
-import type { EventType } from './events.js';
+import type { EventType, SupervisorAttribution } from './events.js';
 import { HttpError } from './errors.js';
 
 export interface InputSubmission {
@@ -10,6 +10,7 @@ export interface InputSubmission {
   request: UserInputRequest;
   answer: UserInputAnswer;
   fromUser: boolean;
+  answeredBy?: SupervisorAttribution;
 }
 
 /** Pending native questions live only as long as their owning turn. The log survives reconnects. */
@@ -58,7 +59,7 @@ export class UserInputs {
     return promise;
   }
 
-  answer(id: string, body: unknown, fromUser = false): boolean {
+  answer(id: string, body: unknown, fromUser = false, answeredBy?: SupervisorAttribution): boolean {
     const p = this.pending.get(id);
     if (!p) return false;
     const value = body as any;
@@ -82,9 +83,9 @@ export class UserInputs {
       }
       answer = { answers };
     }
-    const accepted = this.accept?.({ inputId: id, threadId: p.threadId, turnId: p.turnId, request: p.request, answer, fromUser });
+    const accepted = this.accept?.({ inputId: id, threadId: p.threadId, turnId: p.turnId, request: p.request, answer, fromUser, ...(answeredBy ? { answeredBy } : {}) });
     // A failed writer must leave the question answerable, without resolving the provider's promise.
-    if (!accepted) this.emit(p.threadId, p.turnId, 'input.resolved', { inputId: id, answer });
+    if (!accepted) this.emit(p.threadId, p.turnId, 'input.resolved', { inputId: id, answer, ...(answeredBy ? { answeredBy } : {}) });
     this.pending.delete(id);
     p.resolve(accepted?.answer ?? answer);
     accepted?.publish();

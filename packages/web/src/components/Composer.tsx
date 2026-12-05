@@ -45,6 +45,7 @@ import {
   IconPlay,
   IconPin,
   IconPlus,
+  IconRefresh,
   IconSend,
   IconSearch,
   IconShield,
@@ -289,6 +290,8 @@ interface Props {
   goal?: GoalCapability;
   /** The thread's native goal right now, when the agent's state can be followed live. */
   goalState?: import('../api').GoalView | null;
+  /** Topic supervision entry in the '+' menu (invoke only: pre-fills a supervision prompt). */
+  supervise?: { hasBranches: boolean };
   /** Things the hub does itself, offered in the same menu. */
   actions: HubAction[];
   /** Agent commands left out because a hub action replaces them. */
@@ -374,6 +377,7 @@ export function Composer({
   commands,
   goal,
   goalState,
+  supervise,
   actions,
   hiddenCommands,
   onAction,
@@ -527,6 +531,24 @@ export function Composer({
     void runMenuCommand(action === 'show' ? '/goal' : `/goal ${action}`);
   };
 
+  // Invoking topic supervision from '+' pre-fills a concise prompt (just like setting a goal)
+  // so the user can send right away or add a schedule / focus; stopping lives on the dock bar.
+  const chooseSupervise = () => {
+    const prefill = supervise?.hasBranches ? t('supervise.prefillWithBranches') : t('supervise.prefillFresh');
+    setText(current => {
+      const trimmed = current.trim();
+      if (!trimmed || slashQuery(current) !== null) return prefill;
+      if (trimmed.includes(prefill)) return current;
+      return `${prefill}：${trimmed}`;
+    });
+    requestAnimationFrame(() => {
+      const el = ref.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+    });
+  };
+
   const rows = useMemo(() => {
     const query = addOpen ? addQuery : slashQuery(text);
     if (query === null) return [];
@@ -544,13 +566,16 @@ export function Composer({
         additions.push({ id: `composer:goal:${action}`, label: t(`goal.${action}`), hint: blocked || t('composer.goalSetHint'), keywords: ['goal', '目标', 'target'], disabled: !!blocked });
       }
     }
+    if (supervise) {
+      additions.push({ id: 'composer:supervise', label: t('supervise.menuLabel'), hint: t('supervise.menuHint'), keywords: ['supervise', 'watch', 'loop', 'takeover', '督办', '督促', '接手', '子分支'] });
+    }
     const group = (label: string, entries: HubAction[]): MenuRow[] => searchCommands(query, entries, []).map(row => row.type === 'heading' ? { ...row, label } : row);
     // Both desktop entry points share one catalog, ordering and filtering behavior.
     return [
       ...(!narrow ? group(t('composer.add'), additions) : []),
       ...searchCommands(query, actions, commands, hiddenCommands),
     ];
-  }, [addOpen, addQuery, catalog, text, narrow, actions, commands, hiddenCommands, planMode, writingMode, goal, running, collaboration, referenceSource]);
+  }, [addOpen, addQuery, catalog, text, narrow, actions, commands, hiddenCommands, planMode, writingMode, goal, supervise, running, collaboration, referenceSource]);
   const selectable = useMemo(() => rows.filter((r): r is Selectable => r.type !== 'heading' && !(r.type === 'action' && r.action.disabled)), [rows]);
   const menuOpen = addOpen || (rows.length > 0 && !dismissed);
 
@@ -911,6 +936,7 @@ export function Composer({
       else if (id === 'composer:plan') planMode?.onChange(!planMode.active);
       else if (id === 'composer:writing') writingMode?.onChange(!writingMode.active);
       else if (id.startsWith('composer:goal:')) chooseGoal(id.slice('composer:goal:'.length) as GoalAction);
+      else if (id === 'composer:supervise') chooseSupervise();
       else onAction(id);
     } else {
       setText(current => addOpen ? commandDraft(row.command.name, current, commands) : `/${row.command.name} `);
@@ -1314,7 +1340,7 @@ export function Composer({
               const plan = isAction && row.action.id === 'composer:plan';
               const writing = isAction && row.action.id === 'composer:writing';
               const checked = plan ? planMode?.active : writing ? writingMode?.active : undefined;
-              const Icon = isAction ? row.action.id === 'composer:attach' ? IconPaperclip : row.action.id === 'composer:collaboration' ? IconAgents : plan ? IconList : writing ? IconPen : row.action.id.startsWith('composer:goal:') ? IconTarget : (ACTION_ICONS[row.action.id] ?? IconSlash) : row.command.kind === 'skill' ? IconSparkle : IconSlash;
+              const Icon = isAction ? row.action.id === 'composer:attach' ? IconPaperclip : row.action.id === 'composer:collaboration' ? IconAgents : plan ? IconList : writing ? IconPen : row.action.id.startsWith('composer:goal:') ? IconTarget : row.action.id === 'composer:supervise' ? IconRefresh : (ACTION_ICONS[row.action.id] ?? IconSlash) : row.command.kind === 'skill' ? IconSparkle : IconSlash;
               return (
                 <button
                   key={isAction ? `a-${row.action.id}` : `c-${row.command.name}`}
@@ -1694,7 +1720,7 @@ export function Composer({
                 attachDisabled={Boolean(attachmentsBlocked)}
                 attachTitle={attachBlocked ? t('composer.attachBlocked', attachBlocked) : attachNote ?? t('composer.attachHint')}
                 onReference={referenceSource ? () => openReferences() : undefined}
-                onAttach={() => fileRef.current?.click()} onGoal={chooseGoal} onBrowse={browse} />}
+                onAttach={() => fileRef.current?.click()} onGoal={chooseGoal} onSupervise={supervise ? chooseSupervise : undefined} onBrowse={browse} />}
             </Popover> : <button ref={addRef} type="button" className={`tool-btn icon-only composer-add${collaborationActive ? ' on' : ''}`}
               aria-label={t('composer.addAndMode')} aria-haspopup="listbox" aria-expanded={addOpen} title={t('composer.addActionsSkills')} disabled={disabled || menuBusy || busy}
               onClick={() => { setCatalog('all'); setAddQuery(''); setAddOpen(!addOpen); setDismissed(true); }}><IconPlus size={20} /></button>}

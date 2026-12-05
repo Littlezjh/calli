@@ -46,6 +46,8 @@ export type EventType =
   | 'goal.updated'
   | 'approval.request'
   | 'approval.resolved'
+  /** Topic main-chat supervision action (auto-answer, push/interrupt instruction, watch toggle, silent finish). */
+  | 'supervision.action'
   /** Deferred model capabilities changed. Broadcast only, never stored in an event log. */
   | 'agent.modelsChanged'
   /** An account's plan usage moved. Broadcast only, never stored in an event log. */
@@ -57,10 +59,26 @@ export type EventType =
   /** An extension was installed, removed, enabled or disabled. Broadcast only, never stored in an event log. */
   | 'extensions.changed';
 
+/** Attribution when a supervising conversation answers a child thread's pending prompt or approval. */
+export interface SupervisorAttribution {
+  kind: 'supervisor';
+  threadId: string;
+  title: string;
+  reason?: string;
+}
+
 /** Structured origin for turns started by an internal channel rather than a person. */
 export type TurnPart = { kind: 'person'; text: string } | { kind: 'lark' | 'worker' | 'meeting-prep'; count: number };
 /** `mixed`: several arrivals folded into one Router turn, in order; `parts` keeps them apart for display. */
-export interface TurnChannel { kind: 'lark' | 'worker' | 'meeting-prep' | 'mixed'; count: number; parts?: TurnPart[] }
+export interface TurnChannel {
+  kind: 'lark' | 'worker' | 'meeting-prep' | 'supervise' | 'mixed';
+  count: number;
+  parts?: TurnPart[];
+  /** Distinguishes event-driven supervision checks from recurring loop wakeups. */
+  mode?: 'watch' | 'loop';
+  /** Concise human-readable reason or goal line for supervision wakeups. */
+  label?: string;
+}
 
 export interface StoredEvent {
   threadId: string;

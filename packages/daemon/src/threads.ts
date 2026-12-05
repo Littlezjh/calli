@@ -54,7 +54,8 @@ import { buildForkAnchor, handoverBrief, synthesizeBrief, type ChainSegment } fr
 import { McpManager } from './mcp.js';
 import { SkillsManager } from './skills.js';
 import { isWithinWorkdirs, Workdirs } from './workdirs.js';
-import { coalesceToolEvents, compactDeltas, toolText, type EmittedEvent, type EventType, type StoredEvent, type TurnChannel } from './events.js';
+import { coalesceToolEvents, compactDeltas, toolText, type EmittedEvent, type EventType, type StoredEvent, type SupervisorAttribution, type TurnChannel } from './events.js';
+import { TopicSupervision, type TopicWatchView } from './topic-supervision.js';
 import type { ForkKind, SearchHit, SectionRecord, Store, ThreadRecord, ThreadWorktree, TodoProposal, TodoRecord, TodoUrgency } from './store.js';
 import { readBrief, type ThreadBrief } from './brief.js';
 import { urgencyOf } from './store.js';
@@ -145,6 +146,8 @@ export type ThreadView = Omit<ThreadRecord, 'worktree' | 'writing'> & {
   advance?: AdvanceView | null;
   /** Effective auto follow-up / advance switch for this thread (global or per-thread override). */
   followUp?: AdvanceState;
+  /** Active topic main-chat supervision watch / recurring wakeup on this thread; null when inactive. */
+  supervision?: TopicWatchView | null;
   /** `doing`, on a member: its latest task while it works, the opening of its answer once it has returned. */
   coordination?: { retired?: boolean; rootId: string; children: number; paused: boolean; doing?: string; team?: { name: string; status: import('./teams.js').TaskStatus; role: string; error?: string } };
   /** Working in the hub's scratch area: a thread that is in no project. */
@@ -354,7 +357,8 @@ interface PendingApproval {
   options: ApprovalRequest['options'];
   /** The option ids the agent offered. Anything else is refused instead of being passed on. */
   optionIds: string[];
-  resolve(decision: ApprovalDecision): void;
+  toolCall: Record<string, unknown>;
+  resolve(decision: ApprovalDecision, answeredBy?: SupervisorAttribution): void;
 }
 
 type Listener = (event: StoredEvent) => void;
@@ -481,12 +485,14 @@ export class ThreadManager {
     this.quotaResume = new QuotaResume(store, this, this.autoHandover);
     this.autoRetry = new AutoRetry(store, this);
     this.autoAdvance = new AutoAdvance(store, this);
+    this.topicSupervision = new TopicSupervision(store, this);
     this.autoHandover.onSaved = settings => this.quotaResume.onSettings(settings.resume);
     for (const [id, adapter] of adapters) adapter.onQuotaObserved = quota => this.observeQuota(id, quota);
     this.startQuotaWatch();
     this.quotaResume.start();
     this.autoRetry.start();
     this.autoAdvance.start();
+    this.topicSupervision.start();
     void this.backfillNativeTitles().catch(() => undefined);
     this.personal = new PersonalService(store, this, adapters);
     this.lark = new LarkChannel(store, this.personal);
@@ -504,6 +510,14 @@ export class ThreadManager {
 
   /** Moves threads on by themselves after an `等外部` or `进行中` report. Owned here so the HTTP layer can reach it. */
   readonly autoAdvance: AutoAdvance;
+
+  /** Same-topic main-chat supervision: inspect, answer, nudge, and watch fork branches. */
+  readonly topicSupervision: TopicSupervision;
+
+  /** Records a structured supervision action in the supervising thread's timeline. */
+  recordSupervisionAction(threadId: string, turnId: string | null, data: Record<string, unknown>): void {
+    this.emitThreadEvent(threadId, turnId, 'supervision.action', data);
+  }
 
   /** The watch's view for the proactive scan: whether the hub's own retry already owns a thread. */
   autoRetryView(id: string): RetryView | null { return this.autoRetry.view(id); }
@@ -814,6 +828,10 @@ export class ThreadManager {
       failedTurnId?: string;
       /** Wait until the opening turn is started before returning (used by auto-fork so queued turns transfer cleanly). */
       awaitStart?: boolean;
+      /** Thread ID on which to record the inline `supervision.action` branch card (defaults to the source thread). */
+      recordBranchOn?: string;
+      /** Turn ID to attach the inline `supervision.action` branch card to when spawned mid-turn. */
+      recordBranchTurnId?: string | null;
     } = {},
   ): Promise<ThreadView> {
     const thread = this.getThread(id);
@@ -1033,6 +1051,19 @@ export class ThreadManager {
       if (opts.awaitStart) await started;
       else void started.catch(() => undefined);
     }
+    if (grouped && !claimCollaboration) {
+      const recordTarget = opts.recordBranchOn ?? thread.id;
+      const recordTurn = opts.recordBranchTurnId ?? null;
+      this.recordSupervisionAction(recordTarget, recordTurn, {
+        action: 'branch',
+        targetId: copyId,
+        targetTitle: copyTitle,
+        tag: forkTag,
+        forkKind,
+        wake: continueFromSource || forkKind === 'handoff' ? 'continued' : 'created',
+        at: new Date().toISOString(),
+      });
+    }
     return this.threadView(copyId);
   }
 
@@ -1183,16 +1214,23 @@ export class ThreadManager {
   }
 
   /** Compact, on-demand directory of sibling conversations in the same grouped fork family. */
-  private forkDirectoryBlock(thread: ThreadRecord): string | null {
+  private forkDirectoryBlock(thread: ThreadRecord, rawText = ''): string | null {
     const family = this.collectForkFamily(thread.id);
-    if (!family || !family.hasGroupedForks || !family.entries.length) return null;
+    const hasFamily = Boolean(family && family.hasGroupedForks && family.entries.length);
+    if (!hasFamily) {
+      // Zero extra tokens on ordinary threads without branches unless the user explicitly invokes supervision/delegation.
+      if (!/(?:督办|督促|接力分支|子分支|派(?:个)?子|开(?:个)?分支|接手(?:推进|分支)?|盯着做完|定时巡检|\bsupervis)/i.test(rawText)) {
+        return null;
+      }
+      return `<calli-forks>\n当前话题还没有接力分支。你可按需用 \`calli related spawn [--tag 标签] [--agent AGENT] [--model MODEL] [--worktree] --text-file -\` 拆出子分支执行或由子分支代为督办；建出分支后可用 \`calli related\` / \`answer\` / \`say\` / \`takeover\` / \`watch on\` 跟进（红线停下问人）。完成后一句汇总，不复述子会话全文。\n</calli-forks>`;
+    }
 
-    const shown = family.entries
+    const shown = family!.entries
       .filter((e) => e.inActiveForkGroup && e.record)
       .sort((a, b) => a.rank - b.rank)
       .slice(0, FORK_DIRECTORY_LIMIT);
     const shownIds = new Set(shown.map((e) => e.id));
-    const omitted = family.entries.filter((e) => !shownIds.has(e.id));
+    const omitted = family!.entries.filter((e) => !shownIds.has(e.id));
     const teamOmitted = omitted.filter((e) => e.kind === 'team').length;
     const archivedOmitted = omitted.filter((e) => e.archived).length;
     const notes: string[] = [];
@@ -1201,18 +1239,26 @@ export class ThreadManager {
 
     if (!shown.length) {
       const detail = notes.length ? `（含 ${notes.join('、')}）` : '';
-      return `<calli-forks>\n同工作区共有 ${family.entries.length} 个关联会话${detail}，按需查看完整列表请用 \`calli related\`，读成对问答用 \`calli history <id> --turns 6\`。\n</calli-forks>`;
+      return `<calli-forks>\n同话题共有 ${family!.entries.length} 个关联会话${detail}，查状态与待答项用 \`calli related\`，读历史用 \`calli history <id> --turns 6\`。\n</calli-forks>`;
     }
 
     const lines = shown.map(({ record: t }) => {
       const label = !t!.forkGroup ? `主会话「${t!.title}」` : t!.forkTag ? `[${t!.forkTag}] ${t!.title}` : t!.title;
-      return `- ${label}（id: ${t!.id}，状态: ${t!.status === 'running' ? '运行中' : '空闲'}）`;
+      const waiting = this.pendingApprovals(t!.id).length > 0
+        ? '等待审批'
+        : this.inputs.waitingReason(t!.id) === 'plan'
+          ? '计划待确认'
+          : this.inputs.waitingReason(t!.id) === 'question'
+            ? '等待回答'
+            : null;
+      const state = waiting ?? (t!.doneAt ? '已完成' : t!.status === 'running' ? '运行中' : t!.status === 'error' ? '出错' : '空闲');
+      return `- ${label}（id: ${t!.id}，状态: ${state}）`;
     });
     if (omitted.length) {
       const extra = notes.length ? `，含 ${notes.join('、')}` : '';
-      lines.push(`共 ${family.entries.length} 个关联会话，此处仅列最近 ${shown.length} 个（另有 ${omitted.length} 个未列出${extra}），查看全部请用 \`calli related\`。`);
+      lines.push(`共 ${family!.entries.length} 个关联会话，此处仅列最近 ${shown.length} 个（另有 ${omitted.length} 个未列出${extra}），查看全部请用 \`calli related\`。`);
     }
-    return `<calli-forks>\n同工作区关联会话（按需只读；平时不要主动读取，需要接着做或对照细节时用 \`calli history <id> --turns 6\` 查成对问答，\`--user-inputs\` 仅作轮次目录）：\n${lines.join('\n')}\n</calli-forks>`;
+    return `<calli-forks>\n同话题接力分支（按需使用，平时勿主动读全文；查状态与待答项用 \`calli related\`，读历史用 \`calli history <id> --turns 6\`）：\n${lines.join('\n')}\n用户要求督促/推进/代选/派子分支或接手时：用 \`calli related\` 查进度与待答选项；用 \`calli related answer <id> --request-id <req> --recommended|--option-id <opt> --reason <理由>\` 代选推荐项或安全单次审批（红线停下问人）；用 \`calli related say <id> --text-file - [--interrupt]\` 推进；用 \`calli related spawn [--tag 标签] [--agent A] [--model M] [--worktree] --text-file -\` 开子分支执行或代为督办；用 \`calli related takeover <id> [--agent A] [--model M] [--interrupt] --text-file -\` 接手卡住/失败分支；需持续盯或定时看时用 \`calli related watch on [--interval 分] [--goal ...]\`。完成后一句汇总，不复述子会话全文。\n</calli-forks>`;
   }
 
   /** What forking this thread can offer. Asked when the user reaches for the fork button, not before. */
@@ -1859,7 +1905,7 @@ export class ThreadManager {
     } : null;
     const failed = thread.status === 'error' ? this.store.lastTurnFailure(thread.id) : null;
     const failure = failed ? { code: failed.code, message: failed.message.slice(0, 500), at: failed.at } : null;
-    return { ...thread, failure, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, autoRetry: this.autoRetry.view(thread.id), advance: this.autoAdvance.view(thread.id), followUp: this.autoAdvance.state(thread.id), worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id) };
+    return { ...thread, failure, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, autoRetry: this.autoRetry.view(thread.id), advance: this.autoAdvance.view(thread.id), followUp: this.autoAdvance.state(thread.id), supervision: this.topicSupervision.view(thread.id), worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id) };
   }
 
   /**
@@ -2599,7 +2645,7 @@ export class ThreadManager {
 
   /** A person's answer is recorded with their own words, at the event's real time. */
   private acceptInput(submission: InputSubmission) {
-    const { inputId, threadId, turnId, request, answer, fromUser } = submission;
+    const { inputId, threadId, turnId, request, answer, fromUser, answeredBy } = submission;
     this.getThread(threadId);
     const accepted = this.store.transaction(() => {
       let hasFreeText = false;
@@ -2622,6 +2668,7 @@ export class ThreadManager {
       const stored = this.store.appendEvent(threadId, turnId, 'input.resolved', {
         inputId, answer, userOrigin: person ? 'person' : 'hub',
         ...(person ? { userInput: userInputs.join('\n\n') } : {}),
+        ...(answeredBy ? { answeredBy } : {}),
       });
       return { stored };
     });
@@ -3353,7 +3400,7 @@ export class ThreadManager {
     const writing = !slashCommand && rawText ? thread.writing : null;
     const written = writing ? writingInstructions(discoverable, writing) : discoverable;
     const hasUserContent = Boolean(rawText || rawImages.length);
-    const forkBlock = !bare && !slashCommand && hasUserContent ? this.forkDirectoryBlock(thread) : null;
+    const forkBlock = !bare && !slashCommand && hasUserContent ? this.forkDirectoryBlock(thread, rawText) : null;
     const withForks = forkBlock && (!gate || gate('forks', forkBlock)) ? (written ? `${written}\n\n${forkBlock}` : forkBlock) : written;
     // On a lightweight fork's first turn (no copied history, no native session yet), attach a
     // 0-token paired Q&A progress anchor from the source thread so the incoming agent/model can
@@ -3768,10 +3815,10 @@ export class ThreadManager {
   }
 
   /** Pending native approvals on a thread, for inspection by the ledger and supervision. */
-  pendingApprovals(threadId: string): Array<{ approvalId: string; threadId: string; turnId: string; title: string; options: ApprovalRequest['options'] }> {
-    const out: Array<{ approvalId: string; threadId: string; turnId: string; title: string; options: ApprovalRequest['options'] }> = [];
+  pendingApprovals(threadId: string): Array<{ approvalId: string; threadId: string; turnId: string; title: string; options: ApprovalRequest['options']; toolCall: Record<string, unknown> }> {
+    const out: Array<{ approvalId: string; threadId: string; turnId: string; title: string; options: ApprovalRequest['options']; toolCall: Record<string, unknown> }> = [];
     for (const [approvalId, p] of this.approvals) {
-      if (p.threadId === threadId) out.push({ approvalId, threadId: p.threadId, turnId: p.turnId, title: p.title, options: p.options });
+      if (p.threadId === threadId) out.push({ approvalId, threadId: p.threadId, turnId: p.turnId, title: p.title, options: p.options, toolCall: p.toolCall });
     }
     return out;
   }
@@ -3786,7 +3833,7 @@ export class ThreadManager {
    * An option the agent did not offer is an error: agents treat unknown ids as a refusal,
    * which would silently turn a mistyped "allow" into "deny".
    */
-  resolveApproval(approvalId: string, decision: ApprovalDecision): boolean {
+  resolveApproval(approvalId: string, decision: ApprovalDecision, answeredBy?: SupervisorAttribution): boolean {
     const p = this.approvals.get(approvalId);
     if (!p) return false;
     if (!('cancelled' in decision) && !p.optionIds.includes(decision.optionId)) {
@@ -3794,7 +3841,7 @@ export class ThreadManager {
     }
     this.approvals.delete(approvalId);
     this.personal.supervision.clearFallbackTimer(approvalId);
-    p.resolve(decision);
+    p.resolve(decision, answeredBy);
     return true;
   }
 
@@ -3822,6 +3869,7 @@ export class ThreadManager {
     this.quotaResume.dispose();
     this.autoRetry.dispose();
     this.autoAdvance.dispose();
+    this.topicSupervision.dispose();
     this.personal.ledger.stop();
     this.personal.supervision.dispose();
     this.coordination?.suspendAll();
@@ -4400,8 +4448,9 @@ export class ThreadManager {
             title: req.title,
             options: req.options,
             optionIds: req.options.map((o) => o.optionId),
-            resolve: (decision) => {
-              this.emitThreadEvent(threadId, turnId, 'approval.resolved', { approvalId, decision });
+            toolCall: req.toolCall,
+            resolve: (decision, answeredBy) => {
+              this.emitThreadEvent(threadId, turnId, 'approval.resolved', { approvalId, decision, ...(answeredBy ? { answeredBy } : {}) });
               resolve(decision);
             },
           });

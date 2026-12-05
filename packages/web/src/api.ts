@@ -237,6 +237,65 @@ export interface AdvanceView { reason: 'wait' | 'continue'; attempts: number; ma
 /** The auto-advance switch: off by default; a thread may override the global value. */
 export interface AdvanceSettings { enabled: boolean }
 export interface AdvanceState { enabled: boolean; source: 'thread' | 'global'; override: boolean | null }
+/** Topic main-chat supervision watch / recurring wakeup active on a thread. */
+export interface TopicWatchView {
+  active: boolean;
+  mode: 'watch' | 'loop';
+  intervalMinutes: number | null;
+  goal: string | null;
+  nextAt: string | null;
+  attempts: number;
+  maxAttempts: number;
+  exhausted?: boolean;
+}
+/** Pending approval or question on a related branch, loaded lazily when opening Needs You. */
+export type TopicPendingRequest =
+  | {
+      kind: 'approval';
+      requestId: string;
+      title: string;
+      command: string | null;
+      risk: 'safe' | 'redline';
+      riskReason?: string;
+      options: Array<{ optionId: string; name: string; kind: string }>;
+    }
+  | {
+      kind: 'question' | 'plan';
+      requestId: string;
+      title: string;
+      plan?: string;
+      questions: Array<{
+        id: string;
+        question: string;
+        header?: string;
+        multiple?: boolean;
+        freeText?: boolean;
+        required?: boolean;
+        options: Array<{ value: string; label: string; description?: string; recommended?: boolean }>;
+      }>;
+    };
+export interface TopicSupervisionBranch {
+  id: string;
+  title: string;
+  tag: string | null;
+  status: 'running' | 'idle';
+  done: boolean;
+  archived: boolean;
+  waiting: 'approval' | 'question' | 'plan' | null;
+  pending: TopicPendingRequest[];
+  lastError: string | null;
+}
+export interface TopicSupervisionSnapshot {
+  watch: TopicWatchView | null;
+  threads: TopicSupervisionBranch[];
+}
+/** Attribution recorded when a supervising main conversation answers a child prompt/approval. */
+export interface SupervisorAttribution {
+  kind: 'supervisor';
+  threadId: string;
+  title: string;
+  reason?: string;
+}
 export interface AutoHandoverView {
   enabled: boolean; source: 'thread' | 'collaboration' | 'global'; override: boolean | null;
   state?: 'checking' | 'forking' | 'forked' | 'preparing' | 'countdown' | 'stopped' | 'failed';
@@ -262,6 +321,8 @@ export interface Thread {
   advance?: AdvanceView | null;
   /** Effective auto follow-up / advance switch for this thread (global or per-thread override). */
   followUp?: AdvanceState;
+  /** Active topic main-chat supervision watch / recurring wakeup on this thread; null when inactive. */
+  supervision?: TopicWatchView | null;
   /** `doing`, on a member: its latest task while it works, the opening of its answer once it has returned. */
   coordination?: { retired?: boolean; rootId: string; children: number; paused: boolean; doing?: string; team?: { name: string; status: TeamStatus; role: string; error?: string } };
   id: string;
@@ -445,8 +506,8 @@ export const MAX_QUEUED = 5;
 
 /** One arrival in a batch the Router took in a single turn. */
 export type TurnPart = { kind: 'person'; text: string } | { kind: 'lark' | 'worker' | 'meeting-prep'; count: number };
-/** A turn a channel started on the person's behalf (a batch of Lark signals), not words they wrote. */
-export interface TurnChannel { kind: string; count: number; parts?: TurnPart[] }
+/** A turn a channel started on the person's behalf (Lark batch, worker report, or supervision wakeup), not words they wrote. */
+export interface TurnChannel { kind: string; count: number; parts?: TurnPart[]; mode?: 'watch' | 'loop'; label?: string }
 
 export interface QueuedMessage {
   channel?: TurnChannel;
@@ -1956,6 +2017,15 @@ export class Api {
   setThreadAdvance(id: string, enabled: boolean | null): Promise<AdvanceState & { advance: AdvanceView | null }> { return this.request('PUT', `/api/threads/${id}/advance`, { enabled }); }
   /** Cancels the daemon's own nudge of this thread (the line under the last turn). */
   cancelAdvanceWatch(id: string): Promise<{ advance: AdvanceView | null }> { return this.request('DELETE', `/api/threads/${id}/advance/watch`); }
+  threadSupervision(id: string): Promise<TopicSupervisionSnapshot> {
+    return this.request('GET', `/api/threads/${id}/supervision`);
+  }
+  setThreadSupervision(id: string, body: { intervalMinutes?: number | null; goal?: string | null; maxAttempts?: number }): Promise<{ watch: TopicWatchView | null }> {
+    return this.request('PUT', `/api/threads/${id}/supervision`, body);
+  }
+  stopThreadSupervision(id: string): Promise<{ watch: null; stopped: boolean }> {
+    return this.request('DELETE', `/api/threads/${id}/supervision`);
+  }
   cancelAutoHandover(id: string): Promise<AutoHandoverView> { return this.request('DELETE', `/api/threads/${id}/auto-handover`); }
   setCollaborationHandover(id: string, enabled: boolean): Promise<Coordination> { return this.request('PATCH', `/api/threads/${id}/collaboration-handover`, { enabled }); }
 
