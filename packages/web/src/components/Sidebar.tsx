@@ -14,7 +14,7 @@ import { Menu } from './Menu';
 import { PetBustImage, type PetBust } from './Pet';
 import type { HostIconName } from '@calli/extension-api';
 import { HostIcon } from '../extensions/ui';
-import { AgentMark, IconAgents, IconBell, IconCheck, IconCheckCircle, IconChevron, IconClock, IconClose, IconDesktop, IconEdit, IconFork, IconHandover, IconFolder, IconMore, IconPin, IconPlus, IconSearch, IconSettings, IconSidebar, IconSideChat, IconServer } from './icons';
+import { AgentMark, IconAgents, IconBell, IconCheck, IconCheckCircle, IconChevron, IconClock, IconClose, IconDesktop, IconEdit, IconFork, IconHandover, IconFolder, IconList, IconMore, IconPin, IconPlus, IconSearch, IconSettings, IconSidebar, IconSideChat, IconSparkle, IconServer } from './icons';
 import { t } from '../i18n';
 import './fork-subchat.css';
 import './done-fold.css';
@@ -228,6 +228,8 @@ export function Sidebar({
   const [searching, setSearching] = useState(false);
   // Where the nav's "more" pages menu opened from; null when closed.
   const [pagesMenu, setPagesMenu] = useState<[number, number] | null>(null);
+  // Mobile bottom dock "more" upward menu anchor; null when closed.
+  const [dockMenu, setDockMenu] = useState<[number, number] | null>(null);
   const closeSearch = () => {
     setSearch('');
     setSearching(false);
@@ -996,13 +998,25 @@ export function Sidebar({
                 title={byActivity ? t('sidebar.byProject') : wanted > 0 ? t('sidebar.byActivityCount', wanted) : t('sidebar.byActivity')}
                 onClick={toggleActivity}
               >
-                <IconBell size={compact ? 20 : 15} />
+                <IconBell size={compact ? 19 : 15} />
               </button>
               <button className="round-btn" aria-label={t('sidebar.search')} title={t('sidebar.search')} onClick={() => setSearching(true)}>
-                <IconSearch size={compact ? 20 : 15} />
+                <IconSearch size={compact ? 19 : 15} />
               </button>
-              {!compact && (
-                <button className="round-btn" aria-label={t('sidebar.newThread')} title={t('sidebar.newThread')} onClick={onNew}>
+              {compact ? (
+                <button
+                  className="round-btn"
+                  aria-label={t('sidebar.settings')}
+                  title={t('sidebar.settings')}
+                  onClick={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    onOpenSettings(rect.right, rect.bottom + 8);
+                  }}
+                >
+                  <IconSettings size={19} />
+                </button>
+              ) : (
+                <button className="round-btn new-thread" aria-label={t('sidebar.newThread')} title={t('sidebar.newThread')} onClick={onNew}>
                   <IconEdit size={15} />
                 </button>
               )}
@@ -1015,20 +1029,36 @@ export function Sidebar({
       <div ref={scrollRef} className="sidebar-scroll">
         {onHost && !search.trim() && <HostSwitcher hosts={hosts} current={hostId} onPick={onHost} all={Boolean(mergedModel)} onAll={onAll} />}
         {down && <p className="group-empty top">{t('sidebar.hostDown')}</p>}
-        {!down && !search.trim() && (
+        {!compact && !down && !search.trim() && (
           <div className="side-nav">
             {(() => {
-              const agentsActive = !deskActive && !todosActive && !extensionNav.some((e) => e.active) && !pagesShown.some((p) => p.active);
-              const showSeg = Boolean(onOpenDesk || onOpenTodos);
-              const extraLinks = [
+              const items = [
+                ...(onOpenDesk
+                  ? [
+                      <button key="desk" className={`side-link${deskActive ? ' active' : ''}`} aria-current={deskActive ? 'page' : undefined} onClick={onOpenDesk}>
+                        {petBust ? <PetBustImage bust={petBust} height={18} slot={16} /> : <IconSparkle size={15} />}
+                        <span>{t('pet.name')}</span>
+                      </button>,
+                    ]
+                  : []),
+                ...(onOpenTodos
+                  ? [
+                      <button key="todos" className={`side-link${todosActive ? ' active' : ''}`} aria-current={todosActive ? 'page' : undefined} onClick={onOpenTodos}>
+                        <IconList size={15} />
+                        <span>{t('todos.title')}</span>
+                      </button>,
+                    ]
+                  : []),
                 ...extensionNav.map((entry) => (
                   <button key={entry.key} className={`side-link${entry.active ? ' active' : ''}`} aria-current={entry.active ? 'page' : undefined} onClick={entry.onOpen}>
-                    <HostIcon name={entry.icon} size={compact ? 19 : 15} /> {entry.label}
+                    <HostIcon name={entry.icon} size={15} />
+                    <span>{entry.label}</span>
                   </button>
                 )),
                 ...pagesShown.map((page) => (
                   <button key={page.key} className={`side-link${page.active ? ' active' : ''}`} aria-current={page.active ? 'page' : undefined} title={page.live ? page.liveLabel : undefined} onClick={page.onOpen}>
-                    <page.icon size={compact ? 19 : 15} /> {page.label}
+                    <page.icon size={15} />
+                    <span>{page.label}</span>
                     {page.live && <span className="side-desktop-live" role="img" aria-label={page.liveLabel} />}
                   </button>
                 )),
@@ -1043,45 +1073,14 @@ export function Sidebar({
                   aria-expanded={pagesMenu !== null}
                   onClick={(e) => setPagesMenu(below(e))}
                 >
-                  <IconMore size={compact ? 18 : 15} />
+                  <IconMore size={15} />
                 </button>
               ) : null;
-              return (
-                <>
-                  {showSeg && (
-                    <div className="side-seg-row">
-                      <div className="side-seg" role="group" aria-label={t('app.name')}>
-                        {onOpenDesk && (
-                          <button type="button" className={`side-link side-seg-btn${deskActive ? ' active' : ''}`} aria-current={deskActive ? 'page' : undefined} onClick={onOpenDesk}>
-                            {petBust ? <PetBustImage bust={petBust} height={compact ? 20 : 15} slot={compact ? 18 : 14} /> : null}
-                            <span>{t('pet.name')}</span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className={`side-link side-seg-btn${agentsActive ? ' active' : ''}`}
-                          aria-current={agentsActive ? 'page' : undefined}
-                          onClick={() => {
-                            if (selectedId) onSelect(selectedId);
-                            else if (threads[0]) onSelect(threads[0].id);
-                            else onNew();
-                          }}
-                        >
-                          <span>{t('sidebar.agentsTab')}</span>
-                        </button>
-                        {onOpenTodos && (
-                          <button type="button" className={`side-link side-seg-btn${todosActive ? ' active' : ''}`} aria-current={todosActive ? 'page' : undefined} onClick={onOpenTodos}>
-                            <span>{t('todos.title')}</span>
-                          </button>
-                        )}
-                      </div>
-                      {more}
-                    </div>
-                  )}
-                  {!showSeg && more}
-                  {extraLinks}
-                </>
-              );
+              if (!more || items.length === 0) return [...items, more];
+              return [
+                ...items.slice(0, -1),
+                <div key="last" className="side-nav-row">{items[items.length - 1]}{more}</div>,
+              ];
             })()}
             {pagesMenu && (
               <Menu
@@ -1096,7 +1095,6 @@ export function Sidebar({
         )}
         {!down && !search.trim() && !mergedModel && (workspaces.length > 0 || loading) && (
           <div className="sidebar-ws">
-            <div className="sidebar-ws-label">{t('sidebar.workspaces')}</div>
             <div className="sidebar-ws-pills" role="group" aria-label={t('sidebar.workspaces')}>
               <button
                 type="button"
@@ -1185,39 +1183,143 @@ export function Sidebar({
           </div>
         </div>
       )}
-      <div className="sidebar-float">
-        {compact && !down && (
-          <button className="new-thread" onClick={onNew}>
-            <IconEdit size={19} /> {t('sidebar.newThread')}
-          </button>
-        )}
-        {hasDoneFold && !search.trim() && (
+      {compact ? (
+        <>
+          <div className="sidebar-float mobile-dock-bar">
+            {!down && (
+              <nav className="mobile-dock" aria-label={t('app.name')}>
+                {(() => {
+                  const threadsActive = !deskActive && !todosActive && !extensionNav.some((e) => e.active) && !pages.some((p) => p.active);
+                  const moreHasActive = doneSelected || extensionNav.some((e) => e.active) || pages.some((p) => p.active || p.live);
+                  const hasMore = extensionNav.length > 0 || pages.length > 0 || (hasDoneFold && !search.trim());
+                  return (
+                    <>
+                      <button
+                        type="button"
+                        className={`mobile-dock-btn${threadsActive ? ' active' : ''}`}
+                        aria-current={threadsActive ? 'page' : undefined}
+                        onClick={() => {
+                          scrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+                          if (!threadsActive && selectedId) onSelect(selectedId);
+                        }}
+                      >
+                        <IconSideChat size={18} />
+                        <span>{t('sidebar.threadsTab')}</span>
+                      </button>
+                      {onOpenDesk && (
+                        <button
+                          type="button"
+                          className={`side-link mobile-dock-btn${deskActive ? ' active' : ''}`}
+                          aria-current={deskActive ? 'page' : undefined}
+                          onClick={onOpenDesk}
+                        >
+                          {petBust ? <PetBustImage bust={petBust} height={19} slot={18} /> : <IconSparkle size={18} />}
+                          <span>{t('pet.name')}</span>
+                        </button>
+                      )}
+                      {onOpenTodos && (
+                        <button
+                          type="button"
+                          className={`side-link mobile-dock-btn${todosActive ? ' active' : ''}`}
+                          aria-current={todosActive ? 'page' : undefined}
+                          onClick={onOpenTodos}
+                        >
+                          <IconList size={18} />
+                          <span>{t('todos.title')}</span>
+                        </button>
+                      )}
+                      {hasMore && (
+                        <button
+                          ref={donePillRef}
+                          type="button"
+                          className={`mobile-dock-btn mobile-dock-more side-more${dockMenu || doneOpen ? ' active' : ''}`}
+                          aria-label={t('sidebar.morePages')}
+                          aria-haspopup="menu"
+                          aria-expanded={dockMenu !== null}
+                          onClick={(e) => {
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            setDockMenu([rect.right, rect.top - 10]);
+                          }}
+                        >
+                          <IconMore size={18} />
+                          <span>{t('sidebar.moreTab')}</span>
+                          {moreHasActive && <span className="mobile-dock-dot" aria-hidden="true" />}
+                        </button>
+                      )}
+                    </>
+                  );
+                })()}
+              </nav>
+            )}
+            {!down && (
+              <button type="button" className="new-thread mobile-fab" aria-label={t('sidebar.newThread')} title={t('sidebar.newThread')} onClick={onNew}>
+                <IconEdit size={20} />
+              </button>
+            )}
+          </div>
+          {dockMenu && (
+            <Menu
+              corner="bottom-right"
+              label={t('sidebar.morePages')}
+              x={dockMenu[0]}
+              y={dockMenu[1]}
+              items={[
+                ...extensionNav.map((entry) => ({
+                  id: `ext:${entry.key}`,
+                  label: entry.label,
+                  icon: (p: { size?: number }) => <HostIcon name={entry.icon} size={p.size ?? 15} />,
+                  onSelect: entry.onOpen,
+                })),
+                ...(hasDoneFold && !search.trim()
+                  ? [{
+                      id: 'done',
+                      label: `${t('sidebar.done')} (${doneCount})`,
+                      icon: IconCheck,
+                      onSelect: () => setDoneOpen(true),
+                    }]
+                  : []),
+                ...((extensionNav.length > 0 || (hasDoneFold && !search.trim())) && pages.length > 0 ? ['separator' as const] : []),
+                ...pages.map((page) => ({
+                  id: page.key,
+                  label: page.label,
+                  icon: page.icon,
+                  onSelect: page.onOpen,
+                })),
+              ]}
+              onClose={() => setDockMenu(null)}
+            />
+          )}
+        </>
+      ) : (
+        <div className="sidebar-float">
+          {hasDoneFold && !search.trim() && (
+            <button
+              ref={donePillRef}
+              type="button"
+              className={`done-fold-pill${doneSelected ? ' has-active' : ''}`}
+              aria-expanded={doneOpen}
+              onClick={() => setDoneOpen((open) => !open)}
+            >
+              <IconCheck size={14} />
+              <span>{t('sidebar.done')}</span>
+              <span className="done-fold-count">{doneCount}</span>
+              <span className="done-fold-chevron"><IconChevron size={13} /></span>
+            </button>
+          )}
+          {/* The look, the archive, importing and signing out are not everyday things: they live behind this. */}
           <button
-            ref={donePillRef}
-            type="button"
-            className={`done-fold-pill${doneSelected ? ' has-active' : ''}`}
-            aria-expanded={doneOpen}
-            onClick={() => setDoneOpen((open) => !open)}
+            className="round-btn"
+            aria-label={t('sidebar.settings')}
+            title={t('sidebar.settings')}
+            onClick={(e) => {
+              const rect = e.currentTarget.getBoundingClientRect();
+              onOpenSettings(rect.right, rect.top - 8);
+            }}
           >
-            <IconCheck size={14} />
-            <span>{t('sidebar.done')}</span>
-            <span className="done-fold-count">{doneCount}</span>
-            <span className="done-fold-chevron"><IconChevron size={13} /></span>
+            <IconSettings size={17} />
           </button>
-        )}
-        {/* The look, the archive, importing and signing out are not everyday things: they live behind this. */}
-        <button
-          className="round-btn"
-          aria-label={t('sidebar.settings')}
-          title={t('sidebar.settings')}
-          onClick={(e) => {
-            const rect = e.currentTarget.getBoundingClientRect();
-            onOpenSettings(rect.right, rect.top - 8);
-          }}
-        >
-          <IconSettings size={compact ? 20 : 17} />
-        </button>
-      </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -20,6 +20,29 @@ test('sidebar done fold sits as a same-row glass pill beside settings and opens 
       await openUi(page, daemon);
       if (mobile) await page.getByRole('button', { name: '打开线程列表', exact: true }).click();
 
+      if (mobile) {
+        await page.locator('.sidebar-float .mobile-dock').waitFor();
+        assert.equal(await page.locator('.done-fold-popover').count(), 0, 'done popover starts closed');
+        const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth + 1);
+        assert.equal(overflow, false, 'no horizontal overflow');
+
+        await page.locator('.mobile-dock-more').click();
+        await page.getByRole('menuitem', { name: /已完成/ }).click();
+        const pop = page.locator('.done-fold-popover');
+        await pop.waitFor();
+        await pop.locator('.thread-item', { hasText: '已归档历史任务' }).waitFor();
+        await page.keyboard.press('Escape');
+        assert.equal(await pop.count(), 0, 'Escape dismisses done popover');
+
+        await page.locator('.mobile-dock-more').click();
+        await page.getByRole('menuitem', { name: /已完成/ }).click();
+        await pop.locator('.thread-item', { hasText: '已归档历史任务' }).click();
+        assert.equal(await pop.count(), 0, 'selecting a done thread closes popover');
+        assert.deepEqual(errors, []);
+        await context.close();
+        continue;
+      }
+
       const pill = page.locator('.sidebar-float .done-fold-pill');
       await pill.waitFor();
       assert.equal(await page.locator('.done-fold-popover').count(), 0, 'done popover starts closed');
@@ -82,12 +105,12 @@ test('scrolled agent stack chips stay behind the floating done pill on desktop a
       await openUi(page, daemon);
       if (mobile) await page.getByRole('button', { name: '打开线程列表', exact: true }).click();
 
-      await page.locator('.sidebar-float .done-fold-pill').waitFor();
+      await page.locator(mobile ? '.sidebar-float .mobile-dock' : '.sidebar-float .done-fold-pill').waitFor();
       await page.locator('.stack-chip').first().waitFor();
 
-      const hit = await page.evaluate(async () => {
+      const hit = await page.evaluate(async (isMobile) => {
         const scroll = document.querySelector('.sidebar-scroll');
-        const pill = document.querySelector('.sidebar-float .done-fold-pill');
+        const pill = document.querySelector(isMobile ? '.sidebar-float .mobile-dock' : '.sidebar-float .done-fold-pill');
         const chip = document.querySelector('.stack-chip');
         const pillRect = pill.getBoundingClientRect();
         const chipRect0 = chip.getBoundingClientRect();
@@ -100,11 +123,11 @@ test('scrolled agent stack chips stay behind the floating done pill on desktop a
         return {
           overlapsVertically: chipRect.top < pillRect.bottom && chipRect.bottom > pillRect.top,
           topInsideFloat: Boolean(top?.closest('.sidebar-float')),
-          topInsidePill: Boolean(top?.closest('.done-fold-pill')),
+          topInsidePill: Boolean(top?.closest('.done-fold-pill, .mobile-dock')),
           topInsideChip: Boolean(top?.closest('.stack-chip')),
           topClass: top?.className || top?.tagName || '',
         };
-      });
+      }, mobile);
       assert.equal(hit.overlapsVertically, true, `chip should align vertically with floating bar (${mobile ? 'phone' : 'desktop'}/${theme})`);
       assert.equal(hit.topInsideFloat, true, `floating sidebar bar must paint above scrolled stack-chip, got ${hit.topClass}`);
       if (!mobile) assert.equal(hit.topInsidePill, true, `desktop done pill must paint above scrolled stack-chip, got ${hit.topClass}`);
