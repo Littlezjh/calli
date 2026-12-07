@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import type { TraceSegment, TraceStep, TurnTrace } from '../api';
 import { t } from '../i18n';
+import './trace-timeline.css';
 
 /** 65 → 1:05, 0 → 0:00: an axis label nobody has to think about. */
 const clock = (ms: number): string => {
@@ -41,7 +42,8 @@ export function TraceTimeline({ trace, selectedKey, hoverKey, onSelect }: {
   hoverKey: string | null;
   onSelect: (key: string | null) => void;
 }) {
-  const [tipIndex, setTipIndex] = useState<number | null>(null);
+  const [tip, setTip] = useState<{ index: number; below: boolean } | null>(null);
+  const plotRef = useRef<HTMLDivElement>(null);
 
   const bars = useMemo<Bar[]>(() => {
     const last = horizon(trace);
@@ -88,6 +90,7 @@ export function TraceTimeline({ trace, selectedKey, hoverKey, onSelect }: {
   for (let v = 0; v <= total + 500; v += step * 1000) ticks.push(v);
   const at = (ms: number) => `${Math.max(0, Math.min(100, ((ms - origin) / total) * 100))}%`;
   const selectable = selectedKey != null;
+  const scrollable = bars.length > 10;
   const canHover = typeof window !== 'undefined' && window.matchMedia?.('(hover: hover)').matches;
 
   const tipText = (bar: Bar): string[] => [
@@ -103,48 +106,56 @@ export function TraceTimeline({ trace, selectedKey, hoverKey, onSelect }: {
 
   return (
     <div className={`ov${selectable ? ' has-sel' : ''}`} role="img" aria-label={t('trace.timeline')}>
-      <div className="ov-plot">
-        {ticks.slice(1).map((v) => (
-          <span key={v} className="ov-grid" style={{ left: `${Math.min(100, (v / total) * 100)}%` }} aria-hidden="true" />
-        ))}
-        {bars.map((bar, i) => {
-          const selected = bar.key != null && bar.key === selectedKey;
-          const hovered = bar.key != null && bar.key === hoverKey;
-          return (
-            <div key={`${bar.kind}-${i}`} className="ov-row">
-              <button
-                type="button"
-                className={[
-                  'ov-bar',
-                  // 'seg', not 'segment': a permission chip class of the same name exists.
-                  bar.kind === 'segment' ? 'ov-seg' : 'tool',
-                  bar.failed ? 'fail' : '',
-                  bar.running ? 'live' : '',
-                  selected ? 'sel' : '',
-                  hovered ? 'hl' : '',
-                ].filter(Boolean).join(' ')}
-                style={{ left: at(bar.start), width: `${Math.max(0.6, ((bar.end - bar.start) / total) * 100)}%` }}
-                aria-label={`${bar.title} · ${clock(bar.start - origin)}`}
-                onClick={() => onSelect(selected ? null : bar.key)}
-                onPointerEnter={(e) => { if (canHover && e.pointerType === 'mouse') setTipIndex(i); }}
-                onPointerLeave={() => setTipIndex(null)}
-              >
-                {bar.kind === 'segment' && (
-                  <>
-                    <span className="ov-wait" style={{ width: bar.waitMs + bar.genMs > 0 ? `${(bar.waitMs / (bar.waitMs + bar.genMs)) * 100}%` : '0%' }} />
-                    <span className="ov-gen" />
-                  </>
+      <div ref={plotRef} className={`ov-plot${scrollable ? ' scrollable' : ''}`}>
+        <div className="ov-plot-inner">
+          {ticks.slice(1).map((v) => (
+            <span key={v} className="ov-grid" style={{ left: `${Math.min(100, (v / total) * 100)}%` }} aria-hidden="true" />
+          ))}
+          {bars.map((bar, i) => {
+            const selected = bar.key != null && bar.key === selectedKey;
+            const hovered = bar.key != null && bar.key === hoverKey;
+            return (
+              <div key={`${bar.kind}-${i}`} className="ov-row">
+                <button
+                  type="button"
+                  className={[
+                    'ov-bar',
+                    // 'seg', not 'segment': a permission chip class of the same name exists.
+                    bar.kind === 'segment' ? 'ov-seg' : 'tool',
+                    bar.failed ? 'fail' : '',
+                    bar.running ? 'live' : '',
+                    selected ? 'sel' : '',
+                    hovered ? 'hl' : '',
+                  ].filter(Boolean).join(' ')}
+                  style={{ left: at(bar.start), width: `${Math.max(0.6, ((bar.end - bar.start) / total) * 100)}%` }}
+                  aria-label={`${bar.title} · ${clock(bar.start - origin)}`}
+                  onClick={() => onSelect(selected ? null : bar.key)}
+                  onPointerEnter={(e) => {
+                    if (!canHover || e.pointerType !== 'mouse') return;
+                    const plotRect = plotRef.current?.getBoundingClientRect();
+                    const barRect = e.currentTarget.getBoundingClientRect();
+                    const below = Boolean(scrollable && plotRect && barRect.top - plotRect.top < 72);
+                    setTip({ index: i, below });
+                  }}
+                  onPointerLeave={() => setTip(null)}
+                >
+                  {bar.kind === 'segment' && (
+                    <>
+                      <span className="ov-wait" style={{ width: bar.waitMs + bar.genMs > 0 ? `${(bar.waitMs / (bar.waitMs + bar.genMs)) * 100}%` : '0%' }} />
+                      <span className="ov-gen" />
+                    </>
+                  )}
+                </button>
+                {tip?.index === i && (
+                  <div className={`ov-tip${tip.below ? ' below' : ''}`} style={{ left: center(bar) }} role="presentation">
+                    <strong>{bar.title}</strong>
+                    {tipText(bar).map((line) => <span key={line}>{line}</span>)}
+                  </div>
                 )}
-              </button>
-              {tipIndex === i && (
-                <div className="ov-tip" style={{ left: center(bar) }} role="presentation">
-                  <strong>{bar.title}</strong>
-                  {tipText(bar).map((line) => <span key={line}>{line}</span>)}
-                </div>
-              )}
-            </div>
-          );
-        })}
+              </div>
+            );
+          })}
+        </div>
       </div>
       <div className="ov-axis" aria-hidden="true">
         {ticks.map((v) => (

@@ -20,7 +20,12 @@ async function idle(daemon, threadId) {
   throw new Error(`thread ${threadId} never settled`);
 }
 
-test('the overview panel reads the thread from one top-bar button, and a change opens its diff', { timeout: 180000 }, async () => {
+/** Opens the desktop overview from the right-edge tool rail. */
+async function openRailOverview(page) {
+  await page.locator('.right-rail-overview').click();
+}
+
+test('the overview panel reads the thread from one right-rail button, and a change opens its diff', { timeout: 180000 }, async () => {
   const daemon = await startDaemon();
   const browser = await launchBrowser();
   try {
@@ -41,21 +46,21 @@ test('the overview panel reads the thread from one top-bar button, and a change 
     await openUi(page, daemon);
     await page.locator('.thread-row', { hasText: '概况面板' }).click();
 
-    // Files live in the more menu; only the overview and more stay in the desktop bar.
-    await page.locator('.topbar-overview').waitFor();
-    assert.equal(await page.locator('.topbar-actions button.icon-btn').count(), 2, 'two top-bar buttons');
-    assert.equal(await page.locator('.topbar-agents, .topbar-plan, .topbar-trace').count(), 0, 'no old buttons came back');
+    // Wide desktop top bar keeps only the more button; overview lives inside the right-edge rail.
+    assert.equal(await page.locator('.topbar-actions button.icon-btn').count(), 1, 'only more button in wide desktop top bar');
+    assert.equal(await page.locator('.topbar-overview, .topbar-agents, .topbar-plan, .topbar-trace').count(), 0, 'no standalone overview or old buttons in wide desktop bar');
 
-    // The panel starts closed by default (Alma-style clean canvas) with the slim right rail visible;
-    // clicking the overview button opens it beside the conversation, plan, changes, images and files in order.
+    // The panel starts closed by default (Alma-style clean canvas) with the slim right rail
+    // expanded directly beside the canvas, showing overview + quick tool buttons without a collapse toggle.
     assert.equal(await page.locator('.overview-panel.overview-dock').count(), 0, 'the overview starts closed by default');
-    assert.equal(await page.locator('.topbar-overview').getAttribute('aria-pressed'), 'false');
     await page.locator('.right-rail').waitFor();
-    await page.locator('.topbar-overview').click();
+    assert.equal(await page.locator('.right-rail-toggle').count(), 0, 'right rail has no collapse toggle');
+    assert.ok(await page.locator('.right-rail .right-rail-btn').count() >= 4, 'right rail shows overview and quick tools directly');
+    await page.locator('.right-rail-overview').click();
     const panel = page.locator('.overview-panel.overview-dock');
     await panel.waitFor();
+    await panel.locator('.thread-overview[data-ready="true"]').waitFor();
     assert.equal(await page.locator('.right-rail').count(), 0, 'the right rail steps aside while overview is open');
-    assert.equal(await page.locator('.topbar-overview').getAttribute('aria-pressed'), 'true');
     // The column's move lasts 0.3s; measure it at rest.
     await page.waitForTimeout(450);
     // It does not lie over the conversation: the column made room for it.
@@ -122,14 +127,13 @@ test('the overview panel reads the thread from one top-bar button, and a change 
     await page.keyboard.press('Escape');
 
     // The standing panel stays through the conversation, the input and Escape; only its own
-    // button above it puts it away, and the choice survives a reload.
+    // close button puts it away, and the choice survives a reload.
     await page.locator('.main > .scroller').click({ position: { x: 12, y: 160 } });
     await panel.waitFor();
     await page.locator('.composer textarea').click();
     await page.keyboard.press('Escape');
     await page.waitForTimeout(250);
     await panel.waitFor();
-    assert.equal(await page.locator('.topbar-overview').getAttribute('aria-pressed'), 'true');
 
     // A side panel takes the same edge: the overview steps aside while it is open, but the
     // person's switch is untouched — it comes back when the side panel closes.
@@ -141,26 +145,23 @@ test('the overview panel reads the thread from one top-bar button, and a change 
     await page.locator('.files-panel .files-head button[aria-label="关闭文件"]').click();
     await page.locator('.files-panel').waitFor({ state: 'detached' });
     await panel.waitFor();
-    assert.equal(await page.locator('.topbar-overview').getAttribute('aria-pressed'), 'true');
 
-    await page.locator('.topbar-overview').click();
+    await panel.locator('.overview-close').click();
     await panel.waitFor({ state: 'detached' });
-    assert.equal(await page.locator('.topbar-overview').getAttribute('aria-pressed'), 'false');
+    await page.locator('.right-rail').waitFor();
     assert.equal(await page.evaluate(() => localStorage.getItem('calli.overview.open')), '0');
 
     await page.reload();
     await page.locator('.thread-row', { hasText: '概况面板' }).click();
-    await page.locator('.topbar-overview').waitFor();
+    await page.locator('.right-rail').waitFor();
     await page.waitForTimeout(300);
     assert.equal(await page.locator('.overview-panel').count(), 0, 'a closed panel stays closed');
-    assert.equal(await page.locator('.topbar-overview').getAttribute('aria-pressed'), 'false');
 
-    await page.locator('.topbar-overview').click();
+    await openRailOverview(page);
     await page.locator('.overview-panel.overview-dock').waitFor();
     await page.reload();
     await page.locator('.thread-row', { hasText: '概况面板' }).click();
     await page.locator('.overview-panel.overview-dock').waitFor({ timeout: 15000 });
-    assert.equal(await page.locator('.topbar-overview').getAttribute('aria-pressed'), 'true');
 
     assert.deepEqual(errors, []);
     await context.close();
@@ -180,9 +181,9 @@ test('a full team and thirteen changes fold into the room the panel has, with no
     const page = await context.newPage();
     await page.goto(`${daemon.base}/`);
     await page.locator('.thread-row', { hasText: '上线前收尾' }).click();
-    // The badge counts only what asks for the person, even while the overview starts collapsed.
-    assert.equal((await page.locator('.topbar-overview .topbar-badge').innerText()).trim(), '1');
-    await page.locator('.topbar-overview').click();
+    // The badge counts only what asks for the person, directly on the right-rail overview button.
+    assert.equal((await page.locator('.right-rail-overview .right-rail-badge').innerText()).trim(), '1');
+    await page.locator('.right-rail-overview').click();
     const panel = page.locator('.overview-panel.overview-dock');
     await panel.waitFor();
     await panel.locator('.overview-member', { hasText: '深色核对' }).waitFor();
@@ -287,7 +288,7 @@ test('a team that lands after the panel joins it without a reopen, and the readi
     await page.route('**/api/threads/*/coordination*', async route => { await gate; await route.continue(); });
     await openUi(page, daemon);
     await page.locator('.thread-row', { hasText: '晚到的团队' }).click();
-    await page.locator('.topbar-overview').click();
+    await openRailOverview(page);
     const panel = page.locator('.overview-panel.overview-dock');
     await panel.waitFor();
     await panel.locator('[data-ready=true]').waitFor();

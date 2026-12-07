@@ -48,9 +48,9 @@ test('the header button opens a terminal that runs commands and survives closing
   const page = await ctx.newPage();
   try {
     await openThreadWithTerminalButton(page, '终端桌面');
-    // Open the standing overview card; opening the terminal must make it step aside instead of
-    // floating on top of the terminal, then bring it back on close.
-    await page.locator('.topbar-overview').click();
+    // Open the standing overview card from the right rail; opening the terminal must make it step
+    // aside instead of floating on top of the terminal, then bring it back on close.
+    await page.locator('.right-rail-overview').click();
     await page.locator('.overview-panel.overview-dock').waitFor();
     await openTerminalMenu(page);
     await page.locator('.term-panel').waitFor();
@@ -96,11 +96,10 @@ test('the header button opens a terminal that runs commands and survives closing
     await openTerminalMenu(page);
     await page.locator('.term-panel').waitFor();
     assert.equal(await page.locator('.overview-panel.overview-dock').count(), 0, 'standing overview steps aside again on reopen');
-    assert.equal(await page.locator('.topbar-overview').getAttribute('aria-pressed'), 'false', 'overview button reflects stepped-aside state while terminal is open');
-    // Clicking the overview button while a side panel is open closes the side panel and restores overview.
-    await page.locator('.topbar-overview').click();
+    // Closing the docked terminal brings the standing overview back immediately.
+    await page.getByLabel('关闭').click();
     await page.locator('.overview-panel.overview-dock').waitFor();
-    assert.equal(await page.locator('.term-panel').count(), 0, 'clicking overview closes the docked terminal');
+    assert.equal(await page.locator('.term-panel').count(), 0, 'closing terminal restores overview');
     await openTerminalMenu(page);
     await page.locator('.term-panel').waitFor();
     await termShows(page, 'e2e-ok');

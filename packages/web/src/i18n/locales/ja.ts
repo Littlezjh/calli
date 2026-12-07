@@ -2241,8 +2241,6 @@ export const ja: Messages = {
   'sidebar.sectionHint': 'スレッドを右クリックして「セクションへ移動」を選びます',
   'sidebar.noSections': 'セクションはまだありません。',
   'sidebar.projects': 'プロジェクト',
-  'sidebar.threadsTab': 'スレッド',
-  'sidebar.moreTab': 'その他',
   'sidebar.workspaces': 'ワークスペース',
   'sidebar.allWorkspaces': 'すべて',
   'sidebar.newInProject': (name: string) => `${name} に新しいスレッド`,

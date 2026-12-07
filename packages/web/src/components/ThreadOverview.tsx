@@ -8,7 +8,7 @@ import { PlanList, PlanRing, planProgress, type PlanItem } from './PlanPanel';
 import { Lightbox } from './Lightbox';
 import { compactTokens, speedLabel } from './SessionStats';
 import { useOverviewReading } from '../overview-reading';
-import { AgentMark, IconAgents, IconBack, IconChevron, IconChevronRight, IconEdit, IconFile, IconImage, IconPreview, IconRefresh, IconSearch } from './icons';
+import { AgentMark, IconAgents, IconBack, IconChevron, IconChevronRight, IconClose, IconEdit, IconFile, IconImage, IconPreview, IconRefresh, IconSearch } from './icons';
 
 /** The parts of the overview, in the order they are shown. */
 export type Section = 'agents' | 'plan' | 'changes' | 'images' | 'files';
@@ -216,6 +216,7 @@ export function ThreadOverview(props: OverviewProps) {
     <div className="overview-readings"><button type="button" className="overview-readings-link" title={t('trace.openTrace')} onClick={detail ? onOpenTrace : action(() => onOpenTrace())}>{readings(stats)}</button><span className={`overview-status${failed || (!sections.includes('agents') && attention) ? ' failed' : ''}`} role="status">{status}</span></div>
     <button type="button" className="icon-btn overview-refresh" aria-label={t(failed ? 'common.retry' : 'overview.refresh')} aria-busy={loading} aria-disabled={loading} onClick={() => { if (!loading) { if (!outputs) { setLimit(3); setLayout(null); } void reading.refresh(); } }}><IconRefresh size={14} /></button>
     <button type="button" className="overview-trace" onClick={detail ? onOpenTrace : viewAll('all')}>{t(detail ? 'overview.trace' : 'overview.viewAll')}<IconChevronRight size={12} /></button>
+    {persistent && !detail && <button type="button" className="icon-btn overview-close" aria-label={t('common.close')} title={t('common.close')} onClick={onClose}><IconClose size={14} /></button>}
   </div>;
   if (detail) return <div ref={root} className="overview-details-page" role="region" aria-label={t(detail === 'all' ? 'overview.label' : `overview.${detail}`)}
     onKeyDown={event => { if (event.key === 'Escape' && !(event.target instanceof Element && event.target.closest('[role="dialog"]'))) { event.stopPropagation(); onClose(); } }}>

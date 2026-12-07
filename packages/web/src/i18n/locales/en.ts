@@ -2245,8 +2245,6 @@ export const en: Messages = {
   'sidebar.sectionHint': 'Right-click a thread and choose "Move to section"',
   'sidebar.noSections': 'No sections yet.',
   'sidebar.projects': 'Projects',
-  'sidebar.threadsTab': 'Threads',
-  'sidebar.moreTab': 'More',
   'sidebar.workspaces': 'Workspaces',
   'sidebar.allWorkspaces': 'All',
   'sidebar.newInProject': (name: string) => `New thread in ${name}`,

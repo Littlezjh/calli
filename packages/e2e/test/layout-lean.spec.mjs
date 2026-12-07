@@ -36,10 +36,10 @@ test('a running conversation leans toward the middle of a wide screen; a new thr
       assert.ok(Math.abs((await box(page, '.composer-box')).center - areaCenter) <= 1, 'the new thread page stays centred');
       if (shots) await page.screenshot({ path: join(shots, `lean-new-${colorScheme}.png`) });
 
-      // A conversation: open the standing overview explicitly to measure the lean with it in place.
+      // A conversation: open the standing overview from the right rail to measure the lean with it in place.
       await page.locator('.thread-item', { hasText: '居中对比' }).click();
       await page.locator('.thread').waitFor();
-      await page.locator('.topbar-overview').click();
+      await page.locator('.right-rail-overview').click();
       const openDock = page.locator('.overview-panel.overview-dock');
       await openDock.waitFor();
       await page.waitForTimeout(450);
@@ -70,7 +70,7 @@ test('a running conversation leans toward the middle of a wide screen; a new thr
       await page.waitForTimeout(400);
 
       // Put the panel away and the same lean holds.
-      await page.locator('.topbar-overview').click();
+      await openDock.locator('.overview-close').click();
       await openDock.waitFor({ state: 'detached' });
       await page.waitForTimeout(450);
       // A finished turn's work is folded to one line, and commands in a row to one more.
@@ -128,7 +128,7 @@ test('a running conversation leans toward the middle of a wide screen; a new thr
     await openUi(narrow, daemon);
     await narrow.locator('.thread-item', { hasText: '居中对比' }).click();
     await narrow.locator('.thread').waitFor();
-    await narrow.locator('.topbar-overview').click();
+    await narrow.locator('.right-rail-overview').click();
     await narrow.locator('.overview-panel.overview-dock').waitFor();
     await narrow.getByRole('button', { name: '隐藏侧边栏' }).first().click();
     await narrow.waitForTimeout(500);

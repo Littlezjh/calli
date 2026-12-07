@@ -2243,8 +2243,6 @@ export const zh = {
   'sidebar.sectionHint': '右键线程，选"移到分区"',
   'sidebar.noSections': '还没有分区。',
   'sidebar.projects': '项目',
-  'sidebar.threadsTab': '线程',
-  'sidebar.moreTab': '更多',
   'sidebar.workspaces': '工作区',
   'sidebar.allWorkspaces': '全部',
   'sidebar.newInProject': (name: string) => `在 ${name} 新建线程`,

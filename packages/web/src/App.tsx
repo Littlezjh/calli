@@ -3043,39 +3043,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
           {onDesk && !selected && <div className="topbar-desk" ref={setDeskSlot} />}
           {selected && (
             <div className="topbar-actions">
-              {/* The thread at a glance: one panel for the team, the plan, the changes, the pictures
-                  and the files. The badge is only ever what needs the person. */}
-              {api && hostUp && (overviewDock ? (
-                <button
-                  type="button"
-                  className={`icon-btn topbar-overview${overviewShown ? ' on' : ''}${teamNeeds ? ' attention' : ''}`}
-                  aria-label={t('overview.label')}
-                  aria-pressed={overviewShown}
-                  aria-busy={overviewLoading}
-                  title={teamNeeds ? t('overview.needsYou', teamNeeds) : t('overview.label')}
-                  onClick={() => {
-                    if (desktop === 'open' || sideOpen) {
-                      if (desktop === 'open') setDesktop('minimized');
-                      setFiles(null);
-                      setTraceOpen(false);
-                      setGitOpen(false);
-                      setAgentsOpen(false);
-                      setOverviewDetail(null);
-                      setPreview(null);
-                      setDiffFile(null);
-                      setPicture(null);
-                      setTermOpen(false);
-                      setTerminalTarget(null);
-                      setOverviewOpen(true);
-                    } else {
-                      setOverviewOpen(!overviewOpen);
-                    }
-                  }}
-                >
-                  <IconOverview />
-                  {teamNeeds > 0 && <span className="topbar-badge">{teamNeeds}</span>}
-                </button>
-              ) : (
+              {/* On narrow screens and phones the overview opens from the top bar; on wide desktop
+                  screens it lives inside the right-edge tool rail alongside folder/terminal/Git. */}
+              {api && hostUp && !overviewDock && (
                 <Popover
                   key={`${hostId ?? ''}:${selected.id}`}
                   label={t('overview.label')}
@@ -3092,7 +3062,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
                 >
                   {(close) => overviewBody(close, false)}
                 </Popover>
-              ))}
+              )}
               {/* A phone keeps its plan button: it has no margin card, and the lead's list of what
                   leaves the bar was the desktop's. The overview has the plan too, one tap away. */}
               {compact && topPlan && !onPage && <PlanButton item={topPlan} />}
@@ -3588,7 +3558,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
       </main>
 
       {overviewShown && <div className="pop-panel overview-panel overview-dock" role="menu" aria-label={t('overview.label')}>{overviewBody(closeOverview, true)}</div>}
-      {!compact && selected && api && hostUp && !onPage && !sideOpen && desktop !== 'open' && !overviewShown && !activeOverviewDetail && !isOptimisticThreadId(selected.id) && <RightRail onFiles={() => { setAgentsOpen(false); setTraceOpen(false); setFilesThreadId(selected.id); setFiles({ path: null, seq: ++filesSeq.current }); }} onTerminal={() => (demo ? askToConnect() : openTerminal())} onGit={!demo ? () => { setFiles(null); setTraceOpen(false); setAgentsOpen(false); setGitOpen(true); } : undefined} onTrace={() => { setAgentsOpen(false); setFiles(null); setTraceOpen(true); }} onDesktop={hasDesktop ? () => openDesktop() : undefined} />}
+      {overviewDock && selected && api && hostUp && !sideOpen && desktop !== 'open' && (!overviewShown || overviewLoading) && !activeOverviewDetail && !isOptimisticThreadId(selected.id) && <RightRail onOverview={() => setOverviewOpen(true)} overviewBusy={overviewLoading} overviewNeeds={teamNeeds} onFiles={() => { setAgentsOpen(false); setTraceOpen(false); setFilesThreadId(selected.id); setFiles({ path: null, seq: ++filesSeq.current }); }} onTerminal={() => (demo ? askToConnect() : openTerminal())} onGit={!demo ? () => { setFiles(null); setTraceOpen(false); setAgentsOpen(false); setGitOpen(true); } : undefined} onTrace={() => { setAgentsOpen(false); setFiles(null); setTraceOpen(true); }} onDesktop={hasDesktop ? () => openDesktop() : undefined} />}
 
       {agentsOpen && coordination && <AgentPanel key={`${coordination.rootId}:${agentsStart ?? ''}`} start={agentsStart} api={api} memberApi={(id) => new Api(token ?? '', '', id)} team={coordination} agents={agents} memberModel={(thread, part) => {
         const a = agents.find((v) => v.id === thread.agent);

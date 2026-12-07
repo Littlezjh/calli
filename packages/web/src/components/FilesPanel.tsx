@@ -899,6 +899,7 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
     );
   }
 
+  const showTree = treeOpen || (shown === null && !editing);
   return (
     <aside className={`files-panel${article ? ' article' : ''}`} style={{ width }} aria-label={t('files.files')}>
       <div className="files-resize" onPointerDown={startResize} role="separator" aria-orientation="vertical" aria-label={t('common.resize')} />
@@ -962,28 +963,30 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
         </nav>
         <div className="files-actions">
           {fileActions}
-          <button
-            type="button"
-            className={`icon-btn${treeOpen ? ' on' : ''}`}
-            aria-pressed={treeOpen}
-            aria-label={t('files.tree')}
-            title={t('files.tree')}
-            onClick={() => {
-              setTreeOpen(!treeOpen);
-              remember(TREE_KEY, !treeOpen);
-            }}
-          >
-            <IconSidebar size={16} />
-          </button>
+          {(shown !== null || editing) && (
+            <button
+              type="button"
+              className={`icon-btn${treeOpen ? ' on' : ''}`}
+              aria-pressed={treeOpen}
+              aria-label={t('files.tree')}
+              title={t('files.tree')}
+              onClick={() => {
+                setTreeOpen(!treeOpen);
+                remember(TREE_KEY, !treeOpen);
+              }}
+            >
+              <IconSidebar size={16} />
+            </button>
+          )}
           <button type="button" className="icon-btn" aria-label={t('files.close')} title={t('common.close')} onClick={onClose}>
             <IconClose size={16} />
           </button>
         </div>
       </div>
       {/* Nothing open: the folder is the content, not a dead pane beside an empty viewer. */}
-      <div className={`files-body${shown === null && !editing && treeOpen ? ' only-tree' : ''}`}>
-        {!(shown === null && !editing && treeOpen) && viewer}
-        {treeOpen && (
+      <div className={`files-body${shown === null && !editing && showTree ? ' only-tree' : ''}`}>
+        {!(shown === null && !editing && showTree) && viewer}
+        {showTree && (
           <div className="files-tree">
             <div className="files-toolbar">
               {rootsMenu}
