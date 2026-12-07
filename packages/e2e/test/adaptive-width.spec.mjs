@@ -159,7 +159,7 @@ test('collapsing the right panel widens desktop reading measure while preserving
           assert.ok(Math.abs(afterCloseTop - beforeTop) <= 3, `${vp.id}-${colorScheme}: closing overview jumped reading anchor (${beforeTop} -> ${afterCloseTop})`);
 
           // 3. Also verify expanded .row.work work-note anchor stays locked across opening & closing Files side panel.
-          if (vp.id === '1920' && colorScheme === 'light') {
+          if (vp.id === '1920') {
             await page.locator('.work-toggle').first().click();
             const workNote = page.locator('.row.work .work-note p', { hasText: 'WORK-ANCHOR-2' }).first();
             await workNote.waitFor();
@@ -179,6 +179,12 @@ test('collapsing the right panel widens desktop reading measure while preserving
             const filesPanel = page.locator('.files-panel');
             await filesPanel.waitFor();
             await page.waitForTimeout(300);
+            const filesRadii = await filesPanel.evaluate((el) => {
+              const s = getComputedStyle(el);
+              return { tl: s.borderTopLeftRadius, bl: s.borderBottomLeftRadius };
+            });
+            assert.deepEqual(filesRadii, { tl: '0px', bl: '0px' }, 'flush desktop files panel keeps straight top/bottom left edges');
+            if (shots) await page.screenshot({ path: join(shots, `adaptive-files-${vp.id}-${colorScheme}.png`) });
             const withFilesThread = await rect(page, '.thread');
             assert.ok(withFilesThread.width <= 782, `files panel narrows column to <= 780px, got ${withFilesThread.width}`);
             const workAfterOpen = await workNote.evaluate((el) => el.getBoundingClientRect().top);

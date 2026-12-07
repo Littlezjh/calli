@@ -142,3 +142,13 @@ test('adaptive content-width rules stay desktop-only and do not alter article wr
   assert.match(css, /@media\s*\(min-width:\s*900px\)/);
   assert.doesNotMatch(css, /\.files-markdown\.article/);
 });
+
+test('flush desktop right-hand side panels use straight edges without orphaned left-only corners', () => {
+  const styles = readFileSync(join(import.meta.dirname, '..', 'src', 'styles.css'), 'utf8');
+  for (const selector of ['.files-panel', '.agent-panel', '.chat-drawer.side', '.trace-side', '.git-panel']) {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const match = styles.match(new RegExp(`^${escaped}\\s*\\{[^}]*\\}`, 'm'));
+    assert.ok(match, `expected rule for ${selector}`);
+    assert.doesNotMatch(match[0], /border-radius:/, `${selector} should be straight-edged without left-only rounded corners`);
+  }
+});

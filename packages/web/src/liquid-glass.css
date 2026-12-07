@@ -234,7 +234,7 @@
     background: linear-gradient(to bottom, color-mix(in srgb, var(--bg) 78%, transparent) 0%, transparent 100%);
   }
 
-  /* Option E flush right-hand panels start at top: 0 with left-only rounded corners; match their
+  /* Flush right-hand split columns start at top: 0 with straight divider edges; match their
      headers to the 58px desktop topbar so controls across left and right columns share one line. */
   .app:not(.in-titlebar) .files-panel:not(.phone) .files-head,
   .app:not(.in-titlebar) .git-panel:not(.phone) .git-head,
