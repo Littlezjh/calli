@@ -1,10 +1,10 @@
 import { attachedReferences, recoverNoteReferences, replaceAutomaticReference, sameReferencedMessage, referencePreview, mergeReferences, withReferences, type ContextReference, type ReferenceAction } from '../context-references';
 import { parseReferenceDraft } from '../reference-drafts';
 import { ReferenceChips, ReferencePicker, type ReferenceSource } from './ContextReferences';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type CSSProperties, type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react';
 import { flushSync } from 'react-dom';
 import { ApiError, MAX_QUEUED, type AgentMention, type ModelQueue, type OutgoingImage, type QueuedMessage, type SlashCommand } from '../api';
-import { commandDraft, searchCommands, slashQuery, type HubAction, type MenuRow } from '../commands';
+import { commandArgHint, commandDraft, searchCommands, slashQuery, type HubAction, type MenuRow } from '../commands';
 import { useIsNarrow, useIsTouch } from '../hooks';
 import { DRAFTS_KEY, hasDraftContent, readDrafts, storedDraftKeys, writeDraft, type Sending } from '../drafts';
 import { isOptimisticThreadId } from '../optimistic';
@@ -1037,6 +1037,19 @@ export function Composer({
     };
   }, []);
   const collapsed = !voiceControls && narrow && !header && !hasContent && queued.length === 0 && !modelQueue && preparing === 0 && !focused;
+
+  // The picked command's arguments, greyed after the text in the box's own font and padding.
+  const argHint = commandArgHint(text, commands);
+  const [ghostStyle, setGhostStyle] = useState<CSSProperties | null>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!argHint || !el) { setGhostStyle(null); return; }
+    const s = getComputedStyle(el);
+    setGhostStyle({
+      top: el.offsetTop, left: el.offsetLeft, width: el.offsetWidth,
+      padding: s.padding, font: s.font, letterSpacing: s.letterSpacing, lineHeight: s.lineHeight,
+    });
+  }, [argHint, collapsed]);
   // Fallback auto-resize for browsers without CSS `field-sizing: content` (older iOS Safari, Firefox).
   useLayoutEffect(() => {
     if (SUPPORTS_FIELD_SIZING) return;
@@ -1641,6 +1654,9 @@ export function Composer({
             aria-expanded={menuOpen || mentionOpen}
             aria-autocomplete="list"
           />
+          {argHint && ghostStyle && <div className="composer-ghost" aria-hidden="true" style={ghostStyle}>
+            <span className="composer-ghost-typed">{text}</span>{text.endsWith(' ') ? '' : ' '}{argHint}
+          </div>}
 
           {/* One line per agent brought in: what is written there is for that one alone. */}
           {mentions.length > 0 && (

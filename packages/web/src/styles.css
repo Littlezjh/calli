@@ -2453,6 +2453,18 @@ html.list-open body {
   color: var(--faint);
 }
 
+/* A picked command's arguments, greyed after what is typed until the first one is. */
+.composer-ghost {
+  position: absolute;
+  box-sizing: border-box;
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--faint);
+  pointer-events: none;
+}
+.composer-ghost-typed { visibility: hidden; }
+
 /* The passage about to be quoted into the next message. */
 /* Notes waiting in the box: numbered passages, each with its optional comment. */
 .notes {

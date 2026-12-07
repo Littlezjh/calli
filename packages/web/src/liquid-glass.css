@@ -351,7 +351,7 @@
     backdrop-filter: var(--lg-composer-filter);
   }
 
-  .app:not(.in-titlebar) .chat-home > .agent-panel > .composer .composer-box > :not(.composer-sheen):not(.coord-mention-menu) {
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .composer .composer-box > :not(.composer-sheen):not(.coord-mention-menu):not(.composer-ghost) {
     position: relative;
     z-index: 1;
   }
@@ -503,7 +503,7 @@
 }
 
 /* Pointer-tracking liquid specular highlight sits strictly BEHIND text and controls so it never hazes typed letters. */
-.glass-chat > :is(.composer-slot, .chat-composer) .composer-box > :not(.composer-sheen):not(.coord-mention-menu) {
+.glass-chat > :is(.composer-slot, .chat-composer) .composer-box > :not(.composer-sheen):not(.coord-mention-menu):not(.composer-ghost) {
   position: relative;
   z-index: 1;
 }
