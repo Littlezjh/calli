@@ -50,7 +50,7 @@ test('the overview panel reads the thread from one right-rail button, and a chan
     assert.equal(await page.locator('.topbar-actions button.icon-btn').count(), 1, 'only more button in wide desktop top bar');
     assert.equal(await page.locator('.topbar-overview, .topbar-agents, .topbar-plan, .topbar-trace').count(), 0, 'no standalone overview or old buttons in wide desktop bar');
 
-    // The panel starts closed by default (Alma-style clean canvas) with the slim right rail
+    // The panel starts closed by default to keep the canvas clean, with the slim right rail
     // expanded directly beside the canvas, showing overview + quick tool buttons without a collapse toggle.
     assert.equal(await page.locator('.overview-panel.overview-dock').count(), 0, 'the overview starts closed by default');
     await page.locator('.right-rail').waitFor();

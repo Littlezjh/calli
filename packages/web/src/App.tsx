@@ -1744,7 +1744,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
   const filesSeq = useRef(0);
   useEffect(() => { setFiles(null); setFilesThreadId(null); setFilesDraftKey(null); setTraceOpen(false); }, [selectedId, onDesk]);
 
-  // The overview: closed by default (Alma-style clean canvas), opening beside the conversation
+  // The overview: closed by default to keep the reading canvas clean, opening beside the conversation
   // on wide screens or as a popover on narrower ones, with the user's choice remembered here.
   const overviewDock = useMinWidth(OVERVIEW_DOCK_MIN_WIDTH) && !onPage;
   const [overviewOpen, setOverviewOpen] = useStoredFlag(OVERVIEW_OPEN_KEY, false);

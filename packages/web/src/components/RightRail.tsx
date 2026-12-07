@@ -13,7 +13,7 @@ interface Props {
 }
 
 /**
- * Slim Alma-style vertical tool rail along the desktop right edge: keeps thread overview,
+ * Slim vertical tool rail along the desktop right edge: keeps thread overview,
  * folder browser, terminal, Git, trace and remote desktop together in one always-ready rail.
  */
 export function RightRail({ onOverview, overviewBusy, overviewNeeds = 0, onFiles, onTerminal, onGit, onTrace, onDesktop }: Props) {

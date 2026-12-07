@@ -67,3 +67,28 @@ test('components use the app\'s own controls, not the browser\'s', () => {
   }
   assert.deepEqual(found, []);
 });
+
+test('web source files do not embed external product reference names like alma', () => {
+  const hits: string[] = [];
+  const walk = (dir: string, rel = '') => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const nextRel = rel ? `${rel}/${entry.name}` : entry.name;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, nextRel);
+        continue;
+      }
+      if (/\balma\b|alma[-_]/i.test(nextRel)) {
+        hits.push(`filename: ${nextRel}`);
+      }
+      if (/\.(ts|tsx|css|html|js|mjs)$/.test(entry.name)) {
+        const text = readFileSync(full, 'utf8');
+        if (/\balma\b|alma[-_]/i.test(text)) {
+          hits.push(`content: ${nextRel}`);
+        }
+      }
+    }
+  };
+  walk(src);
+  assert.deepEqual(hits, []);
+});

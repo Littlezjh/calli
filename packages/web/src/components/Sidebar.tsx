@@ -359,7 +359,7 @@ export function Sidebar({
   // machine's own list (the merged view) shows threads only.
   const [workspace, setWorkspace] = useState<string | null>(null);
   const withExternal = merged ? threads : withExternalSessions(threads, external);
-  // Extract distinct project workspaces for Alma-style single-row quick filtering.
+  // Extract distinct project workspaces for single-row quick filtering.
   const workspaces = (() => {
     const map = new Map<string, { key: string; name: string; attention: boolean; updatedAt: string }>();
     for (const thread of withExternal) {

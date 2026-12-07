@@ -1,5 +1,5 @@
 /*
- * Alma-inspired Precision Chrome (Direction A):
+ * Flat Desktop Chrome & Lightweight Mobile Surfaces:
  * - Desktop (>= 900px): full-bleed pure canvas, flat hairline chrome, no floating glass pills or
  *   heavy cast shadows, quiet sidebar hierarchy, and unobtrusive hover-revealed message actions.
  * - Mobile (< 900px): pure white / unified dark canvas with restrained lightweight iOS glass pills
@@ -79,7 +79,7 @@
   border-radius: 15px;
 }
 
-/* Framed Alma-style Markdown tables: full width, subtle outer hairline, tinted header, horizontal scroll when wide. */
+/* Framed Markdown tables: full width, subtle outer hairline, tinted header, horizontal scroll when wide. */
 .markdown .md-table-wrap {
   margin: 0 0 1em;
   overflow-x: auto;
@@ -94,7 +94,7 @@
   max-width: none;
   margin: 0;
   border-collapse: collapse;
-  font-size: 13.5px;
+  font-size: 14px;
 }
 
 .main.lean .thread .markdown .md-table-wrap,
@@ -111,7 +111,7 @@
   padding: 9px 14px;
   background: var(--surface-2);
   border-bottom: 1px solid var(--border);
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 600;
   color: var(--text);
   white-space: nowrap;
@@ -156,13 +156,13 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 24px;
-  padding: 0 8px;
+  height: 26px;
+  padding: 0 9px;
   border: 0;
   border-radius: 999px;
   background: transparent;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 450;
   white-space: nowrap;
   transition: background 0.12s, color 0.12s;
@@ -296,7 +296,7 @@
   gap: 6px;
   border-radius: 7px;
   color: var(--muted);
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 450;
 }
 
@@ -333,7 +333,7 @@
   border-radius: 18px;
 }
 
-/* ---------- Desktop (>= 900px): flat hairline Alma chrome ---------- */
+/* ---------- Desktop (>= 900px): flat hairline chrome ---------- */
 
 @media (min-width: 900px) {
   /* Sleek sidebar brand & quiet ghost header controls. */
@@ -342,21 +342,21 @@
   }
 
   .sidebar-top {
-    min-height: 38px;
+    min-height: 40px;
     padding: 0 10px 4px 12px;
     gap: 6px;
   }
 
   .brand {
-    font-size: 13.5px;
+    font-size: 15px;
     font-weight: 600;
     letter-spacing: -0.01em;
-    gap: 6px;
+    gap: 7px;
   }
 
   .brand-icon {
-    width: 19px;
-    height: 19px;
+    width: 20px;
+    height: 20px;
   }
 
   .sidebar-top-actions {
@@ -438,11 +438,11 @@
   }
 
   .side-link {
-    min-height: 29px;
+    min-height: 31px;
     padding: 0 8px;
     gap: 8px;
     border-radius: 7px;
-    font-size: 13px;
+    font-size: 14px;
     color: var(--muted);
   }
 
@@ -460,9 +460,9 @@
   }
 
   .side-nav-row > .side-more {
-    width: 29px;
-    min-height: 29px;
-    height: 29px;
+    width: 31px;
+    min-height: 31px;
+    height: 31px;
     padding: 0;
     border-radius: 7px;
   }
@@ -471,10 +471,10 @@
     padding: 2px 8px calc(68px + var(--safe-bottom));
   }
 
-  /* Tight Alma-grade sidebar typography & hierarchy. */
+  /* Quiet desktop sidebar typography & hierarchy matching the base 15px reading scale. */
   .group-label {
     margin: 10px 8px 3px;
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 500;
     color: var(--faint);
   }
@@ -491,14 +491,14 @@
   .group-head {
     min-height: 22px;
     padding: 0 8px;
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 500;
     color: var(--faint);
   }
 
   .group-empty {
     margin: 2px 8px 6px;
-    font-size: 11.5px;
+    font-size: 12px;
   }
 
   .thread-row {
@@ -506,20 +506,20 @@
   }
 
   .thread-item {
-    min-height: 30px;
+    min-height: 32px;
     padding: 3px 8px;
     gap: 6px;
     border-radius: 8px;
   }
 
   .thread-title {
-    font-size: 13px;
+    font-size: 14px;
     line-height: 1.35;
     letter-spacing: -0.005em;
   }
 
   .thread-note {
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 500;
   }
 
@@ -536,14 +536,14 @@
   }
 
   .handover-member {
-    min-height: 28px;
+    min-height: 30px;
     padding: 3px 7px;
     border-radius: 7px;
-    font-size: 12.5px;
+    font-size: 13.5px;
   }
 
   .handover-member-time {
-    font-size: 11px;
+    font-size: 12px;
   }
 
   /* Quiet hairline floating controls at bottom of desktop sidebar (preserves geometry & isolation). */
@@ -553,17 +553,17 @@
 
   .sidebar-float .done-fold-pill,
   .sidebar-float .round-btn {
-    height: 30px;
+    height: 32px;
     border: 1px solid var(--border);
     background: var(--surface);
     box-shadow: none;
-    font-size: 12px;
+    font-size: 13px;
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
 
   .sidebar-float .round-btn {
-    width: 30px;
+    width: 32px;
   }
 
   .sidebar-float .done-fold-pill:hover,
@@ -572,43 +572,41 @@
     border-color: var(--border-strong);
   }
 
-  /* Desktop topbar & prose typography precision (Alma 13.5px header, 14px prose, 12.5px work trace). */
+  /* Desktop topbar & prose typography (keeps base 15px prose readable on wide columns). */
   .topbar-heading {
     gap: 6px;
   }
 
   .topbar-title {
-    font-size: 13.5px;
+    font-size: 14.5px;
     font-weight: 600;
     letter-spacing: -0.01em;
   }
 
   .main .thread {
-    font-size: 14px;
     line-height: 1.65;
   }
 
   .main .bubble {
-    padding: 8px 13px;
+    padding: 8px 14px;
     border-radius: 14px;
-    font-size: 14px;
     line-height: 1.55;
   }
 
   .work-toggle {
-    min-height: 24px;
-    font-size: 12.5px;
+    min-height: 26px;
+    font-size: 13.5px;
   }
 
   .thinking-toggle {
-    min-height: 24px;
-    font-size: 12.5px;
+    min-height: 26px;
+    font-size: 13.5px;
   }
 
   .step-head {
-    min-height: 26px;
+    min-height: 28px;
     gap: 7px;
-    font-size: 12.5px;
+    font-size: 13.5px;
   }
 
   .demo-bar {
@@ -616,14 +614,14 @@
     border-radius: 10px;
     background: var(--surface-2);
     box-shadow: none;
-    font-size: 12.5px;
+    font-size: 13.5px;
   }
 
   .demo-bar .demo-bar-btn {
     min-height: 26px;
     padding: 0 11px;
     border-radius: 7px;
-    font-size: 12px;
+    font-size: 13px;
   }
 
   /* Flat opaque desktop topbar: scrolled prose clips cleanly below it without glass pill clutter. */
@@ -700,7 +698,7 @@
     backdrop-filter: none;
   }
 
-  /* Flat precision desktop composer: 14px corners, 1px crisp border, compact Alma controls. */
+  /* Flat precision desktop composer: 14px corners, 1px crisp border, balanced controls. */
   .glass-chat > :is(.composer-slot, .chat-composer) .composer-box,
   .app:not(.in-titlebar) .chat-home > .agent-panel > .composer .composer-box {
     border: 1px solid var(--border-strong);
@@ -713,9 +711,9 @@
 
   .glass-chat > :is(.composer-slot, .chat-composer) .composer-box textarea,
   .app:not(.in-titlebar) .chat-home > .agent-panel > .composer .composer-box textarea {
-    min-height: 44px;
+    min-height: 46px;
     padding: 11px 14px 4px;
-    font-size: 14px;
+    font-size: 15px;
     line-height: 1.5;
   }
 
@@ -724,13 +722,13 @@
     padding: 3px 8px;
     border-radius: 13px 13px 0 0;
     background: var(--surface-2);
-    font-size: 12.5px;
+    font-size: 13px;
   }
 
   .glass-chat > :is(.composer-slot, .chat-composer) .composer-box .context-btn {
     min-height: 26px;
     padding: 0 7px;
-    font-size: 12.5px;
+    font-size: 13px;
   }
 
   .glass-chat > :is(.composer-slot, .chat-composer) .composer-bar,
@@ -749,7 +747,7 @@
 
   .glass-chat > :is(.composer-slot, .chat-composer) .composer-bar .model-control-trigger {
     height: 28px;
-    font-size: 12.5px;
+    font-size: 13px;
     border-radius: 8px;
   }
 
@@ -758,7 +756,7 @@
     display: none;
   }
 
-  /* Precision inline-style approval & question cards matching Alma's compact confirmation card. */
+  /* Compact inline-style approval & question cards. */
   .action-sheet-card,
   .approval-sheet .action-sheet-card {
     padding: 14px 16px 12px;
@@ -772,7 +770,7 @@
 
   .sheet-title {
     margin: 2px 0 6px;
-    font-size: 14.5px;
+    font-size: 15px;
     font-weight: 600;
   }
 
@@ -781,7 +779,7 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-sm);
     background: var(--surface-2);
-    font-size: 12.5px;
+    font-size: 13px;
     line-height: 1.5;
   }
 
@@ -790,12 +788,12 @@
   }
 
   .sheet-option-name {
-    font-size: 13.5px;
+    font-size: 14.5px;
     font-weight: 500;
   }
 
   .sheet-option-desc {
-    font-size: 12px;
+    font-size: 13px;
   }
 
   .sheet-approval-footer {
@@ -808,7 +806,7 @@
     height: 32px;
     padding: 0 14px;
     border-radius: 8px;
-    font-size: 13px;
+    font-size: 13.5px;
   }
 
   /* Align overview dock cleanly now that the 8px outer desktop frame is gone. */
@@ -817,7 +815,7 @@
     right: 16px;
   }
 
-  /* Alma-style slim right-edge vertical tool rail (only when wide enough not to crowd prose). */
+  /* Slim right-edge vertical tool rail (only when wide enough not to crowd prose). */
   .right-rail {
     position: fixed;
     top: calc(var(--titlebar-row, 52px) + 8px);

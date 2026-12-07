@@ -124,7 +124,7 @@
   color-scheme: light;
 }
 
-/* On phones, the pure palette paints both list and chat pure white (Alma iOS clarity). */
+/* On phones, the pure palette paints both list and chat pure white. */
 @media (max-width: 899.98px) {
   :root,
   [data-palette='pure'] {
