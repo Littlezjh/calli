@@ -84,7 +84,7 @@ test('a running conversation leans toward the middle of a wide screen; a new thr
       assert.equal(column.center, areaCenter - 90, 'the column leans toward the middle');
       assert.ok(column.left <= leanLeft + 1, `the column sits right of its lean (${column.left} > ${leanLeft})`);
       assert.ok(openColumn.center <= column.center + 1, `the overview pushes the column back to the middle (${openColumn.center} > ${column.center})`);
-      assert.ok(column.right - column.left > openColumn.right - openColumn.left, 'closing the overview widens the reading column');
+      assert.ok(column.right - column.left >= 955 && openColumn.right - openColumn.left >= 955, 'a wide screen keeps the 960px measure with and without the floating overview');
       assert.ok(Math.abs(composer.center - column.center) <= 1, 'the composer moves with the column');
       assert.equal((await box(page, '.topbar')).right, main.right, 'the top bar reaches the conversation area edge');
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);

@@ -79,7 +79,11 @@ test('collapsing the right panel widens desktop reading measure while preserving
     const shots = process.env.CALLI_E2E_SHOTS_DIR;
     if (shots) mkdirSync(shots, { recursive: true });
 
-    for (const vp of [{ id: '1920', width: 1920, height: 1000, minWide: 955, maxWide: 965 }, { id: '1440', width: 1440, height: 900, minWide: 920, maxWide: 960 }]) {
+    for (const vp of [
+      { id: '1920', width: 1920, height: 1000, minWide: 955, maxWide: 965, minOpen: 955, maxOpen: 965 },
+      { id: '1680', width: 1680, height: 960, minWide: 955, maxWide: 965, minOpen: 900, maxOpen: 965 },
+      { id: '1440', width: 1440, height: 900, minWide: 920, maxWide: 960, minOpen: 660, maxOpen: 782 },
+    ]) {
       for (const colorScheme of ['light', 'dark']) {
         const context = await browser.newContext({ viewport: { width: vp.width, height: vp.height }, colorScheme });
         await context.addInitScript((mode) => localStorage.setItem('calli.appearance', JSON.stringify({ mode, palette: 'pure' })), colorScheme);
@@ -130,17 +134,20 @@ test('collapsing the right panel widens desktop reading measure while preserving
           await dock.waitFor();
           await page.waitForTimeout(450);
 
-          const narrowThread = await rect(page, '.thread');
+          const openThread = await rect(page, '.thread');
+          const openComposer = await rect(page, '.composer-box');
           const dockBox = await rect(page, '.overview-panel.overview-dock');
-          if (vp.width >= 1600) {
-            assert.ok(Math.abs(narrowThread.width - 780) <= 2, `${vp.id}-${colorScheme}: overview restores 780px measure, got ${narrowThread.width}`);
-          } else {
-            assert.ok(narrowThread.width <= 782 && narrowThread.width < wideThread.width - 100, `${vp.id}-${colorScheme}: overview shrinks measure below 780px, got ${narrowThread.width}`);
+          assert.ok(
+            openThread.width >= vp.minOpen && openThread.width <= vp.maxOpen,
+            `${vp.id}-${colorScheme}: overview thread width expected in [${vp.minOpen}, ${vp.maxOpen}], got ${openThread.width}`,
+          );
+          if (vp.width >= 1680) {
+            assert.ok(Math.abs(openComposer.width - openThread.width) <= 2, `${vp.id}-${colorScheme}: composer (${openComposer.width}) stays full width beside overview (${openThread.width})`);
           }
-          assert.ok(dockBox.left - narrowThread.right >= 12, `${vp.id}-${colorScheme}: overview dock gap >= 12px (${dockBox.left - narrowThread.right})`);
+          assert.ok(dockBox.left - openThread.right >= 12, `${vp.id}-${colorScheme}: overview dock gap >= 12px (${dockBox.left - openThread.right})`);
           const afterOpenTop = await anchorLocator.evaluate((el) => el.getBoundingClientRect().top);
           assert.ok(Math.abs(afterOpenTop - beforeTop) <= 3, `${vp.id}-${colorScheme}: opening overview jumped reading anchor (${beforeTop} -> ${afterOpenTop})`);
-          if (shots && vp.id === '1920') await page.screenshot({ path: join(shots, `adaptive-overview-${vp.id}-${colorScheme}.png`) });
+          if (shots && (vp.id === '1920' || vp.id === '1680')) await page.screenshot({ path: join(shots, `adaptive-overview-${vp.id}-${colorScheme}.png`) });
 
           await closeOverview(page);
           await dock.waitFor({ state: 'detached' });
