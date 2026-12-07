@@ -748,7 +748,6 @@
   .glass-chat > :is(.composer-slot, .chat-composer) .composer-bar .model-control-trigger {
     height: 28px;
     font-size: 13px;
-    border-radius: 8px;
   }
 
   .glass-chat > :is(.composer-slot, .chat-composer) .composer-sheen,
