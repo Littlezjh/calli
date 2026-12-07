@@ -40,6 +40,8 @@
   --voice-cloud: #ffffff;
   --voice-bg: color-mix(in srgb, #4775df 9%, var(--surface));
   --voice-fg: color-mix(in srgb, #3158aa 72%, var(--text));
+  /* The logo crab that paces in front of the "working" line while a turn runs: the logo's blue, lighter in the dark. */
+  --crab: #2f5bd3;
   --bg: #ffffff;
   --sidebar: #f5f4f7;
   --surface: #ffffff;
@@ -158,6 +160,7 @@
   --voice-low: #293d6a;
   --voice-bg: color-mix(in srgb, #628ff0 9%, var(--surface));
   --voice-fg: color-mix(in srgb, #9fbfff 72%, var(--text));
+  --crab: #97ade8;
   --bg: #1b1a1f;
     --sidebar: #1b1a1f;
     --below: #1b1a1f;
@@ -224,6 +227,7 @@
   --voice-low: #293d6a;
   --voice-bg: color-mix(in srgb, #628ff0 9%, var(--surface));
   --voice-fg: color-mix(in srgb, #9fbfff 72%, var(--text));
+  --crab: #97ade8;
   --bg: #1b1a1f;
   --sidebar: #1b1a1f;
   --below: #1b1a1f;

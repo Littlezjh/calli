@@ -24,6 +24,7 @@ import { diffLines, numberLines } from '../diff';
 import { pictureUrl, svgPicture } from '../images';
 import { SentVideo } from './VideoPreview';
 import { PlanList, PlanRing, planProgress } from './PlanPanel';
+import { WorkCrab } from './WorkCrab';
 import { IMAGE_FILE, linkTarget, nameAttachments, relativePath, shortenPaths } from '../paths';
 import {
   buildTimeline,
@@ -1752,7 +1753,7 @@ function TurnWaiting({ item }: { item: Extract<Item, { kind: 'waiting' }> }) {
     return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', tick); };
   }, [item.startedAt]);
   return <div className="row turn-waiting" role="status">
-    <span className="work-toggle"><span className="work-label">{t(item.phase === 'preparing' ? 'view.preparing' : 'view.waitingResponse')} · {durationLabel(item.startedAt, now)}</span></span>
+    <span className="work-toggle"><WorkCrab /><span className="work-label">{t(item.phase === 'preparing' ? 'view.preparing' : 'view.waitingResponse')} · {durationLabel(item.startedAt, now)}</span></span>
   </div>;
 }
 
@@ -1812,6 +1813,7 @@ function WorkGroup({ item, roots, thoughtLive = !item.done }: { item: Extract<It
   return (
     <div className="row work">
       <button className="work-toggle" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
+        <WorkCrab live={running} />
         <WorkLabel item={item} />
         {count > 0 && <span className="muted">· {t('view.steps', count)}</span>}
         {!open && activeSteps.length > 0 && <span className="work-active" title={activeTitle}>· {t('view.runningSteps', activeSteps.length, activeTitle)}</span>}
