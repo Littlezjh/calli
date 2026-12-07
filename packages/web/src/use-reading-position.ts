@@ -19,7 +19,7 @@ export function useReadingPosition(scroller: RefObject<HTMLElement | null>, pinn
   };
   const apply = (el: HTMLElement, position = anchor.current) => {
     const delta = restoreReadingAnchor(el, position);
-    if (delta !== null && Math.abs(delta) > 0.5) restored.current = el.scrollTop;
+    if (delta !== null && (Math.abs(delta) > 0.5 || (position && position.scrollTop !== el.scrollTop))) restored.current = el.scrollTop;
     capture();
     return delta;
   };

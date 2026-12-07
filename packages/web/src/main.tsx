@@ -8,6 +8,7 @@ import { localeTag } from './i18n';
 import './styles.css';
 import './liquid-glass.css';
 import './alma-chrome.css';
+import './content-width.css';
 import 'katex/dist/katex.min.css';
 import './markdown-html.css';
 import './components/sent-images.css';

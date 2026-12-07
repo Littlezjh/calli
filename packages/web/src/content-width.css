@@ -1,0 +1,37 @@
+/*
+ * Adaptive desktop reading measure (Option A):
+ * When the right edge is collapsed (no standing overview dock or split side panel), widen the
+ * conversation column and composer from 780px up to 960px while keeping comfortable gutters for
+ * the left turn ruler and right tool rail. Opening the overview dock or any right-hand panel
+ * restores the 780px measure; writing-mode articles keep their fixed measure in styles.css.
+ */
+@media (min-width: 900px) {
+  .app:not(:has(
+    .shell > .dock-panel,
+    .shell > .files-panel:not(.phone),
+    .shell > .git-panel:not(.phone),
+    .shell > .trace-side:not(.phone),
+    .shell > .agent-panel,
+    .shell > .desktop-side:not([hidden]):not(.desktop-side-page),
+    > .dock-panel
+  )) .shell > .main.glass-chat:not(.overview-room) {
+    --content-w: clamp(780px, calc(var(--main-w, calc(100vw - var(--sidebar-w))) - 160px), 960px);
+  }
+
+  .app.sidebar-hidden:not(:has(
+    .shell > .dock-panel,
+    .shell > .files-panel:not(.phone),
+    .shell > .git-panel:not(.phone),
+    .shell > .trace-side:not(.phone),
+    .shell > .agent-panel,
+    .shell > .desktop-side:not([hidden]):not(.desktop-side-page),
+    > .dock-panel
+  )) .shell > .main.glass-chat:not(.overview-room) {
+    --content-w: clamp(780px, calc(var(--main-w, 100vw) - 160px), 960px);
+  }
+
+  /* Keep the left turn ruler clear of the widened column when .main leans left. */
+  .main.lean .turn-ruler {
+    left: clamp(6px, calc(50% - var(--column-shift, 0px) - var(--content-w) / 2 - 48px), 44px);
+  }
+}
