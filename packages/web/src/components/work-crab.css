@@ -1,17 +1,18 @@
 /*
- * The logo crab paces in front of the "working" line while a turn runs: to the end of a short lane,
- * a hop as it turns on the spot, and back. It is variant B of docs/design/work-crab-playground.html.
+ * The logo crab waits in front of the "working" line while a turn runs: it walks a little way, stands
+ * a while, walks back and stands again, its legs at rest while it stands. It is variant B of
+ * docs/design/work-crab-playground.html, with the motion brought down after it was seen on a phone.
  *
  * The slot is as wide as the lane. The line's own gap (.work-toggle) is carried inside the slot on
  * both sides and handed back with negative margins, so when the crab leaves the text sits exactly
  * where a turn that was never watched running has it.
  */
 .work-crab {
-  --ch: 1.571em; /* the crab's height: 22px on a phone, 19.6px on a desktop */
+  --ch: 1.571em; /* the crab's height: 22px on a phone, 21px on a desktop */
   --cw: calc(var(--ch) * 1.073); /* and its width, as the logo is proportioned */
-  --lane: calc(var(--ch) * 2.545); /* what it paces across: 56px on a phone */
+  --lane: calc(var(--ch) * 1.573); /* what it walks across: half its height beyond itself */
   --travel: calc(var(--lane) - var(--cw));
-  --step: 0.14s; /* one swing of a leg */
+  --cycle: 4.6s; /* walk, stand, walk back, stand: one cycle for every part that rests */
   --gap: 6px; /* the gap between the things on the line, see .work-toggle */
   flex: none;
   display: block;
@@ -35,7 +36,6 @@
   color: var(--crab);
 }
 
-/* Each leg turns about the hip it grows from, each claw about its shoulder. */
 .work-crab-svg path,
 .work-crab-svg g {
   fill: none;
@@ -60,70 +60,76 @@
   stroke: none;
 }
 
+/* Each leg turns about the hip it grows from, each claw about its shoulder. */
+.work-crab-legs path {
+  --spread: 9deg; /* how far a leg swings out while the crab walks; the legs next to it swing the other way */
+}
 .work-crab-legs path:nth-child(1) { transform-origin: 150px 484px; }
-.work-crab-legs path:nth-child(2) { transform-origin: 168px 534px; }
+.work-crab-legs path:nth-child(2) { --spread: -9deg; transform-origin: 168px 534px; }
 .work-crab-legs path:nth-child(3) { transform-origin: 220px 574px; }
-.work-crab-legs path:nth-child(4) { transform-origin: 450px 586px; }
+.work-crab-legs path:nth-child(4) { --spread: -9deg; transform-origin: 450px 586px; }
 .work-crab-legs path:nth-child(5) { transform-origin: 500px 546px; }
 .work-crab-claw-big { transform-origin: 450px 414px; }
 .work-crab-claw-small { transform-origin: 170px 434px; }
 
+/*
+ * How the cycle of 4.6s is spent, in shares. A step is 0.17s. Six steps take the crab across the lane
+ * (to 22.174%), and 0.12s more and it has come to rest (24.783%). It stands until 0.12s before the way
+ * back begins (47.391%), and everything happens again from 50%.
+ */
 @keyframes work-crab-leg {
-  from { transform: rotate(-14deg); }
-  to { transform: rotate(14deg); }
+  0%, 7.391%, 14.783%, 22.174%, 47.391%, 50%, 57.391%, 64.783%, 72.174%, 97.391% { transform: rotate(0deg); }
+  3.696%, 11.087%, 18.478%, 53.696%, 61.087%, 68.478% { transform: rotate(var(--spread)); }
 }
 
+/* The body rides a touch higher on each swing of the legs. */
 @keyframes work-crab-bob {
-  from { transform: translateY(0); }
-  to { transform: translateY(calc(var(--ch) * -0.05)); }
+  0%, 7.391%, 14.783%, 22.174%, 47.391%, 50%, 57.391%, 64.783%, 72.174%, 97.391% { transform: translateY(0); }
+  3.696%, 11.087%, 18.478%, 53.696%, 61.087%, 68.478% { transform: translateY(calc(var(--ch) * -0.025)); }
 }
 
 @keyframes work-crab-claw-big {
-  from { transform: rotate(-3.5deg); }
-  to { transform: rotate(3.5deg); }
+  from { transform: rotate(-2deg); }
+  to { transform: rotate(2deg); }
 }
 
 @keyframes work-crab-claw-small {
-  from { transform: rotate(-5deg); }
-  to { transform: rotate(5deg); }
+  from { transform: rotate(-3deg); }
+  to { transform: rotate(3deg); }
 }
 
-/* To the far wall, a hop as it turns on the spot, and back. It leans a little into the way it walks. */
-@keyframes work-crab-patrol {
-  0% { transform: translate(0, calc(var(--ch) * -0.14)) rotate(9deg); animation-timing-function: ease-in; }
-  7% { transform: translate(0, 0) rotate(3deg); animation-timing-function: ease-in-out; }
-  43% { transform: translate(var(--travel), 0) rotate(3deg); animation-timing-function: ease-out; }
-  50% { transform: translate(var(--travel), calc(var(--ch) * -0.14)) rotate(-9deg); animation-timing-function: ease-in; }
-  57% { transform: translate(var(--travel), 0) rotate(-3deg); animation-timing-function: ease-in-out; }
-  93% { transform: translate(0, 0) rotate(-3deg); animation-timing-function: ease-out; }
-  100% { transform: translate(0, calc(var(--ch) * -0.14)) rotate(9deg); }
+/* To the far end of the lane leaning into the walk, upright as it stops, and back the same way. */
+@keyframes work-crab-walk {
+  0%      { transform: translate(0, 0) rotate(2deg); animation-timing-function: ease-in-out; }
+  22.174% { transform: translate(var(--travel), 0) rotate(2deg); animation-timing-function: ease-out; }
+  24.783% { transform: translate(var(--travel), 0) rotate(0deg); animation-timing-function: linear; }
+  47.391% { transform: translate(var(--travel), 0) rotate(0deg); animation-timing-function: ease-in; }
+  50%     { transform: translate(var(--travel), 0) rotate(-2deg); animation-timing-function: ease-in-out; }
+  72.174% { transform: translate(0, 0) rotate(-2deg); animation-timing-function: ease-out; }
+  74.783% { transform: translate(0, 0) rotate(0deg); animation-timing-function: linear; }
+  97.391% { transform: translate(0, 0) rotate(0deg); animation-timing-function: ease-in; }
 }
 
 /* Everything that moves is switched on only for people who have not asked their device for less motion. */
 @media (prefers-reduced-motion: no-preference) {
   .work-crab-legs path {
-    animation: work-crab-leg var(--step) ease-in-out infinite alternate;
-  }
-
-  /* Legs on alternating sides take turns, as a crab's do. */
-  .work-crab-legs path:nth-child(even) {
-    animation-delay: calc(var(--step) / -2);
+    animation: work-crab-leg var(--cycle) ease-in-out infinite;
   }
 
   .work-crab-bob {
-    animation: work-crab-bob var(--step) ease-in-out infinite alternate;
+    animation: work-crab-bob var(--cycle) ease-in-out infinite;
   }
 
   .work-crab-claw-big {
-    animation: work-crab-claw-big calc(var(--step) * 2) ease-in-out infinite alternate;
+    animation: work-crab-claw-big 0.34s ease-in-out infinite alternate;
   }
 
   .work-crab-claw-small {
-    animation: work-crab-claw-small calc(var(--step) * 2) ease-in-out infinite alternate-reverse;
+    animation: work-crab-claw-small 0.34s ease-in-out infinite alternate-reverse;
   }
 
   .work-crab-move {
-    animation: work-crab-patrol 4.6s infinite;
+    animation: work-crab-walk var(--cycle) infinite;
   }
 
   /* When the turn ends it fades first and gives up its room a moment later, so the text that returns

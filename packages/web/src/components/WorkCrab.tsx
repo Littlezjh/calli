@@ -7,9 +7,10 @@ import { useEffect, useState } from 'react';
 const LEAVING_MS = 420;
 
 /**
- * The logo crab, pacing in front of the "working" line for as long as the turn runs. It is calli.svg's
- * drawing with the legs, the claws and the eyes taken apart so that each can move, and without the
- * pupils, as the favicon draws it at this size. docs/design/work-crab-playground.html shows the choice.
+ * The logo crab, waiting in front of the "working" line for as long as the turn runs: it walks a little
+ * way, stands, and walks back. It is calli.svg's drawing with the legs, the claws and the eyes taken
+ * apart so that each can move, and without the pupils, as the favicon draws it at this size.
+ * docs/design/work-crab-playground.html shows the choice.
  */
 export function WorkCrab({ live = true }: { live?: boolean }) {
   // It stays a moment after the turn ends, to step aside rather than vanish.

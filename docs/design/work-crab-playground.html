@@ -69,6 +69,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .zoom .cell.legend { display: none; }
 .zoom .cell.legend p { margin: 0; color: var(--faint); font-size: 11px; line-height: 1.7; text-align: center; text-wrap: balance; }
 .zoom .crab-slot { --ch: calc(22 * var(--u)); --lane: calc(56 * var(--u)); animation: none; }
+.zoom .crab-slot[data-gait='walk'] { --lane: calc(34.6 * var(--u)); }
 .zoom .crab-slot[data-gait='run'] { --lane: calc(26 * var(--u)); }
 .zoom .crab-slot[data-gait='wide'] { --lane: calc(112 * var(--u)); }
 @media (max-width: 899.98px) {
@@ -126,6 +127,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
   flex: none; display: block; width: calc(var(--lane) + 12px); margin: 0 -6px; padding-left: 6px;
   opacity: 1; pointer-events: none;
 }
+.crab-slot[data-gait='walk'] { --lane: calc(var(--ch) * 1.573); }
 .crab-slot[data-gait='run'] { --lane: calc(var(--cw) + 2px); }
 .crab-slot[data-gait='wide'] { --lane: 112px; --cycle: 5.8s; }
 .crab-move, .crab-bob { display: block; width: var(--cw); height: var(--ch); }
@@ -153,6 +155,28 @@ button { font: inherit; color: inherit; cursor: pointer; }
   93%  { transform: translate(0, 0) rotate(-3deg); animation-timing-function: ease-out; }
   100% { transform: translate(0, calc(var(--ch) * -0.14)) rotate(9deg); }
 }
+/* B: to the far end of a short lane leaning into the walk, upright as it stops, and back the same way.
+   A step is 0.17s: six take it across, and 0.12s more and it has come to rest. */
+@keyframes crab-walk {
+  0%      { transform: translate(0, 0) rotate(2deg); animation-timing-function: ease-in-out; }
+  22.174% { transform: translate(var(--travel), 0) rotate(2deg); animation-timing-function: ease-out; }
+  24.783% { transform: translate(var(--travel), 0) rotate(0deg); animation-timing-function: linear; }
+  47.391% { transform: translate(var(--travel), 0) rotate(0deg); animation-timing-function: ease-in; }
+  50%     { transform: translate(var(--travel), 0) rotate(-2deg); animation-timing-function: ease-in-out; }
+  72.174% { transform: translate(0, 0) rotate(-2deg); animation-timing-function: ease-out; }
+  74.783% { transform: translate(0, 0) rotate(0deg); animation-timing-function: linear; }
+  97.391% { transform: translate(0, 0) rotate(0deg); animation-timing-function: ease-in; }
+}
+@keyframes crab-walk-leg {
+  0%, 7.391%, 14.783%, 22.174%, 47.391%, 50%, 57.391%, 64.783%, 72.174%, 97.391% { transform: rotate(0deg); }
+  3.696%, 11.087%, 18.478%, 53.696%, 61.087%, 68.478% { transform: rotate(var(--spread)); }
+}
+@keyframes crab-walk-bob {
+  0%, 7.391%, 14.783%, 22.174%, 47.391%, 50%, 57.391%, 64.783%, 72.174%, 97.391% { transform: translateY(0); }
+  3.696%, 11.087%, 18.478%, 53.696%, 61.087%, 68.478% { transform: translateY(calc(var(--ch) * -0.025)); }
+}
+@keyframes crab-walk-claw-big { from { transform: rotate(-2deg); } to { transform: rotate(2deg); } }
+@keyframes crab-walk-claw-small { from { transform: rotate(-3deg); } to { transform: rotate(3deg); } }
 @keyframes crab-enter { from { width: 0; opacity: 0; } to { width: calc(var(--lane) + 12px); opacity: 1; } }
 /* Everything that moves is switched on only for people who have not asked their device for less motion. */
 @media (prefers-reduced-motion: no-preference) {
@@ -163,7 +187,14 @@ button { font: inherit; color: inherit; cursor: pointer; }
   .crab-bob { animation: crab-bob var(--step) ease-in-out infinite alternate; }
   .crab .c-big { animation: crab-claw-big calc(var(--step) * 2) ease-in-out infinite alternate; }
   .crab .c-small { animation: crab-claw-small calc(var(--step) * 2) ease-in-out infinite alternate-reverse; }
-  .crab-slot:is([data-gait='patrol'], [data-gait='wide']) .crab-move { animation: crab-patrol var(--cycle) infinite; }
+  .crab-slot[data-gait='wide'] .crab-move { animation: crab-patrol var(--cycle) infinite; }
+  /* B: one cycle for every part that rests, so the legs stand still while it stands; the claws keep waving. */
+  .crab-slot[data-gait='walk'] .crab-move { animation: crab-walk var(--cycle) infinite; }
+  .crab-slot[data-gait='walk'] .crab-bob { animation: crab-walk-bob var(--cycle) ease-in-out infinite; }
+  .crab-slot[data-gait='walk'] .lg { --spread: 9deg; animation: crab-walk-leg var(--cycle) ease-in-out infinite; }
+  .crab-slot[data-gait='walk'] .lg.b { --spread: -9deg; animation-delay: 0s; }
+  .crab-slot[data-gait='walk'] .c-big { animation: crab-walk-claw-big 0.34s ease-in-out infinite alternate; }
+  .crab-slot[data-gait='walk'] .c-small { animation: crab-walk-claw-small 0.34s ease-in-out infinite alternate-reverse; }
   /* Walk, stop, raise the big claw, walk back: one cycle for every part, so the legs stand still while it waits. */
   .crab-slot[data-gait='pause'] { --cycle: 5.7s; }
   .crab-slot[data-gait='pause'] .crab-move { animation: crab-pause-move var(--cycle) infinite; }
@@ -204,7 +235,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
       <li><b>要解决的事</b>：一轮还在跑的时候，「工作中 · 时间 · 步数」只是一行灰字。前面放 logo 小螃蟹，工作时来回走，像在等人。</li>
       <li><b>螃蟹</b>：图形就是 <code>calli.svg</code> 的原图形，只把腿、两只钳、眼睛拆开，好让它们动。不动的时候和 logo 一模一样。螃蟹正对着人、横着走，所以左右来回不用转身。</li>
       <li><b>做完以后</b>：每一栏下面点「看做完时」，螃蟹让开、文字回到最左边，和现在做完的「用时 X」一行一样。</li>
-      <li><b>B 来回踱步</b>（推荐）＝在一小段里不停地来回，到头跳一下转身；<b>C 走走停停</b>＝走到头停下、举起大钳张望一会儿再往回走；<b>A 原地小跑</b>＝腿在动、身子不挪；<b>D 走得更远</b>＝走的地方宽一倍；<b>对照</b>＝现在的样子。</li>
+      <li><b>B 走两步停一下</b>（已采用）＝走一小段、停下、再走回来；<b>C 走走停停</b>＝走到头停下、举起大钳张望一会儿再往回走；<b>A 原地小跑</b>＝腿在动、身子不挪；<b>D 走得更远</b>＝不停地来回走，走的地方是 B 的三倍；<b>对照</b>＝不放螃蟹的样子。</li>
+      <li><b>改过一次</b>：第一版的 B 是不停地来回踱步，到头跳一下转身。上线后在手机上看动作太大，2026-12-07 比了「动作收一半」「走两步停一下」「站在原地」三个更小的做法，选了走两步停一下。</li>
       <li>最上面一排是放大的动作，速度和下面一样。</li>
     </ul>
   </details>
@@ -274,16 +306,16 @@ button { font: inherit; color: inherit; cursor: pointer; }
 
 <script>
 const VARIANTS = [
-  { id: 'b', gait: 'patrol', badge: 'B', badgeClass: 'rec', title: '来回踱步', rec: true,
-    desc: '在一小段里不停地来回走，到头跳一下、转身往回。一眼能看出在走、在等；文字往右让出约 60px，做完后回到最左。' },
+  { id: 'b', gait: 'walk', badge: 'B', badgeClass: 'rec', title: '走两步停一下', picked: true,
+    desc: '往右走一小段，停下站一秒多，再走回来、再停下；站着的时候腿不动，只有两只钳轻轻晃。不跳，起步时只倾一点。文字往右让出约 41px，做完后回到最左。' },
   { id: 'c', gait: 'pause', badge: 'C', badgeClass: '', title: '走走停停',
     desc: '走到头会停下，举起大钳张望一会儿，再往回走。最像「等我」；动作最多，小尺寸下举钳只看得出一点头。' },
   { id: 'a', gait: 'run', badge: 'A', badgeClass: '', title: '原地小跑',
     desc: '腿在倒、身子上下颠、两只钳轻轻晃，但不挪地方。最安静，文字只让开一格；代价是看不出「走来走去」。' },
   { id: 'd', gait: 'wide', badge: 'D', badgeClass: '', title: '走得更远',
-    desc: '和 B 一样不停地走，但走的地方宽一倍，更像在巡逻。文字被推得更靠右，和下面的正文左边不对齐；比这一栏窄的手机上，这一行会挤出去。' },
-  { id: 'cur', gait: null, badge: '对照 · 现状', badgeClass: 'cur', title: '没有螃蟹',
-    desc: '现在的一行：只有灰字。上面四栏都放在同一段对话里，和它比。' },
+    desc: '第一版的动作：在一小段里不停地来回走，到头跳一下、转身往回，这里走的地方是 B 的三倍，更像在巡逻。文字被推得更靠右，和下面的正文左边不对齐；比这一栏窄的手机上，这一行会挤出去。' },
+  { id: 'cur', gait: null, badge: '对照', badgeClass: 'cur', title: '没有螃蟹',
+    desc: '不放螃蟹的一行：只有灰字。上面四栏都放在同一段对话里，和它比。' },
 ];
 
 /* ---- C: one cycle for every part, written out stride by stride ---- */
@@ -331,7 +363,7 @@ function build(v) {
   const col = document.createElement('section');
   col.className = 'col';
   col.id = v.id;
-  col.innerHTML = `<div class="col-head"><span class="badge ${v.badgeClass}">${v.badge}${v.rec ? ' · 推荐' : ''}</span><h2>${v.title}</h2><p>${v.desc}</p></div>`;
+  col.innerHTML = `<div class="col-head"><span class="badge ${v.badgeClass}">${v.badge}${v.picked ? ' · 已采用' : ''}</span><h2>${v.title}</h2><p>${v.desc}</p></div>`;
   const mock = mockTpl.content.firstElementChild.cloneNode(true);
   if (v.gait) mock.querySelector('.work-slot').replaceWith(crab(v.gait));
   else mock.querySelector('.work-slot').remove();

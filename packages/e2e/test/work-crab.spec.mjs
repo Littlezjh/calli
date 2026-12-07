@@ -1,6 +1,7 @@
-// While a turn runs, the logo crab paces in front of the line that says so, on the "working" line
-// and on the line that waits for the agent's first word. When the turn ends the crab steps aside,
-// and the line sits exactly where a turn that was never watched running has it.
+// While a turn runs, the logo crab waits in front of the line that says so, on the "working" line
+// and on the line that waits for the agent's first word: it walks a little way, stands, and walks
+// back. When the turn ends the crab steps aside, and the line sits exactly where a turn that was
+// never watched running has it.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
@@ -10,12 +11,18 @@ import { startDaemon, openUi, api, launchBrowser } from '../harness.mjs';
 let daemon, browser;
 const shots = process.env.CALLI_E2E_SHOTS_DIR;
 
-// How far right the text of the line stands, in CSS pixels, while the crab is in front of it:
-// the crab's lane and the line's own gap. The line is set smaller on a desktop.
 const LAYOUTS = [
-  { device: 'phone', mobile: true, viewport: { width: 390, height: 844 }, shift: 62, still: 29.6 },
-  { device: 'desktop', mobile: false, viewport: { width: 1280, height: 900 }, shift: 56, still: 27 },
+  { device: 'phone', mobile: true, viewport: { width: 390, height: 844 } },
+  { device: 'desktop', mobile: false, viewport: { width: 1280, height: 900 } },
 ];
+
+// The crab is 1.571 ems tall on the line's type, its lane 1.573 crab heights wide and its walk half a
+// crab height. The text stands a gap further right than the lane, or than the crab when it stands
+// still. All is read from the line itself, so that a change of type size on either screen is not
+// mistaken for a change of the crab.
+const TYPE_TO_CRAB = 1.571;
+const room = (state) => state.type * TYPE_TO_CRAB * 1.573 + state.gap;
+const crabOnly = (state) => state.type * TYPE_TO_CRAB * 1.073 + state.gap;
 
 before(async () => {
   // The agent holds its first word back for four seconds, so the waiting line is there to be seen.
@@ -32,8 +39,11 @@ const line = (row) => row.evaluate((el) => {
   const crab = toggle?.querySelector('.work-crab-svg');
   const box = (node) => node.getBoundingClientRect();
   const scroller = document.querySelector('.scroller');
+  const style = toggle ? getComputedStyle(toggle) : null;
   return {
     text: label?.textContent ?? '',
+    type: style ? parseFloat(style.fontSize) : null,
+    gap: style ? parseFloat(style.columnGap) : null,
     textX: label ? box(label).left - box(toggle).left : null,
     crab: !!crab,
     crabX: crab ? box(crab).left : null,
@@ -50,6 +60,32 @@ async function pace(row) {
   const later = await line(row);
   return Math.max(Math.abs(first.crabX - later.crabX), Math.abs(first.crabY - later.crabY));
 }
+
+/** Where the crab stands at each of a series of looks a tenth of a second apart, with the time of each
+ *  look: a little longer than one walk and one stand together, so both are always in it. */
+const watch = (row) => row.evaluate(async (el) => {
+  const crab = el.querySelector('.work-crab-svg');
+  const looks = [];
+  for (let i = 0; i < 38; i++) {
+    looks.push([performance.now(), crab.getBoundingClientRect().left]);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return looks;
+});
+
+/** From such a series: how far the crab walked, and how long its longest stretch standing still was. */
+const gait = (looks) => {
+  let [stillSince, prevX] = looks[0];
+  let longest = 0;
+  for (const [now, x] of looks.slice(1)) {
+    // Standing began at the look before the first one that did not move.
+    if (Math.abs(x - prevX) < 0.1) longest = Math.max(longest, now - stillSince);
+    else stillSince = now;
+    prevX = x;
+  }
+  const xs = looks.map(([, x]) => x);
+  return { walk: Math.max(...xs) - Math.min(...xs), longestStand: longest / 1000 };
+};
 
 async function openThread(page, title, mobile) {
   await openUi(page, daemon);
@@ -69,9 +105,9 @@ const working = (page) => page.locator('.row.work').last();
 const near = (value, expected, what) => assert.ok(Math.abs(value - expected) < 1, `${what}: ${value.toFixed(2)}px, expected ${expected}px`);
 const backAtTheEdge = (state) => near(state.textX, 0, 'the text is back at the left edge');
 
-for (const { device, mobile, viewport, shift } of LAYOUTS) {
+for (const { device, mobile, viewport } of LAYOUTS) {
   for (const colorScheme of ['light', 'dark']) {
-    test(`the crab paces in front of a running line and steps aside when the turn ends (${device} ${colorScheme})`, { timeout: 120000 }, async () => {
+    test(`the crab walks, stands and walks back in front of a running line, and steps aside when the turn ends (${device} ${colorScheme})`, { timeout: 120000 }, async () => {
       const title = `螃蟹 ${device} ${colorScheme}`;
       const context = await browser.newContext({ viewport, isMobile: mobile, hasTouch: mobile, colorScheme });
       try {
@@ -88,8 +124,8 @@ for (const { device, mobile, viewport, shift } of LAYOUTS) {
         await waiting.locator('.work-crab').waitFor();
         const held = await line(waiting);
         assert.match(held.text, /^(正在准备|等待响应) · .+$/);
-        assert.ok(held.crab && held.moving > 0, 'the crab paces on the waiting line');
-        near(held.textX, shift, 'the waiting text stands further right');
+        assert.ok(held.crab && held.moving > 0, 'the crab is on the waiting line, animated');
+        near(held.textX, room(held), 'the waiting text stands a lane further right');
         await page.locator('.work-crab').waitFor({ state: 'detached', timeout: 10000 });
         assert.equal(await page.locator('.work-crab').count(), 0, 'no crab is left once the agent has answered');
 
@@ -100,10 +136,15 @@ for (const { device, mobile, viewport, shift } of LAYOUTS) {
         const live = await line(running);
         assert.match(live.text, /^工作中 · .+$/);
         assert.ok(live.crab && live.moving > 0, 'the crab is in front of the working line, animated');
-        near(live.textX, shift, 'the working text stands further right');
-        assert.ok(await pace(running) > 0.5, 'the crab moves across its lane');
+        near(live.textX, room(live), 'the working text stands a lane further right');
         assert.equal(live.sideways, false, 'the crab does not push the page sideways');
         await shot('running');
+
+        // It walks half its height across the lane, then stands still for a second at the end of it
+        // (1.04s by the keyframes; a look is lost at each end of the time measured).
+        const seen = gait(await watch(running));
+        near(seen.walk, live.type * TYPE_TO_CRAB / 2, 'the crab walks half its height');
+        assert.ok(seen.longestStand >= 0.9, `the crab stands still for a second at the end of the walk: ${seen.longestStand.toFixed(2)}s`);
 
         // Done: it leaves, and the text is back at the left edge.
         await running.locator('.work-toggle', { hasText: '用时' }).waitFor({ timeout: 15000 });
@@ -140,7 +181,7 @@ for (const { device, mobile, viewport, shift } of LAYOUTS) {
   }
 }
 
-for (const { device, mobile, viewport, still } of LAYOUTS) {
+for (const { device, mobile, viewport } of LAYOUTS) {
   test(`with less motion asked for, the crab stands still and takes only the room it needs (${device})`, { timeout: 90000 }, async () => {
     const title = `螃蟹 少动 ${device}`;
     const context = await browser.newContext({ viewport, isMobile: mobile, hasTouch: mobile, reducedMotion: 'reduce' });
@@ -155,7 +196,7 @@ for (const { device, mobile, viewport, still } of LAYOUTS) {
       assert.ok(calm.crab, 'the crab is there all the same');
       assert.equal(calm.moving, 0, 'nothing of it is animated');
       assert.ok(await pace(running) < 0.5, 'it stays where it is');
-      near(calm.textX, still, 'the text stands only a crab\'s width further right');
+      near(calm.textX, crabOnly(calm), 'the text stands only a crab\'s width further right');
       if (shots) await page.screenshot({ path: join(shots, `crab-${device}-still.png`) });
       await running.locator('.work-crab').waitFor({ state: 'detached', timeout: 15000 });
       backAtTheEdge(await line(running));
