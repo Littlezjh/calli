@@ -1751,6 +1751,17 @@ export class Api {
     return res.blob();
   }
 
+  /** Any readable file in the thread's roots, fetched with auth for inline preview assets or full HTML reads. */
+  async threadDownload(threadId: string, path: string, signal?: AbortSignal): Promise<Blob> {
+    const res = await fetch(this.url(`/api/threads/${threadId}/download?path=${encodeURIComponent(path)}`), {
+      headers: this.headers(),
+      signal,
+    });
+    if (res.status === 401) throw new AuthError('unauthorized');
+    if (!res.ok) throw new ApiError(`HTTP ${res.status}`, {}, res.status);
+    return res.blob();
+  }
+
   gitStatus(threadId: string, signal?: AbortSignal): Promise<GitStatus> {
     return this.request('GET', `/api/threads/${threadId}/git/status`, undefined, { signal });
   }

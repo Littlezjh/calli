@@ -8,7 +8,9 @@ import { remarkCalliMath } from '../markdown-math';
 import { copyText } from '../clipboard';
 import { collapseCrumbs, crumbsOf, escapeHtml, foldersTo, languageOf, parentDir, resolveRelative, sizeLabel, splitHighlighted } from '../files';
 import { pictureUrl, saveAs } from '../images';
-import { folderName, IMAGE_FILE, PDF_FILE, VIDEO_FILE } from '../paths';
+import { folderName, HTML_FILE, IMAGE_FILE, PDF_FILE, VIDEO_FILE } from '../paths';
+import { MAX_HTML_PREVIEW_BYTES } from '../html-preview';
+import { HtmlPreview } from './HtmlPreview';
 import { enlargeMermaidDiagram, renderMermaidDiagram } from '../mermaid';
 import { conflictHash, readBodyDraft, relativePicture, stageLabel, writeBodyDraft } from '../writing';
 import { Dialog } from './Dialog';
@@ -202,7 +204,7 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
       const generation = ++fileGeneration.current;
       savingRequest.current = null;
       setLine(at);
-      setSource(false);
+      setSource(Boolean(at) && HTML_FILE.test(path));
       pendingDraft.current?.();
       setEditing(null);
       setPhoneFolder(null);
@@ -530,6 +532,8 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
     ? t('writing.articleMeta', bodyArticle && writingStage ? stageLabel(writingStage) : null, countWords(shown.file.text ?? '').toLocaleString())
     : null;
   const svg = shown?.state === 'picture' && /\.svg$/i.test(shown.file.path);
+  const htmlFile = shown?.state === 'text' && shown.file.text !== null && HTML_FILE.test(shown.file.path);
+  const htmlPreviewable = htmlFile && shown.file.size <= MAX_HTML_PREVIEW_BYTES;
 
   // React treats each renderer as a component type. Stable types keep diagrams and pictures
   // mounted while unrelated panel state changes, including a theme switch.
@@ -709,6 +713,12 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
       <button type="button" className={editing ? 'on' : ''} aria-pressed={!!editing} onClick={startEditing}>{t('writing.write')}</button>
     </div>
   );
+  const htmlMode = htmlPreviewable && (
+    <div className="files-seg" role="group" aria-label={t('htmlPreview.viewMode')}>
+      <button type="button" className={source ? '' : 'on'} aria-pressed={!source} onClick={() => setSource(false)}>{t('files.preview')}</button>
+      <button type="button" className={source ? 'on' : ''} aria-pressed={source} onClick={() => setSource(true)}>{t('files.source')}</button>
+    </div>
+  );
   const savedState = canEdit && textFile && (
     <span className={`writing-state${editing && dirty ? ' dirty' : ''}`} role="status">
       {editing && dirty ? t('writing.unsaved') : t('writing.saved')}
@@ -731,8 +741,9 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
       onCancel={() => setConfirmLeave(false)} onConfirm={() => stopEditing(true)} />
   );
 
+  const showingHtmlPreview = shown?.state === 'text' && shown.file.text !== null && htmlPreviewable && !source;
   const viewer = editor || (
-    <div className="files-viewer" data-note-file={noteFile ?? undefined} data-writing-body={bodyArticle || undefined}>
+    <div className={`files-viewer${showingHtmlPreview ? ' files-viewer-html' : ''}`} data-note-file={noteFile ?? undefined} data-writing-body={bodyArticle || undefined}>
       {!shown && (
         <div className="files-empty">
           <IconFile size={30} />
@@ -770,8 +781,22 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
           </Markdown>
         </div>
       )}
-      {shown?.state === 'text' && shown.file.text !== null && (!markdown || source) && <Code key={`${shown.file.path}:${target.seq}`} file={shown.file} line={line} wrap={wrap} />}
-      {shown?.state === 'text' && shown.file.truncated && <div className="files-truncated">{t('files.truncated', sizeLabel((shown.file.text ?? '').length))}</div>}
+      {showingHtmlPreview && (
+        <HtmlPreview
+          key={`${threadId}:${shown.file.path}:${target.seq}`}
+          api={api}
+          threadId={threadId}
+          path={shown.file.path}
+          initialHtml={shown.file.text}
+          truncated={shown.file.truncated}
+          phone={phone}
+          onRefreshText={(text) => {
+            setShown((prev) => (prev?.state === 'text' && prev.file.path === shown.file.path ? { state: 'text', file: { ...prev.file, text, truncated: false } } : prev));
+          }}
+        />
+      )}
+      {shown?.state === 'text' && shown.file.text !== null && (!markdown || source) && (!htmlPreviewable || source) && <Code key={`${shown.file.path}:${target.seq}`} file={shown.file} line={line} wrap={wrap} />}
+      {shown?.state === 'text' && shown.file.truncated && (!htmlPreviewable || source) && <div className="files-truncated">{t('files.truncated', sizeLabel((shown.file.text ?? '').length))}</div>}
     </div>
   );
 
@@ -782,7 +807,7 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
           <span className="files-toggle-text">{source ? t('files.preview') : t('files.source')}</span>
         </button>
       )}
-      {((shown?.state === 'text' && (!markdown || source)) || (svg && source)) && (
+      {((shown?.state === 'text' && (!markdown || source) && (!htmlPreviewable || source)) || (svg && source)) && (
         <button
           type="button"
           className={phone ? 'pop-item' : `icon-btn${wrap ? ' on' : ''}`}
@@ -805,7 +830,7 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
       <DownloadButton api={api} threadId={threadId} path={filePath} label={t('files.download')} icon={!phone} menu={phone} />
     </>
   );
-  const fileActions = filePath && (editActions || <>{savedState}{readWrite}{secondaryActions}</>);
+  const fileActions = filePath && (editActions || <>{savedState}{readWrite}{htmlMode}{secondaryActions}</>);
 
   if (phone) {
     const inFolder = phoneFolder !== null;
@@ -839,6 +864,7 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
           </div>
           {!inFolder && (editing ? editActions : <>
             {readWrite}
+            {htmlMode}
             <Popover label={t('files.more')} triggerLabel={t('files.more')} triggerClassName="icon-btn" trigger={<IconMore size={18} />} placement="below" align="end">
               {closeMenu => <>
                 <div className="files-menu-path">{filePath}</div>

@@ -78,6 +78,9 @@ export const VIDEO_FILE = /\.(?:mp4|m4v|mov|webm)$/i;
 /** PDF reports the browser shows in its own viewer, streamed from a signed link. */
 export const PDF_FILE = /\.pdf$/i;
 
+/** HTML documents rendered in an opaque-origin sandboxed preview frame. */
+export const HTML_FILE = /\.(?:x?html?)$/i;
+
 export type LinkTarget =
   /** An address on the web: opens in a tab of its own, so the hub stays where it is. */
   | { kind: 'web'; url: string }
