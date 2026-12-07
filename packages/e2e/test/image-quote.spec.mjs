@@ -107,7 +107,7 @@ test('image quoting works from corner pill and lightbox, persists across reload,
           // 2. Open user multi-image gallery in Lightbox, step to 2/2, and quote from Lightbox toolbar
           await page.locator('.sent-images-multi .sent-image').first().click();
           await page.locator('.lightbox').waitFor();
-          await page.locator('.lightbox-bar button[aria-label*="下一"], .lightbox-bar button[aria-label*="Next"]').click();
+          await page.locator('.lightbox button[aria-label*="下一"], .lightbox button[aria-label*="Next"]').click();
           await page.waitForFunction(() => document.querySelector('.lightbox-count')?.textContent?.trim() === '2 / 2');
 
           if (process.env.CALLI_E2E_SHOTS_DIR && !mobile && colorScheme === 'dark') {

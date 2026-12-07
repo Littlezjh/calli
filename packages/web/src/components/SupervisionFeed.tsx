@@ -1,9 +1,14 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react';
-import type { Api, Thread, TopicPendingRequest, TopicSupervisionBranch } from '../api';
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import type { AgentInfo, Api, Thread, TopicPendingRequest, TopicSupervisionBranch } from '../api';
 import { t } from '../i18n';
+import { folderName } from '../paths';
 import {
   BRANCH_COLLAPSE_MIN,
+  markDoneSeen,
+  readSeenDoneMap,
   topicFamilyBuckets,
+  unseenDoneThreads,
+  type PatrolTurnMeta,
   type SupervisionAnswerEntry,
   type SupervisionBranchEntry,
 } from '../supervision';
@@ -11,6 +16,7 @@ export { topicFamilyBuckets };
 import { clockLabel, type SupervisionAction } from '../timeline';
 import { Popover } from './Popover';
 import {
+  AgentMark,
   IconCheck,
   IconCheckCircle,
   IconChevron,
@@ -45,34 +51,104 @@ function branchTagLabel(entry: { tag?: string | null; forkKind?: string | null; 
 
 type LiveThreadSummary = Pick<Thread, 'id' | 'title'> & Partial<Thread>;
 
-function branchStatusLine(thread: Partial<Thread>): { text: string; tone: 'warn' | 'done' | 'muted' } {
-  if (thread.doneAt) return { text: t('supervise.statusDone'), tone: 'done' };
-  if (thread.waitingReason === 'approval') return { text: t('supervise.statusApproval'), tone: 'warn' };
-  if (thread.waitingReason === 'plan') return { text: t('supervise.statusPlan'), tone: 'warn' };
-  if (thread.waitingReason === 'question') return { text: t('supervise.statusQuestion'), tone: 'warn' };
-  if (thread.status === 'error') return { text: thread.failure?.message || t('supervise.statusError'), tone: 'warn' };
-  if (thread.report?.stage === 'blocked') return { text: thread.report.note || t('supervise.statusBlocked'), tone: 'warn' };
-  if (thread.status === 'running') return { text: t('supervise.statusRunning'), tone: 'muted' };
-  if (thread.report?.stage === 'review') return { text: thread.report.note || t('supervise.statusReview'), tone: 'done' };
-  return { text: thread.report?.note || t('supervise.statusIdle'), tone: 'muted' };
+type DispatchTone = 'waiting' | 'running' | 'done' | 'error' | 'idle';
+
+function dispatchStateOf(thread: Partial<Thread> | undefined): {
+  text: string;
+  tone: DispatchTone;
+  reason: { text: string; tone: 'warn' | 'error' } | null;
+} {
+  if (!thread) return { text: t('supervise.statusIdle'), tone: 'idle', reason: null };
+  if (thread.doneAt) return { text: t('supervise.statusDone'), tone: 'done', reason: null };
+  if (thread.waitingReason === 'approval') {
+    return { text: t('supervise.statusApproval'), tone: 'waiting', reason: { text: t('supervise.reasonApproval'), tone: 'warn' } };
+  }
+  if (thread.waitingReason === 'plan') {
+    return { text: t('supervise.statusPlan'), tone: 'waiting', reason: { text: t('supervise.reasonPlan'), tone: 'warn' } };
+  }
+  if (thread.waitingReason === 'question') {
+    return { text: t('supervise.statusQuestion'), tone: 'waiting', reason: { text: t('supervise.reasonQuestion'), tone: 'warn' } };
+  }
+  if (thread.waiting) {
+    return { text: t('supervise.statusBlocked'), tone: 'waiting', reason: { text: t('supervise.reasonApproval'), tone: 'warn' } };
+  }
+  if (thread.status === 'error') {
+    const msg = thread.failure?.message || t('supervise.statusError');
+    return { text: t('supervise.statusError'), tone: 'error', reason: { text: msg, tone: 'error' } };
+  }
+  if (thread.report?.stage === 'blocked') {
+    const msg = thread.report.note || t('supervise.statusBlocked');
+    return { text: t('supervise.statusBlocked'), tone: 'waiting', reason: { text: msg, tone: 'warn' } };
+  }
+  if (thread.status === 'running') return { text: t('supervise.statusRunning'), tone: 'running', reason: null };
+  if (thread.report?.stage === 'review') return { text: thread.report.note || t('supervise.statusReview'), tone: 'done', reason: null };
+  return { text: thread.report?.note || t('supervise.statusIdle'), tone: 'idle', reason: null };
+}
+
+function permissionShortLabel(mode: string | null | undefined): string | null {
+  if (!mode) return null;
+  if (mode === 'ask') return t('permission.ask.short');
+  if (mode === 'auto_edit') return t('permission.auto_edit.short');
+  if (mode === 'full_access') return t('permission.full_access.short');
+  return mode;
+}
+
+function effortShortLabel(effort: string | null | undefined): string | null {
+  if (!effort) return null;
+  if (effort === 'off') return t('effort.off');
+  if (effort === 'minimal') return t('effort.minimal');
+  if (effort === 'low') return t('effort.low');
+  if (effort === 'medium') return t('effort.medium');
+  if (effort === 'high') return t('effort.high');
+  if (effort === 'xhigh') return t('effort.xhigh');
+  if (effort === 'max') return t('effort.max');
+  return effort;
+}
+
+function branchMetaParts(thread: Partial<Thread> | undefined, agentsById: ReadonlyMap<string, AgentInfo>): {
+  icon?: string;
+  agentLabel?: string;
+  rest: string[];
+} {
+  if (!thread) return { rest: [] };
+  const info = thread.agent ? agentsById.get(thread.agent) : undefined;
+  const agentLabel = info?.label || thread.agent || undefined;
+  const rest: string[] = [];
+  if (thread.model) rest.push(thread.model);
+  const effort = effortShortLabel(thread.effort);
+  if (effort) rest.push(effort);
+  const perm = permissionShortLabel(thread.permissionMode);
+  if (perm) rest.push(perm);
+  const dirPath = thread.worktree?.of || thread.cwd;
+  if (dirPath) {
+    const dir = folderName(dirPath);
+    if (dir) rest.push(dir);
+  }
+  return { icon: info?.icon, agentLabel, rest };
 }
 
 /**
- * Persona-style single-row live branch handoff cards inside the main conversation timeline.
- * 1–2 cards render directly; 3+ consecutive cards fold behind one compact summary pill.
+ * LoopX-style flat inline dispatched branch cards inside the main conversation timeline:
+ * 1–2 cards render directly with status dot, supervising chip, execution environment metadata,
+ * inline detail button and bottom waiting/error banner; 3+ consecutive cards fold behind one pill.
  */
 export function SupervisionBranchCards({
   entries,
   threads,
+  agents,
+  supervising = false,
   onOpenThread,
 }: {
   entries: SupervisionBranchEntry[];
   threads?: LiveThreadSummary[];
+  agents?: AgentInfo[];
+  supervising?: boolean;
   onOpenThread?: (threadId: string) => void;
 }) {
   const collapsible = entries.length >= BRANCH_COLLAPSE_MIN;
   const [open, setOpen] = useState(!collapsible);
   const byId = useMemo(() => new Map((threads ?? []).map((item) => [item.id, item])), [threads]);
+  const agentsById = useMemo(() => new Map((agents ?? []).map((a) => [a.id, a])), [agents]);
 
   const renderCard = (entry: SupervisionBranchEntry) => {
     const live = byId.get(entry.targetId);
@@ -82,57 +158,87 @@ export function SupervisionBranchCards({
       forkKind: live?.forkKind ?? entry.forkKind,
       wake: entry.wake,
     });
-    const st = live
-      ? branchStatusLine(live)
-      : { text: t('supervise.statusIdle'), tone: 'muted' as const };
-    const active = live?.updatedAt ? relativeTimeLabel(live.updatedAt) : relativeTimeLabel(entry.at);
+    const st = dispatchStateOf(live);
+    const timeText = entry.at ? clockLabel(entry.at) : relativeTimeLabel(live?.updatedAt);
+    const meta = branchMetaParts(live, agentsById);
+    const showSupChip = supervising && st.tone !== 'done';
     const interactive = Boolean(onOpenThread);
-    const body = (
+    const hasMeta = Boolean(meta.agentLabel || meta.rest.length > 0);
+
+    const hitBody = (
       <>
-        <span className="tsup-handoff-lead" aria-hidden="true">
-          <IconHandover size={16} />
-        </span>
-        <span className="tsup-branch-main">
-          <span className="tsup-branch-top">
+        <span className="tsup-dispatch-line">
+          <span className="tsup-dispatch-title-wrap">
+            <span className="tsup-dispatch-branch" aria-hidden="true">↳</span>
+            <span className={`tsup-status-dot is-${st.tone}`} aria-hidden="true" />
             <span className="tsup-branch-title">{title}</span>
-            {tag && <span className="tsup-branch-tag">{tag}</span>}
           </span>
-          <span className="tsup-handoff-meta">
-            <span className="tsup-handoff-time">
-              <IconClock size={11} />
-              <span>{active}</span>
-            </span>
-            <span aria-hidden="true">·</span>
-            <span className={`tsup-branch-sub ${st.tone}`}>
-              {st.tone === 'done' ? <IconCheckCircle size={12} filled /> : null}
-              <span>{st.text}</span>
-            </span>
+          {tag && <span className="tsup-branch-tag">{tag}</span>}
+          <span className={`tsup-dispatch-status is-${st.tone}`}>
+            {st.tone === 'done' && <IconCheckCircle size={12} filled />}
+            <span>{st.text}</span>
           </span>
+          {showSupChip && (
+            <span className="tsup-sup-chip">
+              <IconCheck size={11} />
+              <span>{t('supervise.supervisingChip')}</span>
+            </span>
+          )}
+          {timeText && <span className="tsup-dispatch-time">{timeText}</span>}
+          {interactive && (
+            <span className="tsup-dispatch-arrow" aria-hidden="true">
+              <IconExternal size={13} />
+            </span>
+          )}
         </span>
-        {interactive && (
-          <span className="tsup-branch-open" aria-hidden="true">
-            <IconExternal size={14} />
+        {hasMeta && (
+          <span className="tsup-dispatch-meta">
+            {meta.icon && <AgentMark path={meta.icon} size={11} />}
+            {meta.agentLabel && <span className="tsup-dispatch-agent">{meta.agentLabel}</span>}
+            {meta.rest.map((part, idx) => (
+              <span key={`${part}-${idx}`} className="tsup-dispatch-meta-item">
+                {(meta.agentLabel || idx > 0) && <span aria-hidden="true">· </span>}
+                {part}
+              </span>
+            ))}
           </span>
         )}
       </>
     );
 
-    if (!interactive) {
-      return (
-        <div key={entry.targetId} className="tsup-handoff-card">
-          {body}
-        </div>
-      );
-    }
     return (
-      <button
+      <div
         key={entry.targetId}
-        type="button"
-        className="tsup-handoff-card interactive"
-        onClick={() => onOpenThread!(entry.targetId)}
+        className={`tsup-handoff-card is-${st.tone}${interactive ? ' interactive' : ''}`}
       >
-        {body}
-      </button>
+        <div className="tsup-dispatch-main">
+          {interactive ? (
+            <button
+              type="button"
+              className="tsup-dispatch-hit"
+              onClick={() => onOpenThread!(entry.targetId)}
+            >
+              {hitBody}
+            </button>
+          ) : (
+            <div className="tsup-dispatch-hit">{hitBody}</div>
+          )}
+          {interactive && (
+            <button
+              type="button"
+              className="tsup-dispatch-detail-btn"
+              onClick={() => onOpenThread!(entry.targetId)}
+            >
+              {t('supervise.detailButton')}
+            </button>
+          )}
+        </div>
+        {st.reason && (
+          <div className={`tsup-dispatch-reason is-${st.reason.tone}`}>
+            {st.reason.text}
+          </div>
+        )}
+      </div>
     );
   };
 
@@ -185,10 +291,9 @@ export function SupervisionBranchCards({
 }
 
 /**
- * Persona AnsweredLine-style unified expandable container:
+ * Unified expandable auto-answer container:
  * collapsed = single pill (`Branch · answered N items`);
- * expanded = the same container opens into a rounded card with every Q/A & reason inside.
- * Clicking the branch name jumps straight to the branch; clicking the summary toggles details.
+ * expanded = opens into a rounded card with every Q/A & reason inside.
  */
 export function SupervisionAnswerGroup({
   targetId,
@@ -260,7 +365,7 @@ export function SupervisionAnswerGroup({
   );
 }
 
-/** Collapsed instruction card sent from main chat to a sub-branch (Persona Screenshot 1 style). */
+/** Collapsed instruction card sent from main chat to a sub-branch. */
 export function SupervisionInstructionCard({
   data,
   onOpenThread,
@@ -381,7 +486,57 @@ export function SupervisionWatchLine({
   );
 }
 
-/** Whole-turn fold for background supervision turns finished with `visibility: "silent"`. */
+/**
+ * LoopX-style borderless soft-grey inline patrol card wrapping non-silent
+ * supervision wake replies with a semantic category chip and 2-line clamp + expand toggle.
+ */
+export function SupervisionPatrolCard({
+  meta,
+  children,
+}: {
+  meta: PatrolTurnMeta;
+  children: ReactNode;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const headline =
+    meta.category === 'anomaly'
+      ? t('supervise.patrolAnomaly')
+      : meta.category === 'needs_you'
+        ? t('supervise.patrolNeedsYou')
+        : meta.category === 'summary'
+          ? t('supervise.patrolSummary')
+          : t('supervise.patrolUpdate');
+  const time = meta.at ? clockLabel(meta.at) : '';
+
+  return (
+    <div className="row tsup-row">
+      <aside className={`tsup-patrol-card is-${meta.tone}`} data-testid="supervision-patrol-card">
+        <div className="tsup-patrol-head">
+          <span className="tsup-patrol-tag">{t('supervise.patrolTag')}</span>
+          <span className={`tsup-patrol-chip is-${meta.tone}`}>{headline}</span>
+          {time && <time className="tsup-patrol-time">{time}</time>}
+        </div>
+        <div className={`tsup-patrol-body${expanded ? '' : ' clamped'}`}>
+          {children}
+        </div>
+        <button
+          type="button"
+          className="tsup-patrol-toggle"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+        >
+          {expanded ? t('supervise.collapse') : t('supervise.expand')}
+        </button>
+      </aside>
+    </div>
+  );
+}
+
+/**
+ * Whole-turn fold for background supervision turns finished with `visibility: "silent"`.
+ * Styled as LoopX's borderless quiet routine fold while preserving the
+ * `.tsup-pill` class contract and 32px mobile tap height.
+ */
 export function SilentSupervisionTurn({
   summary,
   mode,
@@ -408,13 +563,11 @@ export function SilentSupervisionTurn({
     <div className="row tsup-silent-wrap">
       <button
         type="button"
-        className="tsup-pill"
+        className="tsup-pill tsup-routine-toggle"
         aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
       >
-        <span className="tsup-pill-icon muted">
-          <IconRefresh size={13} />
-        </span>
+        <span className="tsup-routine-quote" aria-hidden="true">&gt;</span>
         <span className="tsup-pill-text">
           <span className="tsup-pill-title">{prefix}</span>
           {' · '}
@@ -433,10 +586,14 @@ export function SilentSupervisionTurn({
 function BranchListPopover({
   heading,
   threads,
+  agentsById,
+  supervising,
   onSelect,
 }: {
   heading: string;
   threads: Thread[];
+  agentsById: ReadonlyMap<string, AgentInfo>;
+  supervising: boolean;
   onSelect: (id: string) => void;
 }) {
   return (
@@ -449,8 +606,9 @@ function BranchListPopover({
         <div className="tsup-pop-empty">{t('supervise.bucketEmpty')}</div>
       ) : (
         threads.map((branch) => {
-          const st = branchStatusLine(branch);
+          const st = dispatchStateOf(branch);
           const tag = branchTagLabel({ tag: branch.forkTag, forkKind: branch.forkKind });
+          const meta = branchMetaParts(branch, agentsById);
           return (
             <button
               key={branch.id}
@@ -459,16 +617,23 @@ function BranchListPopover({
               onClick={() => onSelect(branch.id)}
             >
               <span className="tsup-branch-lead" aria-hidden="true">
-                <IconFork size={13} />
+                {meta.icon ? <AgentMark path={meta.icon} size={14} /> : <IconFork size={13} />}
               </span>
               <span className="tsup-branch-main">
                 <span className="tsup-branch-top">
                   <span className="tsup-branch-title">{branch.title}</span>
                   {tag && <span className="tsup-branch-tag">{tag}</span>}
+                  {supervising && st.tone !== 'done' && (
+                    <span className="tsup-sup-chip">
+                      <IconCheck size={10} />
+                      <span>{t('supervise.supervisingChip')}</span>
+                    </span>
+                  )}
                 </span>
-                <span className={`tsup-branch-sub ${st.tone}`}>
+                <span className={`tsup-branch-sub is-${st.tone}`}>
                   {st.tone === 'done' ? <IconCheckCircle size={11} filled /> : <IconClock size={11} />}
                   <span>{st.text}</span>
+                  {meta.rest.length > 0 && <span className="tsup-branch-meta-tail">· {meta.rest.slice(0, 2).join(' · ')}</span>}
                 </span>
               </span>
               <span className="tsup-branch-open" aria-hidden="true">
@@ -482,15 +647,46 @@ function BranchListPopover({
   );
 }
 
+function DoneBranchListPopover({
+  heading,
+  threads,
+  unseen,
+  agentsById,
+  onMarkSeen,
+  onSelect,
+}: {
+  heading: string;
+  threads: Thread[];
+  unseen: Thread[];
+  agentsById: ReadonlyMap<string, AgentInfo>;
+  onMarkSeen: (items: Thread[]) => void;
+  onSelect: (id: string) => void;
+}) {
+  useEffect(() => {
+    if (unseen.length > 0) onMarkSeen(unseen);
+  }, [onMarkSeen, unseen]);
+
+  return (
+    <BranchListPopover
+      heading={heading}
+      threads={threads}
+      agentsById={agentsById}
+      supervising={false}
+      onSelect={onSelect}
+    />
+  );
+}
+
 /**
- * In-place Needs-You popover (Persona AssistantActionBar / NeedsYouRow aesthetic):
+ * In-place Needs-You popover (LoopX Mist Blue + keyboard shortcut aesthetic):
  * lazily loads pending approvals & questions on open so the user can approve, reject, or answer
- * single-question items directly without leaving the main chat.
+ * single-question items directly — including pressing 1 / 2 / 3 on keyboard for the first live item.
  */
 function NeedsYouPopover({
   api,
   ownerId,
   threads,
+  agentsById,
   onSelect,
   onRefresh,
   onError,
@@ -498,6 +694,7 @@ function NeedsYouPopover({
   api: Api;
   ownerId: string;
   threads: Thread[];
+  agentsById: ReadonlyMap<string, AgentInfo>;
   onSelect: (id: string) => void;
   onRefresh: () => unknown;
   onError: (error: unknown) => void;
@@ -528,7 +725,7 @@ function NeedsYouPopover({
     return () => { alive = false; };
   }, [api, ownerId, threads.length]);
 
-  const act = async (requestId: string, fn: () => Promise<void>) => {
+  const act = useCallback(async (requestId: string, fn: () => Promise<void>) => {
     setBusyId(requestId);
     try {
       await fn();
@@ -539,7 +736,51 @@ function NeedsYouPopover({
     } finally {
       setBusyId(null);
     }
-  };
+  }, [onError, onRefresh]);
+
+  // First actionable pending request receives 1 / 2 / 3 keyboard shortcuts while the tray is open.
+  const firstPending = useMemo(() => {
+    for (const branch of threads) {
+      const list = details.get(branch.id)?.pending ?? [];
+      for (const req of list) {
+        if (!handled.has(req.requestId)) return { branch, req };
+      }
+    }
+    return null;
+  }, [details, handled, threads]);
+
+  useEffect(() => {
+    if (!firstPending || busyId) return;
+    const { req } = firstPending;
+    const actions: Array<() => Promise<void>> = [];
+    if (req.kind === 'approval') {
+      const allowOptions = req.options.filter((o) => o.kind.startsWith('allow'));
+      const rejectOption = req.options.find((o) => o.kind.startsWith('reject'));
+      for (const opt of allowOptions) {
+        actions.push(() => api.decide(req.requestId, { optionId: opt.optionId }));
+      }
+      actions.push(() => api.decide(req.requestId, rejectOption ? { optionId: rejectOption.optionId } : { cancel: true }));
+    } else if (req.questions.length === 1 && req.questions[0].options.length > 0 && !req.questions[0].multiple) {
+      const single = req.questions[0];
+      for (const opt of single.options) {
+        actions.push(() => api.answerInput(req.requestId, { answers: { [single.id]: [opt.value] } }));
+      }
+    }
+    if (!actions.length) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
+      const idx = Number(e.key) - 1;
+      if (idx >= 0 && idx < Math.min(actions.length, 3)) {
+        e.preventDefault();
+        e.stopPropagation();
+        void act(req.requestId, actions[idx]!);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [act, api, busyId, firstPending]);
 
   const renderPending = (branch: Thread, req: TopicPendingRequest) => {
     if (handled.has(req.requestId)) {
@@ -551,6 +792,7 @@ function NeedsYouPopover({
       );
     }
     const busy = busyId === req.requestId;
+    const isShortcutOwner = firstPending?.req.requestId === req.requestId;
     if (req.kind === 'approval') {
       const allowOptions = req.options.filter((o) => o.kind.startsWith('allow'));
       const rejectOption = req.options.find((o) => o.kind.startsWith('reject'));
@@ -564,7 +806,7 @@ function NeedsYouPopover({
           </div>
           {req.riskReason && <div className="tsup-inline-reason">{req.riskReason}</div>}
           <div className="tsup-inline-actions">
-            {allowOptions.map((opt) => (
+            {allowOptions.map((opt, idx) => (
               <button
                 key={opt.optionId}
                 type="button"
@@ -572,7 +814,8 @@ function NeedsYouPopover({
                 disabled={busy}
                 onClick={() => void act(req.requestId, () => api.decide(req.requestId, { optionId: opt.optionId }))}
               >
-                {opt.name}
+                {isShortcutOwner && idx < 3 && <kbd className="tsup-kbd">{idx + 1}</kbd>}
+                <span>{opt.name}</span>
               </button>
             ))}
             <button
@@ -581,14 +824,14 @@ function NeedsYouPopover({
               disabled={busy}
               onClick={() => void act(req.requestId, () => api.decide(req.requestId, rejectOption ? { optionId: rejectOption.optionId } : { cancel: true }))}
             >
-              {rejectOption?.name || t('supervise.rejectApproval')}
+              {isShortcutOwner && allowOptions.length < 3 && <kbd className="tsup-kbd">{allowOptions.length + 1}</kbd>}
+              <span>{rejectOption?.name || t('supervise.rejectApproval')}</span>
             </button>
           </div>
         </div>
       );
     }
 
-    // Single-question choice / plan confirmation can be answered directly in place.
     const single = req.questions.length === 1 && req.questions[0].options.length > 0 && !req.questions[0].multiple
       ? req.questions[0]
       : null;
@@ -609,7 +852,7 @@ function NeedsYouPopover({
       <div key={req.requestId} className="tsup-inline-req">
         <div className="tsup-inline-req-title">{single.question || req.title}</div>
         <div className="tsup-inline-actions">
-          {single.options.map((opt) => (
+          {single.options.map((opt, idx) => (
             <button
               key={opt.value}
               type="button"
@@ -617,6 +860,7 @@ function NeedsYouPopover({
               disabled={busy}
               onClick={() => void act(req.requestId, () => api.answerInput(req.requestId, { answers: { [single.id]: [opt.value] } }))}
             >
+              {isShortcutOwner && idx < 3 && <kbd className="tsup-kbd">{idx + 1}</kbd>}
               <span>{opt.label}</span>
               {opt.recommended && <span className="tsup-rec-tag">{t('supervise.recommendedBadge')}</span>}
             </button>
@@ -639,8 +883,9 @@ function NeedsYouPopover({
           {state === 'loading' && <div className="tsup-pop-status">{t('supervise.loadingPending')}</div>}
           {state === 'error' && <div className="tsup-pop-status warn">{t('supervise.loadPendingFailed')}</div>}
           {threads.map((branch) => {
-            const st = branchStatusLine(branch);
+            const st = dispatchStateOf(branch);
             const tag = branchTagLabel({ tag: branch.forkTag, forkKind: branch.forkKind });
+            const meta = branchMetaParts(branch, agentsById);
             const pending = details.get(branch.id)?.pending ?? [];
             return (
               <div key={branch.id} className="tsup-needs-wrap">
@@ -650,16 +895,17 @@ function NeedsYouPopover({
                   onClick={() => onSelect(branch.id)}
                 >
                   <span className="tsup-branch-lead" aria-hidden="true">
-                    <IconFork size={13} />
+                    {meta.icon ? <AgentMark path={meta.icon} size={14} /> : <IconFork size={13} />}
                   </span>
                   <span className="tsup-branch-main">
                     <span className="tsup-branch-top">
                       <span className="tsup-branch-title">{branch.title}</span>
                       {tag && <span className="tsup-branch-tag">{tag}</span>}
                     </span>
-                    <span className={`tsup-branch-sub ${st.tone}`}>
+                    <span className={`tsup-branch-sub is-${st.tone}`}>
                       <IconClock size={11} />
                       <span>{st.text}</span>
+                      {meta.rest.length > 0 && <span className="tsup-branch-meta-tail">· {meta.rest.slice(0, 2).join(' · ')}</span>}
                     </span>
                   </span>
                   <span className="tsup-branch-open" aria-hidden="true">
@@ -677,16 +923,17 @@ function NeedsYouPopover({
 }
 
 /**
- * Compact Persona Screenshot 1 bottom dock directly above the composer:
+ * LoopX Mist Blue bottom dock directly above the composer:
  * - Optional faded 1-line recurring-loop / watch strip on top showing next time + goal text.
- * - Clean 3-pill strip below (Needs you / In progress / Done).
- * Appears ONLY when the active conversation belongs to a topic with related fork branches
- * or has an active supervision watch. Derived synchronously from loaded threads (zero shift).
+ * - Clean frameless pill strip below: Mist Blue "Needs you", soft grey "In progress" (with
+ *   breathing green dot when running), optional green highlight on unseen newly-finished branches,
+ *   and "Done". Derived synchronously from loaded threads (zero layout shift).
  */
 export function TopicSupervisionDock({
   api,
   thread,
   threads,
+  agents,
   onOpenThread,
   onRefresh,
   onError,
@@ -694,12 +941,16 @@ export function TopicSupervisionDock({
   api: Api;
   thread: Thread;
   threads: Thread[];
+  agents?: AgentInfo[];
   onOpenThread: (threadId: string) => void;
   onRefresh: () => unknown;
   onError: (error: unknown) => void;
 }) {
   const [stopping, setStopping] = useState(false);
+  const [seenDone, setSeenDone] = useState<Record<string, number>>(() => readSeenDoneMap());
   const buckets = useMemo(() => topicFamilyBuckets(thread, threads), [thread, threads]);
+  const agentsById = useMemo(() => new Map((agents ?? []).map((a) => [a.id, a])), [agents]);
+  const unseenDone = useMemo(() => unseenDoneThreads(buckets.done, seenDone), [buckets.done, seenDone]);
   const watch = thread.supervision?.active ? thread.supervision : null;
 
   if (buckets.total === 0 && !watch) return null;
@@ -717,11 +968,20 @@ export function TopicSupervisionDock({
     }
   };
 
+  const openAndAcknowledge = (id: string, close: () => void) => {
+    const match = buckets.done.find((item) => item.id === id);
+    if (match) setSeenDone(markDoneSeen([match]));
+    close();
+    onOpenThread(id);
+  };
+
   const watchBannerText = watch
     ? (watch.mode === 'loop' && watch.nextAt
         ? t('supervise.watchBannerLoop', clockLabel(watch.nextAt), watch.goal || t('supervise.loopDefaultGoal', watch.intervalMinutes ?? 30))
         : t('supervise.watchBannerEvent', watch.goal || t('supervise.watchDefaultGoal')))
     : null;
+
+  const hasRunning = buckets.working.some((b) => b.status === 'running');
 
   return (
     <div className="tsup-dock" role="region" aria-label={t('supervise.dockLabel')}>
@@ -771,16 +1031,13 @@ export function TopicSupervisionDock({
             label={t('supervise.bucketNeedsYou')}
             placement="above"
             align="start"
-            triggerClassName={`tsup-dock-pill${buckets.needsYou.length > 0 ? ' attention' : ''}`}
+            triggerClassName={`tsup-dock-pill is-needs${buckets.needsYou.length > 0 ? ' attention' : ''}`}
             trigger={
-              <>
-                {buckets.needsYou.length > 0 && <span className="tsup-dock-dot warn" aria-hidden="true" />}
-                <span>
-                  {buckets.needsYou.length > 0
-                    ? t('supervise.pillNeedsYouCount', buckets.needsYou.length)
-                    : t('supervise.pillNeedsYou')}
-                </span>
-              </>
+              <span>
+                {buckets.needsYou.length > 0
+                  ? t('supervise.pillNeedsYouCount', buckets.needsYou.length)
+                  : t('supervise.pillNeedsYou')}
+              </span>
             }
           >
             {(close) => (
@@ -788,6 +1045,7 @@ export function TopicSupervisionDock({
                 api={api}
                 ownerId={thread.id}
                 threads={buckets.needsYou}
+                agentsById={agentsById}
                 onSelect={(id) => { close(); onOpenThread(id); }}
                 onRefresh={onRefresh}
                 onError={onError}
@@ -799,10 +1057,10 @@ export function TopicSupervisionDock({
             label={t('supervise.bucketWorking')}
             placement="above"
             align="start"
-            triggerClassName="tsup-dock-pill"
+            triggerClassName="tsup-dock-pill is-progress"
             trigger={
               <>
-                {buckets.working.some((b) => b.status === 'running') && (
+                {(hasRunning || Boolean(watch)) && (
                   <span className="tsup-dock-dot running" aria-hidden="true" />
                 )}
                 <span>
@@ -817,6 +1075,8 @@ export function TopicSupervisionDock({
               <BranchListPopover
                 heading={t('supervise.bucketWorking')}
                 threads={buckets.working}
+                agentsById={agentsById}
+                supervising={Boolean(watch)}
                 onSelect={(id) => { close(); onOpenThread(id); }}
               />
             )}
@@ -826,7 +1086,7 @@ export function TopicSupervisionDock({
             label={t('supervise.bucketDone')}
             placement="above"
             align="start"
-            triggerClassName="tsup-dock-pill"
+            triggerClassName={`tsup-dock-pill is-done${unseenDone.length > 0 ? ' is-unseen' : ''}`}
             trigger={
               <>
                 {buckets.done.length > 0 && <IconCheck size={12} />}
@@ -839,10 +1099,13 @@ export function TopicSupervisionDock({
             }
           >
             {(close) => (
-              <BranchListPopover
+              <DoneBranchListPopover
                 heading={t('supervise.bucketDone')}
                 threads={buckets.done}
-                onSelect={(id) => { close(); onOpenThread(id); }}
+                unseen={unseenDone}
+                agentsById={agentsById}
+                onMarkSeen={(items) => setSeenDone(markDoneSeen(items))}
+                onSelect={(id) => openAndAcknowledge(id, close)}
               />
             )}
           </Popover>

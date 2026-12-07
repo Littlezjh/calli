@@ -223,7 +223,7 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
   await expandBtn.click();
   assert.match(await expandBtn.innerText(), /展开/);
 
-  // 4. Silent background turn folded into ONE muted pill.
+  // 4. Silent background turn folded into ONE borderless routine line.
   const silentPill = page.locator('.tsup-silent-wrap > .tsup-pill');
   await silentPill.waitFor();
   assert.match(await silentPill.innerText(), /回归测试运行正常/);
@@ -342,4 +342,113 @@ test('topic main-chat supervision matches Persona UX: inline branch cards, unifi
   assert.match(freshDraft, /帮我督办这件事.*拆出接力分支或派子分支/);
 
   await mobileCtx.close();
+});
+
+test('LoopX-style patrol card, flat dispatch card with metadata/reason, and Mist Blue dock work in light theme', async () => {
+  const postJson = async (path, body) => {
+    const res = await api(daemon, path, { method: 'POST', body: JSON.stringify(body) });
+    assert.equal(res.status, 201, `POST ${path} failed: ${res.status}`);
+    return res.json();
+  };
+  const main = await postJson('/api/threads', { agent: 'pi', cwd: daemon.workdir, title: '方案A 督办派发验收' });
+  const branchWait = await postJson(`/api/threads/${main.id}/fork`, {
+    grouped: true,
+    lightweight: true,
+    agent: 'claude',
+    forkTag: '迁移',
+    firstMessage: 'approve',
+  });
+  await api(daemon, `/api/threads/${branchWait.id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ title: '替换多图缩略条与画廊灯箱' }),
+  });
+  for (let i = 0; i < 60; i++) {
+    const snap = await (await api(daemon, `/api/threads/${main.id}/supervision`)).json();
+    if (snap.threads.find((item) => item.id === branchWait.id)?.pending?.length > 0) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const waitSnap = await (await api(daemon, `/api/threads/${main.id}/supervision`)).json();
+  assert.equal(waitSnap.threads.find((item) => item.id === branchWait.id)?.pending?.length, 1, 'branchWait must hold a live approval');
+  await api(daemon, `/api/threads/${main.id}/supervision`, {
+    method: 'PUT',
+    body: JSON.stringify({ intervalMinutes: 30, goal: '持续巡检子分支状态', maxAttempts: 8 }),
+  });
+
+  const db = new DatabaseSync(join(daemon.dataDir, 'hub.db'));
+  const nextSeq = () => Number(db.prepare('SELECT COALESCE(MAX(seq), 0) AS n FROM events WHERE thread_id = ?').get(main.id).n) + 1;
+  const append = (turnId, type, data, ts) => {
+    db.prepare('INSERT INTO events (thread_id, seq, turn_id, type, ts, data) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(main.id, nextSeq(), turnId, type, ts, JSON.stringify(data));
+    db.prepare('DELETE FROM history_coverage WHERE thread_id = ?').run(main.id);
+    db.prepare('DELETE FROM history_rows WHERE thread_id = ?').run(main.id);
+    db.prepare('DELETE FROM history_turns WHERE thread_id = ?').run(main.id);
+  };
+  append('p-t1', 'turn.started', { text: '派发图片模块与督办升级任务' }, '2026-12-07T02:51:00.000Z');
+  append('p-t1', 'message.delta', { text: '已派发子分支并开启持续督办，进展如下：' }, '2026-12-07T02:51:05.000Z');
+  append('p-t1', 'supervision.action', {
+    action: 'branch',
+    targetId: branchWait.id,
+    targetTitle: '替换多图缩略条与画廊灯箱',
+    forkKind: 'fork',
+    wake: 'created',
+    at: '2026-12-07T02:51:06.000Z',
+  }, '2026-12-07T02:51:06.000Z');
+  append('p-t1', 'turn.done', { stopReason: 'end_turn' }, '2026-12-07T02:51:07.000Z');
+
+  append('p-t2', 'turn.started', {
+    text: '<calli-supervision-wake>\npatrol check\n</calli-supervision-wake>',
+    displayText: '定时巡检 · 检查接力分支',
+    channel: { kind: 'supervise', count: 1, mode: 'loop', label: '定时巡检 · 检查接力分支' },
+  }, '2026-12-07T02:52:00.000Z');
+  append('p-t2', 'message.delta', {
+    text: '工具 Read File 已连续重复调用 5 次且无新进展，疑似陷入循环。请检查子分支审批与路径约束。',
+  }, '2026-12-07T02:52:02.000Z');
+  append('p-t2', 'turn.done', { stopReason: 'end_turn' }, '2026-12-07T02:52:03.000Z');
+  db.close();
+
+  const outDir = process.env.CALLI_E2E_SHOTS_DIR || shotsDir;
+  mkdirSync(outDir, { recursive: true });
+  for (const mobile of [false, true]) {
+    const ctx = await browser.newContext({
+      viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+      isMobile: mobile,
+      hasTouch: mobile,
+      colorScheme: 'light',
+    });
+    const page = await ctx.newPage();
+    try {
+      await openUi(page, daemon);
+      await page.goto(`${daemon.base}/#/thread/${encodeURIComponent(main.id)}`);
+
+      // Flat dispatch card shows supervising chip, execution metadata, detail button & waiting reason banner.
+      const card = page.locator('.tsup-handoff-card.is-waiting').first();
+      await card.waitFor({ timeout: 10_000 });
+      await card.locator('.tsup-sup-chip', { hasText: '督办中' }).waitFor();
+      await card.locator('.tsup-dispatch-meta').waitFor();
+      await card.locator('.tsup-dispatch-detail-btn', { hasText: '详情' }).waitFor();
+      await card.locator('.tsup-dispatch-reason.is-warn', { hasText: '等待你的确认或授权' }).waitFor();
+
+      // Patrol anomaly card renders with @督办巡检 tag, category chip and working expand toggle.
+      const patrol = page.getByTestId('supervision-patrol-card');
+      await patrol.waitFor({ timeout: 10_000 });
+      await patrol.locator('.tsup-patrol-tag', { hasText: '@督办巡检' }).waitFor();
+      await patrol.locator('.tsup-patrol-chip', { hasText: '巡检发现异常' }).waitFor();
+      await patrol.locator('.tsup-patrol-toggle').click();
+      assert.match(await patrol.locator('.tsup-patrol-toggle').innerText(), /收起/);
+      await patrol.locator('.tsup-patrol-toggle').click();
+
+      // Mist Blue bottom pill + pure white surface + zero horizontal overflow.
+      const needsPill = page.locator('.tsup-dock-pill.is-needs.attention', { hasText: '要你处理 1' });
+      await needsPill.waitFor();
+      const geom = await page.evaluate(() => ({
+        bg: getComputedStyle(document.body).backgroundColor,
+        overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
+      }));
+      assert.equal(geom.bg, 'rgb(255, 255, 255)');
+      assert.equal(geom.overflow, false);
+      await page.screenshot({ path: join(outDir, `supervision-${mobile ? 'phone' : 'desktop'}-light.png`) });
+    } finally {
+      await ctx.close();
+    }
+  }
 });

@@ -47,3 +47,11 @@ test('a path mid-sentence is cut with the space it leaned on; a longer word arou
   assert.match(draw('Report at /tmp/r.png ready.'), /^<p>Report at\s+ready\.<\/p>/);
   assert.equal(draw('Not x/tmp/r.pngx but /tmp/r.png.'), '<p>Not x/tmp/r.pngx but </p><i>[/tmp/r.png]</i>');
 });
+
+test('consecutive pure-image list items and adjacent strips coalesce into one multi-image strip', () => {
+  const listHtml = draw('截图：\n\n- /tmp/a.png\n- /tmp/b.png\n- /tmp/c.png\n\n完成。');
+  assert.equal(listHtml, '<p>截图：</p><i>[/tmp/a.png,/tmp/b.png,/tmp/c.png]</i><p>完成。</p>');
+
+  const paraHtml = draw('/tmp/1.png\n\n/tmp/2.png\n\n/tmp/3.png');
+  assert.equal(paraHtml, '<i>[/tmp/1.png,/tmp/2.png,/tmp/3.png]</i>');
+});

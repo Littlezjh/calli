@@ -1,9 +1,17 @@
-import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type PointerEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { savePicture, savePictureAsPng } from '../images';
 import { MAX_ZOOM, REST, fitted, panBy, zoomAt, type View } from '../zoom';
-import { IconArrowLeft, IconArrowRight, IconClose, IconDownload, IconMinus, IconPlus, IconQuote } from './icons';
+import { IconChevron, IconClose, IconDownload, IconMinus, IconPlus, IconQuote } from './icons';
 import { t } from '../i18n';
+
+export interface LightboxImage {
+  url: string;
+  /** Original path or filename, used for download and tooltip. */
+  name?: string;
+  /** Short display caption shown in the gallery header. */
+  label?: string;
+}
 
 export interface LightboxGallery {
   index: number;
@@ -18,12 +26,18 @@ interface Props {
   svg?: string;
   /** What the picture is called, for saving it. A path will do: its last part is used. */
   name?: string;
-  /** Present when browsing multiple images in one message. */
+  /** Self-contained multi-image gallery (from ImageStrip / Fold.images). */
+  images?: readonly LightboxImage[];
+  /** Starting slide index when `images` is provided. */
+  initialIndex?: number;
+  /** Lazy-loaded multi-image gallery (from SentImages). */
   gallery?: LightboxGallery;
   /** Quotes the picture currently on screen into the active composer. */
-  onQuote?: () => void;
+  onQuote?: (active?: LightboxImage) => void;
   /** Whether the picture currently on screen is already quoted in the draft. */
-  quoted?: boolean;
+  quoted?: boolean | ((active?: LightboxImage) => boolean);
+  /** Whether to mount into document.body via createPortal (defaults to true). */
+  portal?: boolean;
   onClose: () => void;
 }
 
@@ -31,26 +45,88 @@ interface Props {
 const TAP_SLOP = 6;
 /** One press of a zoom button, or of + and -. */
 const STEP = 1.5;
+/** Minimum horizontal swipe distance to step between slides at 1x zoom. */
+const SWIPE_THRESHOLD = 48;
+
+function shortName(name?: string): string {
+  if (!name) return '';
+  const clean = name.replace(/\/+$/, '');
+  const idx = clean.lastIndexOf('/');
+  return idx >= 0 ? clean.slice(idx + 1) : clean;
+}
 
 /**
- * A picture at full size over everything. A tap closes it, as long as it is not zoomed in. The
- * wheel, a pinch or the buttons zoom towards the pointer; zoomed in, a drag moves the picture.
- * Diagrams stay open on single taps so that double taps can toggle between fit and detail.
+ * A picture at full size over everything. Supports both Calli's lazy-loaded `gallery` (SentImages)
+ * and self-contained `images[]` multi-image galleries (ImageStrip / Fold.images) with header,
+ * side navigation arrows, swipe feedback, bottom filmstrip, and image quoting.
  */
-export function Lightbox({ url = '', svg, name, gallery, onQuote, quoted, onClose }: Props) {
+export function Lightbox({
+  url = '',
+  svg,
+  name,
+  images,
+  initialIndex = 0,
+  gallery,
+  onQuote,
+  quoted,
+  portal = true,
+  onClose,
+}: Props) {
+  const inlineGallery = !svg && images && images.length > 0 ? images : null;
+  const clampIndex = useCallback(
+    (raw: number) => (inlineGallery ? Math.max(0, Math.min(inlineGallery.length - 1, raw)) : 0),
+    [inlineGallery],
+  );
+  const [slideIndex, setSlideIndex] = useState(() => clampIndex(initialIndex));
+  useEffect(() => {
+    setSlideIndex(clampIndex(initialIndex));
+  }, [initialIndex, clampIndex]);
+
+  const safeIndex = inlineGallery ? Math.max(0, Math.min(inlineGallery.length - 1, slideIndex)) : 0;
+  const activeSlide = inlineGallery ? inlineGallery[safeIndex] : undefined;
+  const activeUrl = activeSlide ? activeSlide.url : url;
+  const activeName = activeSlide ? (activeSlide.name ?? name) : name;
+  const activeLabel = activeSlide?.label || shortName(activeName);
+
+  const totalSlides = inlineGallery ? inlineGallery.length : gallery ? gallery.total : 1;
+  const currentIndex = inlineGallery ? safeIndex : gallery ? gallery.index : 0;
+  const hasGallery = !svg && totalSlides > 1;
+  const canPrev = hasGallery && currentIndex > 0;
+  const canNext = hasGallery && currentIndex < totalSlides - 1;
+
   const [view, setView] = useState<View>(REST);
+  const [swipeOffset, setSwipeOffset] = useState(0);
   /** Why the picture could not be saved, shown for a moment. */
   const [note, setNote] = useState<string | null>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const imgRef = useRef<HTMLImageElement>(null);
   const drawingRef = useRef<HTMLDivElement>(null);
   const natural = useRef({ width: 0, height: 0 });
-  const isSvg = url.startsWith('data:image/svg+xml');
+  const isSvg = activeUrl.startsWith('data:image/svg+xml');
   const galleryRef = useRef(gallery);
   galleryRef.current = gallery;
 
-  // The size the picture rests at, worked out from its shape and the room above the bar. Left to
-  // the stylesheet, a drawing that names no size would come out small, or taller than the screen.
+  const goPrev = useCallback(() => {
+    if (inlineGallery) {
+      setSlideIndex((cur) => Math.max(0, cur - 1));
+    } else if (galleryRef.current && galleryRef.current.index > 0) {
+      galleryRef.current.onStep(-1);
+    }
+  }, [inlineGallery]);
+
+  const goNext = useCallback(() => {
+    if (inlineGallery) {
+      setSlideIndex((cur) => Math.min(inlineGallery.length - 1, cur + 1));
+    } else if (galleryRef.current && galleryRef.current.index < galleryRef.current.total - 1) {
+      galleryRef.current.onStep(1);
+    }
+  }, [inlineGallery]);
+
+  const goPrevRef = useRef(goPrev);
+  goPrevRef.current = goPrev;
+  const goNextRef = useRef(goNext);
+  goNextRef.current = goNext;
+
   const [rest, setRest] = useState<{ width: number; height: number } | null>(null);
   const actualScale = rest?.width ? Math.max(1, natural.current.width / rest.width) : 1;
   const maximum = svg ? Math.max(MAX_ZOOM, actualScale * 2) : MAX_ZOOM;
@@ -69,9 +145,10 @@ export function Lightbox({ url = '', svg, name, gallery, onQuote, quoted, onClos
   useLayoutEffect(() => {
     if (svg) return;
     setView(REST);
+    setSwipeOffset(0);
     setRest(null);
-    if (url && imgRef.current?.complete && imgRef.current.naturalWidth) fitRef.current();
-  }, [url, svg]);
+    if (activeUrl && imgRef.current?.complete && imgRef.current.naturalWidth) fitRef.current();
+  }, [activeUrl, safeIndex, svg]);
   useEffect(() => {
     const onResize = () => {
       fitRef.current();
@@ -99,22 +176,8 @@ export function Lightbox({ url = '', svg, name, gallery, onQuote, quoted, onClos
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); onClose(); }
-      else if (e.key === 'ArrowLeft') {
-        const g = galleryRef.current;
-        if (g && g.total > 1) {
-          e.preventDefault();
-          e.stopPropagation();
-          if (g.index > 0) g.onStep(-1);
-        }
-      }
-      else if (e.key === 'ArrowRight') {
-        const g = galleryRef.current;
-        if (g && g.total > 1) {
-          e.preventDefault();
-          e.stopPropagation();
-          if (g.index < g.total - 1) g.onStep(1);
-        }
-      }
+      else if (e.key === 'ArrowLeft' && hasGallery) { e.preventDefault(); e.stopPropagation(); goPrevRef.current(); }
+      else if (e.key === 'ArrowRight' && hasGallery) { e.preventDefault(); e.stopPropagation(); goNextRef.current(); }
       else if (e.key === 'Tab') {
         const buttons = [...(rootRef.current?.querySelectorAll<HTMLButtonElement>('button:not(:disabled)') ?? [])];
         const index = buttons.indexOf(document.activeElement as HTMLButtonElement);
@@ -127,10 +190,8 @@ export function Lightbox({ url = '', svg, name, gallery, onQuote, quoted, onClos
     };
     document.addEventListener('keydown', onKey, true);
     return () => document.removeEventListener('keydown', onKey, true);
-  }, [onClose]);
+  }, [onClose, hasGallery]);
 
-  // Not a React handler: the page must not scroll or zoom under the picture, and React's wheel
-  // listeners are passive.
   const rootRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
@@ -144,7 +205,6 @@ export function Lightbox({ url = '', svg, name, gallery, onQuote, quoted, onClos
     if (!root) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
-      // A trackpad pinch arrives as a wheel with ctrl held, in much smaller steps than a mouse wheel's.
       zoomRef.current(Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)), { x: e.clientX, y: e.clientY });
     };
     root.addEventListener('wheel', onWheel, { passive: false });
@@ -157,11 +217,12 @@ export function Lightbox({ url = '', svg, name, gallery, onQuote, quoted, onClos
     return () => clearTimeout(timer);
   }, [note]);
 
-  // Fingers and the mouse alike: one pointer drags (or swipes between gallery images at 1x), two pinch.
   const pointers = useRef(new Map<number, { x: number; y: number }>());
-  const gesture = useRef({ moved: false, multi: false, onPicture: false, startX: 0, startY: 0 });
+  const gesture = useRef({ moved: false, multi: false, onPicture: false, swiping: false, startX: 0, startY: 0 });
   const lastTap = useRef<{ time: number; x: number; y: number } | null>(null);
-  const onControls = (target: EventTarget) => target instanceof Element && target.closest('.lightbox-bar, .lightbox-close') !== null;
+  const onControls = (target: EventTarget) =>
+    target instanceof Element &&
+    target.closest('.lightbox-bar, .lightbox-close, .lightbox-nav, .lightbox-filmstrip, .lightbox-header') !== null;
   const spread = () => {
     const [a, b] = [...pointers.current.values()];
     return { distance: Math.hypot(a.x - b.x, a.y - b.y), x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
@@ -174,12 +235,19 @@ export function Lightbox({ url = '', svg, name, gallery, onQuote, quoted, onClos
         moved: false,
         multi: false,
         onPicture: e.target === imgRef.current || !!drawingRef.current?.contains(e.target as Node),
+        swiping: false,
         startX: e.clientX,
         startY: e.clientY,
       };
     }
     pointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (pointers.current.size > 1) { gesture.current.moved = true; gesture.current.multi = true; lastTap.current = null; }
+    if (pointers.current.size > 1) {
+      gesture.current.moved = true;
+      gesture.current.multi = true;
+      gesture.current.swiping = false;
+      setSwipeOffset(0);
+      lastTap.current = null;
+    }
     e.currentTarget.setPointerCapture(e.pointerId);
   };
   const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
@@ -198,11 +266,22 @@ export function Lightbox({ url = '', svg, name, gallery, onQuote, quoted, onClos
       const dx = e.clientX - last.x;
       const dy = e.clientY - last.y;
       if (!gesture.current.moved && Math.hypot(dx, dy) < TAP_SLOP) {
-        // Still within a tap: remember where the pointer started, so the slop is measured from there.
         pointers.current.set(e.pointerId, last);
         return;
       }
       gesture.current.moved = true;
+      if (hasGallery && view.scale === 1 && !gesture.current.multi) {
+        const totalX = e.clientX - gesture.current.startX;
+        const totalY = e.clientY - gesture.current.startY;
+        if (!gesture.current.swiping && Math.abs(totalX) > Math.abs(totalY) * 1.1) {
+          gesture.current.swiping = true;
+        }
+        if (gesture.current.swiping) {
+          const atEdge = (totalX > 0 && !canPrev) || (totalX < 0 && !canNext);
+          setSwipeOffset(totalX * (atEdge ? 0.25 : 0.65));
+          return;
+        }
+      }
       if (f) setView((v) => panBy(v, dx, dy, f.size));
     }
   };
@@ -215,22 +294,20 @@ export function Lightbox({ url = '', svg, name, gallery, onQuote, quoted, onClos
           else zoom(Math.max(2, actualScale), { x: e.clientX, y: e.clientY });
           lastTap.current = null;
         } else lastTap.current = { time: Date.now(), x: e.clientX, y: e.clientY };
-      } else if (!svg && !gesture.current.multi && gesture.current.moved && view.scale === 1 && gallery && gallery.total > 1) {
+      } else if (!svg && !gesture.current.multi && gesture.current.moved && view.scale === 1 && hasGallery) {
         const dx = e.clientX - gesture.current.startX;
         const dy = e.clientY - gesture.current.startY;
-        if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.2) {
-          const delta = dx < 0 ? 1 : -1;
-          const next = gallery.index + delta;
-          if (next >= 0 && next < gallery.total) gallery.onStep(delta);
+        if (Math.abs(dx) > SWIPE_THRESHOLD && Math.abs(dx) > Math.abs(dy) * 1.2) {
+          if (dx < 0 && canNext) goNext();
+          else if (dx > 0 && canPrev) goPrev();
         }
       }
     }
     if (e.type === 'pointercancel') { gesture.current.moved = true; lastTap.current = null; }
+    gesture.current.swiping = false;
+    setSwipeOffset(0);
     pointers.current.delete(e.pointerId);
   };
-  // The click that ends a press, not the release itself: closing on the release would leave the
-  // click to land on whatever lies under the picture. A tap closes, unless it was a drag or landed
-  // on a picture that is zoomed in.
   const onClick = (e: MouseEvent<HTMLDivElement>) => {
     e.stopPropagation();
     if (svg || onControls(e.target)) return;
@@ -238,13 +315,19 @@ export function Lightbox({ url = '', svg, name, gallery, onQuote, quoted, onClos
   };
 
   const save = (how: (url: string, name?: string) => Promise<void>) => () => {
-    how(url, name).catch(() => setNote(t('lightbox.saveFailed')));
+    how(activeUrl, activeName).catch(() => setNote(t('lightbox.saveFailed')));
   };
 
   const zoomed = view.scale > 1;
-  const hasGallery = !svg && !!gallery && gallery.total > 1;
-  const ready = Boolean(svg || url);
-  return createPortal(
+  const ready = Boolean(svg || activeUrl);
+  const isQuoted = typeof quoted === 'function' ? quoted(activeSlide) : Boolean(quoted);
+  const imgTransform = zoomed
+    ? `translate(${view.x}px, ${view.y}px) scale(${view.scale})`
+    : swipeOffset
+      ? `translate3d(${swipeOffset}px, 0, 0)`
+      : undefined;
+
+  const content = (
     <div
       ref={rootRef}
       className={`lightbox${svg ? ' lightbox-diagram' : ''}${zoomed ? ' zoomed' : ''}`}
@@ -257,44 +340,84 @@ export function Lightbox({ url = '', svg, name, gallery, onQuote, quoted, onClos
       onPointerCancel={onPointerEnd}
       onClick={onClick}
     >
+      {!svg && (activeLabel || hasGallery) && (
+        <div className="lightbox-header" data-testid="lightbox-header">
+          {activeLabel && <span className="lightbox-filename" title={activeName}>{activeLabel}</span>}
+          {hasGallery && (
+            <span className="lightbox-counter lightbox-count" data-testid="lightbox-counter" aria-live="polite">
+              {currentIndex + 1} / {totalSlides}
+            </span>
+          )}
+        </div>
+      )}
       <div className="lightbox-stage" ref={stageRef}>
+        {hasGallery && (
+          <button
+            type="button"
+            className="lightbox-nav is-prev"
+            data-testid="lightbox-prev"
+            aria-label={t('lightbox.prev')}
+            title={t('lightbox.prevKey')}
+            disabled={!canPrev}
+            onClick={goPrev}
+          >
+            <IconChevron size={18} />
+          </button>
+        )}
         {svg ? <div ref={drawingRef} className="lightbox-vector"
           style={{ ...(rest ? { width: rest.width, height: rest.height } : { visibility: 'hidden' }), transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` }}
-          dangerouslySetInnerHTML={{ __html: svg }} /> : url ? <img
+          dangerouslySetInnerHTML={{ __html: svg }} /> : activeUrl ? <img
           ref={imgRef}
-          src={url}
-          alt={t('lightbox.alt')}
+          src={activeUrl}
+          alt={activeLabel || t('lightbox.alt')}
           draggable={false}
           onLoad={fit}
           style={{
             ...(rest ? { width: rest.width, height: rest.height } : { visibility: 'hidden' }),
-            ...(zoomed ? { transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})` } : {}),
+            ...(imgTransform ? { transform: imgTransform } : {}),
           }}
         /> : gallery?.failed ? (
           <div className="lightbox-status" role="status">{t('view.imageFailed')}</div>
         ) : (
           <span className="spinner lightbox-spinner" role="status" aria-label={t('view.imageLoading')} />
         )}
+        {hasGallery && (
+          <button
+            type="button"
+            className="lightbox-nav is-next"
+            data-testid="lightbox-next"
+            aria-label={t('lightbox.next')}
+            title={t('lightbox.nextKey')}
+            disabled={!canNext}
+            onClick={goNext}
+          >
+            <IconChevron size={18} />
+          </button>
+        )}
       </div>
+      {inlineGallery && inlineGallery.length > 1 && (
+        <div className="lightbox-filmstrip" data-testid="lightbox-filmstrip" role="tablist" aria-label={t('lightbox.galleryCount', inlineGallery.length)}>
+          {inlineGallery.map((item, idx) => (
+            <button
+              key={`${item.url}-${idx}`}
+              type="button"
+              role="tab"
+              aria-selected={idx === safeIndex}
+              className={`lightbox-film-item${idx === safeIndex ? ' is-active' : ''}`}
+              aria-label={item.label || shortName(item.name) || `${idx + 1}`}
+              title={item.name || item.label}
+              onClick={() => setSlideIndex(idx)}
+            >
+              <img src={item.url} alt={item.label || shortName(item.name) || ''} />
+            </button>
+          ))}
+        </div>
+      )}
       <div className="lightbox-bar" role="toolbar" aria-label={t('lightbox.toolbar')}>
         {note && (
           <span className="lightbox-note" role="status">
             {note}
           </span>
-        )}
-        {hasGallery && (
-          <>
-            <button type="button" aria-label={t('lightbox.prev')} title={t('lightbox.prevKey')} disabled={gallery.index <= 0} onClick={() => gallery.onStep(-1)}>
-              <IconArrowLeft size={17} />
-            </button>
-            <span className="lightbox-count" aria-live="polite">
-              {gallery.index + 1} / {gallery.total}
-            </span>
-            <button type="button" aria-label={t('lightbox.next')} title={t('lightbox.nextKey')} disabled={gallery.index >= gallery.total - 1} onClick={() => gallery.onStep(1)}>
-              <IconArrowRight size={17} />
-            </button>
-            <span className="lightbox-sep" aria-hidden="true" />
-          </>
         )}
         <button type="button" aria-label={t('lightbox.zoomOut')} title={t('lightbox.zoomOutKey')} disabled={!zoomed || !ready} onClick={() => zoom(1 / STEP)}>
           <IconMinus size={17} />
@@ -312,15 +435,15 @@ export function Lightbox({ url = '', svg, name, gallery, onQuote, quoted, onClos
         <span className="lightbox-sep" aria-hidden="true" />
         {isSvg ? (
           <>
-            <button type="button" className="lightbox-save" aria-label={t('lightbox.svg')} title={t('lightbox.svg')} disabled={!url} onClick={save(savePicture)}>
+            <button type="button" className="lightbox-save" aria-label={t('lightbox.svg')} title={t('lightbox.svg')} disabled={!activeUrl} onClick={save(savePicture)}>
               <IconDownload size={16} /> SVG
             </button>
-            <button type="button" className="lightbox-save" aria-label={t('lightbox.png')} title={t('lightbox.png')} disabled={!url} onClick={save(savePictureAsPng)}>
+            <button type="button" className="lightbox-save" aria-label={t('lightbox.png')} title={t('lightbox.png')} disabled={!activeUrl} onClick={save(savePictureAsPng)}>
               <IconDownload size={16} /> PNG
             </button>
           </>
         ) : (
-          <button type="button" aria-label={t('common.download')} title={t('common.download')} disabled={!url} onClick={save(savePicture)}>
+          <button type="button" aria-label={t('common.download')} title={t('common.download')} disabled={!activeUrl} onClick={save(savePicture)}>
             <IconDownload size={17} />
           </button>
         )}
@@ -329,17 +452,17 @@ export function Lightbox({ url = '', svg, name, gallery, onQuote, quoted, onClos
             <span className="lightbox-sep" aria-hidden="true" />
             <button
               type="button"
-              className={`lightbox-quote${quoted ? ' quoted' : ''}`}
-              aria-label={t(quoted ? 'lightbox.quoted' : 'view.quoteImage')}
-              title={t(quoted ? 'lightbox.quoted' : 'view.quoteImage')}
+              className={`lightbox-quote${isQuoted ? ' quoted' : ''}`}
+              aria-label={t(isQuoted ? 'lightbox.quoted' : 'view.quoteImage')}
+              title={t(isQuoted ? 'lightbox.quoted' : 'view.quoteImage')}
               disabled={!ready}
               onClick={() => {
-                onQuote();
+                onQuote(activeSlide);
                 onClose();
               }}
             >
               <IconQuote size={15} />
-              <span>{t(quoted ? 'lightbox.quoted' : 'lightbox.quote')}</span>
+              <span>{t(isQuoted ? 'lightbox.quoted' : 'lightbox.quote')}</span>
             </button>
           </>
         )}
@@ -348,6 +471,8 @@ export function Lightbox({ url = '', svg, name, gallery, onQuote, quoted, onClos
       <button type="button" className="lightbox-close" aria-label={t('common.close')} onClick={onClose}>
         <IconClose size={18} />
       </button>
-    </div>, document.body,
+    </div>
   );
+
+  return portal && typeof document !== 'undefined' ? createPortal(content, document.body) : content;
 }

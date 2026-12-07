@@ -3327,6 +3327,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
               }}
               // A message names another thread in passing; the link opens it like a pick in the list.
               threads={threads}
+              agents={agents}
+              supervising={Boolean(selected.supervision?.active)}
               onOpenThread={openThreadById}
               hasOlder={hasOlder}
               loadingOlder={loadingOlder}
@@ -3422,7 +3424,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }
         {!onPage && !(host && !hostUp) && (
         <div className={`composer-slot${voice.state.active || voice.state.error ? ' voice-mode' : ''}`}>
         {selectedId && <WorkSummary items={workSources} />}
-        {selected && !onPage && !voice.state.active && <TopicSupervisionDock api={api} thread={selected} threads={threads} onOpenThread={openThreadById} onRefresh={refreshThreads} onError={handleError} />}
+        {selected && !onPage && !voice.state.active && <TopicSupervisionDock api={api} thread={selected} threads={threads} agents={agents} onOpenThread={openThreadById} onRefresh={refreshThreads} onError={handleError} />}
         {(voice.state.active || voice.state.error) && <VoiceOrb session={voice.state} provider={agentLabel(voice.state.providerId ?? selected?.agent ?? '')}
           levels={voice.levels} empty={timeline.items.length === 0} awaitingApproval={Boolean(waitingOn) || teamWaiting}
           tasks={[...(running && selected ? [{ id: selected.id, title: selected.title, since: selected.runningSince }] : []), ...(coordination?.members.filter(m => m.thread?.status === 'running').map(m => ({ id: m.id, title: m.name, since: m.thread?.runningSince })) ?? [])]}

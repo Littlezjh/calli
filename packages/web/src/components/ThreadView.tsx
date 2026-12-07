@@ -5,7 +5,7 @@ import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '
 import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { channelRows, hydrateHistoryFiles } from '../timeline';
 import { advanceStatus } from '../advance';
-import { ApiError, type Api, type Thread } from '../api';
+import { ApiError, type AgentInfo, type Api, type Thread } from '../api';
 import { hydrateWork, HistoryClient, type HistoryDetail, type HistoryWork, type ResourceKind, type WorkFiles } from '../history';
 import { Children, createContext, Fragment, isValidElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
@@ -68,16 +68,19 @@ import {
   type WorkSection,
 } from '../timeline';
 import { VoiceCloud } from './VoiceOrb';
-import { Lightbox } from './Lightbox';
+import { Lightbox, type LightboxImage } from './Lightbox';
+import { ImageStrip } from './ImageStrip';
+import { extractWorkImagePaths } from '../work-images';
 import { ImageQuoteOverlay, NoteImageThumb } from './NoteImageThumb';
 import { PlanCopyButton, PlanDownloadButton } from './plan-tools';
 import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconImage, IconInfo, IconPaperclip, IconQuote, IconRead, IconRefresh, IconSparkle, IconTray, IconWorktree } from './icons';
-import { groupSupervisionItems, silentSupervisionTurn } from '../supervision';
+import { groupSupervisionItems, patrolTurnMeta, silentSupervisionTurn, type PatrolTurnMeta } from '../supervision';
 import {
   SilentSupervisionTurn,
   SupervisionAnswerGroup,
   SupervisionBranchCards,
   SupervisionInstructionCard,
+  SupervisionPatrolCard,
   SupervisionStopLine,
   SupervisionWatchLine,
 } from './SupervisionFeed';
@@ -164,6 +167,10 @@ interface Props {
    * be opened (a peek, a panel).
    */
   threads?: Array<Pick<Thread, 'id' | 'title'> & Partial<Thread>>;
+  /** Configured agents on the host, used to draw agent icons & labels on inline dispatch cards. */
+  agents?: AgentInfo[];
+  /** Whether continuous supervision watch is currently armed on this thread. */
+  supervising?: boolean;
   /** Opens the thread such a mention names, as the person's own navigation would. */
   onOpenThread?: (threadId: string) => void;
   /** The history this view was built from; an edit is sent against it. */
@@ -180,7 +187,7 @@ const NEAR_TOP_PX = 600;
 /** Nearest scrollable container for a thread: panel scrollers first, falling back to the main page scroller. */
 const THREAD_SCROLLER = '.chat-flow, .agent-panel-body, .thread-peek-body, .side-chat-body, .scroller';
 
-export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onQuoteImage, quotedImageNumbers, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, advance, memberThreadId, onOpenMemberThread, threads, onOpenThread }: Props) {
+export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onQuoteImage, quotedImageNumbers, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, advance, memberThreadId, onOpenMemberThread, threads, agents, supervising, onOpenThread }: Props) {
   const machineId = useReferenceMachine(historyApi?.demo ? null : historyApi);
   const sourceTitle = historyTitle ?? threads?.find(thread => thread.id === historyThreadId)?.title ?? historyThreadId ?? '';
   const [selection, setSelection] = useState<{ text: string; turnId: string } | null>(null);
@@ -222,7 +229,14 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
     return client;
   }, [historyApi, historyThreadId]);
   const items = useMemo(() => loadedFiles.client === historyClient ? hydrateHistoryFiles(originalItems, loadedFiles.files) : originalItems, [originalItems, loadedFiles, historyClient]);
-  type LightboxState = { url: string; name?: string; quoteImage?: NoteImage; gallery?: { images: ImageRef[]; index: number; failed?: boolean } };
+  type LightboxState = {
+    url: string;
+    name?: string;
+    quoteImage?: NoteImage;
+    images?: LightboxImage[];
+    initialIndex?: number;
+    gallery?: { images: ImageRef[]; index: number; failed?: boolean };
+  };
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
   const lightboxRef = useRef<LightboxState | null>(null);
   lightboxRef.current = lightbox;
@@ -243,6 +257,21 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
   const show = useCallback((url: string, name?: string, quoteImage?: NoteImage) => {
     release();
     const next: LightboxState = { url, name, quoteImage };
+    lightboxRef.current = next;
+    setLightbox(next);
+  }, [release]);
+  const openGallery = useCallback((images: LightboxImage[], initialIndex = 0) => {
+    if (!images.length) return;
+    release();
+    const safeIdx = Math.max(0, Math.min(images.length - 1, initialIndex));
+    const current = images[safeIdx]!;
+    const next: LightboxState = {
+      url: current.url,
+      name: current.name,
+      quoteImage: current.name ? { kind: 'file', path: current.name } : undefined,
+      images,
+      initialIndex: safeIdx,
+    };
     lightboxRef.current = next;
     setLightbox(next);
   }, [release]);
@@ -442,7 +471,7 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
   // newer turn is running). Where the agent can end a copy at an earlier turn, every answer offers one.
   const lastActionsKey = [...items].reverse().find((it) => it.kind === 'actions')?.key ?? null;
 
-  const renderItems = (list: Item[]) =>
+  const renderItems = (list: Item[], patrolMeta?: PatrolTurnMeta | null) =>
     groupSupervisionItems(list).map((entry) => {
       if (entry.kind === 'supervision-answers') {
         return (
@@ -461,6 +490,8 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
             key={entry.key}
             entries={entry.entries}
             threads={threads}
+            agents={agents}
+            supervising={supervising}
             onOpenThread={onOpenThread}
           />
         );
@@ -564,13 +595,22 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
           return <TraceLine key={item.key} mark={questionTrace(item)} />;
         case 'proposal':
           return <ProposalCard key={item.key} text={item.text} streaming={!item.done} />;
-        case 'assistant':
+        case 'assistant': {
           if (!item.text) return null;
-          return <AssistantMessage key={item.key} messageKey={item.key} text={item.text} done={item.done} roots={roots} loadFile={loadFile} onOpen={show} threadLinks={threadLinks} />;
+          const body = <AssistantMessage key={item.key} messageKey={item.key} text={item.text} done={item.done} roots={roots} loadFile={loadFile} onOpenGallery={openGallery} threadLinks={threadLinks} />;
+          if (patrolMeta) {
+            return (
+              <SupervisionPatrolCard key={item.key} meta={patrolMeta}>
+                {body}
+              </SupervisionPatrolCard>
+            );
+          }
+          return body;
+        }
         case 'plan':
           return <PlanCard key={item.key} item={item} />;
         case 'work':
-          return <WorkGroup key={item.key} item={item} roots={roots} thoughtLive={!item.done && !workHasFollowingOutput(list, idx, item.turnId)} />;
+          return <WorkGroup key={item.key} item={item} roots={roots} loadFile={loadFile} onOpenGallery={openGallery} thoughtLive={!item.done && !workHasFollowingOutput(list, idx, item.turnId)} />;
         case 'waiting':
           return <TurnWaiting key={item.key} item={item} />;
         case 'approval':
@@ -691,7 +731,8 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
               </SilentSupervisionTurn>
             );
           }
-          return <Fragment key={g.items[0].key}>{renderItems(g.items)}</Fragment>;
+          const patrol = patrolTurnMeta(g.items);
+          return <Fragment key={g.items[0].key}>{renderItems(g.items, patrol)}</Fragment>;
         })}
         {advance && <div className="advance-line">
           <span role="status">{advanceStatus(advance)}</span>
@@ -704,9 +745,21 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
         <Lightbox
           url={lightbox.url}
           name={lightbox.name}
+          images={lightbox.images}
+          initialIndex={lightbox.initialIndex}
           gallery={lightbox.gallery ? { index: lightbox.gallery.index, total: lightbox.gallery.images.length, failed: lightbox.gallery.failed, onStep: stepGallery } : undefined}
-          onQuote={onQuoteImage && lightbox.quoteImage ? () => onQuoteImage(lightbox.quoteImage!) : undefined}
-          quoted={lightbox.quoteImage ? quotedImageNumbers?.has(noteImageKey(lightbox.quoteImage)) : false}
+          onQuote={
+            onQuoteImage && (lightbox.images?.some((im) => Boolean(im.name)) || lightbox.quoteImage)
+              ? (active) => {
+                  const ref: NoteImage | undefined = active?.name ? { kind: 'file', path: active.name } : lightbox.quoteImage;
+                  if (ref) onQuoteImage(ref);
+                }
+              : undefined
+          }
+          quoted={(active) => {
+            const ref: NoteImage | undefined = active?.name ? { kind: 'file', path: active.name } : lightbox.quoteImage;
+            return ref ? Boolean(quotedImageNumbers?.has(noteImageKey(ref))) : false;
+          }}
           onClose={closeLightbox}
         />
       )}
@@ -1271,18 +1324,25 @@ function useFileOpen(path: string) {
 }
 
 /** How a finished answer's own pictures are fetched and opened, for the strips placed in its text. */
-const FileImages = createContext<{ roots: string[]; load: (path: string) => Promise<Blob>; onOpen: (url: string, name?: string, quoteImage?: NoteImage) => void } | null>(null);
+const FileImages = createContext<{ roots: string[]; load: (path: string) => Promise<Blob>; onOpenGallery: (images: LightboxImage[], index: number) => void } | null>(null);
 
 /** A `div` in an answer is a strip of its pictures, put after the passage that names them. */
 function MarkdownDiv({ node: _node, ...props }: ComponentProps<'div'> & { node?: unknown }) {
   const images = useContext(FileImages);
+  const pictures = useContext(Pictures);
   const paths = stripPaths(props as { className?: string; 'data-paths'?: unknown });
   if (!paths) return <div {...props} />;
   if (!images) return null;
   return (
-    <div className="file-images">
-      {paths.map((path) => <FileImage key={path} path={path} roots={images.roots} load={images.load} onOpen={images.onOpen} />)}
-    </div>
+    <ImageStrip
+      paths={paths}
+      roots={images.roots}
+      load={images.load}
+      onOpenGallery={images.onOpenGallery}
+      quoteImage={pictures?.quoteImage}
+      quotedImageNumbers={pictures?.quotedImageNumbers}
+      variant="answer"
+    />
   );
 }
 
@@ -1347,7 +1407,7 @@ interface AssistantProps {
   done: boolean;
   roots: string[];
   loadFile: (path: string) => Promise<Blob>;
-  onOpen: (url: string, name?: string, quoteImage?: NoteImage) => void;
+  onOpenGallery: (images: LightboxImage[], index: number) => void;
   /** Names of the other threads this message may cite; `null` where none can be linked. */
   threadLinks?: ThreadLinkIndex | null;
 }
@@ -1356,7 +1416,7 @@ interface AssistantProps {
  * Parsing Markdown is the costly part of rendering a thread, and every streamed event re-renders
  * the list. Memoising on the props means only the message being written is parsed again.
  */
-const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loadFile, onOpen, messageKey, threadLinks }: AssistantProps) {
+const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loadFile, onOpenGallery, messageKey, threadLinks }: AssistantProps) {
   // Looked for once the message is complete: a path that is still being typed would not be found.
   const plugins = useMemo(() => {
     const mentions = threadLinks ? threadMentions(threadLinks) : null;
@@ -1364,7 +1424,7 @@ const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loa
     const list = mentions ? [...MARKDOWN_PLUGINS, mentions] : MARKDOWN_PLUGINS;
     return places.length ? [...list, placeImages(places)] : list;
   }, [done, text, roots, threadLinks]);
-  const images = useMemo(() => ({ roots, load: loadFile, onOpen }), [roots, loadFile, onOpen]);
+  const images = useMemo(() => ({ roots, load: loadFile, onOpenGallery }), [roots, loadFile, onOpenGallery]);
   return (
     <div className="row assistant" data-message-key={messageKey}>
       <div className="markdown">
@@ -1434,66 +1494,7 @@ const DeliveredNote = memo(function DeliveredNote({ turnId, note, text, memberTh
   );
 });
 
-/** An image file the answer points at. Shown only if the daemon confirms it is one; the name
- * stays behind as the record of it when it cannot be read, the words that named it being gone. */
-function FileImage({ path, roots, load, onOpen }: { path: string; roots: string[]; load: (path: string) => Promise<Blob>; onOpen: (url: string, name?: string, quoteImage?: NoteImage) => void }) {
-  const pictures = useContext(Pictures);
-  const [url, setUrl] = useState<string | null>(null);
-  const [gone, setGone] = useState(false);
-  const [canOverlay, setCanOverlay] = useState(false);
-
-  useEffect(() => {
-    let alive = true;
-    let made: string | null = null;
-    setCanOverlay(false);
-    load(path)
-      .then(pictureUrl)
-      .then((address) => {
-        if (!alive) return void URL.revokeObjectURL(address);
-        made = address;
-        setUrl(made);
-      })
-      .catch(() => {
-        if (alive) setGone(true); // not an image, not in this thread's directory, or gone
-      });
-    return () => {
-      alive = false;
-      if (made) URL.revokeObjectURL(made);
-    };
-  }, [path, load]);
-
-  if (!url) {
-    if (!gone) return <figure className="file-image loading" aria-hidden="true" />;
-    return (
-      <figure className="file-image missing">
-        <figcaption title={path}>{relativePath(path, roots)} · {t('view.imageFailed')}</figcaption>
-      </figure>
-    );
-  }
-  const ref: NoteImage = { kind: 'file', path };
-  const quotedNumber = pictures?.quotedImageNumbers?.get(noteImageKey(ref));
-  return (
-    <figure className="file-image">
-      <span className={`img-frame${quotedNumber !== undefined ? ' is-quoted' : ''}`}>
-        <button type="button" className="img-open" onClick={() => onOpen(url, path, ref)} aria-label={t('view.enlargePath', path)}>
-          <img
-            src={url}
-            alt={path}
-            onLoad={(e) => setCanOverlay(e.currentTarget.clientWidth >= 64 && e.currentTarget.clientHeight >= 56)}
-          />
-        </button>
-        {pictures?.quoteImage && (canOverlay || quotedNumber !== undefined) && (
-          <ImageQuoteOverlay
-            quotedNumber={quotedNumber}
-            downloadUrl={url}
-            downloadName={path}
-            onQuote={() => pictures.quoteImage!(ref)}
-          />
-        )}
-      </span>
-    </figure>
-  );
-}
+/** The picture on the user's own bubble or referenced inline. */
 
 /**
  * A plan in the thread as a document, not a card: a quiet plan label, the plan's own text flowing
@@ -1773,7 +1774,19 @@ function WorkLabel({ item }: { item: Extract<Item, { kind: 'work' }> }) {
   return <span className="work-label">{label}</span>;
 }
 
-function WorkGroup({ item, roots, thoughtLive = !item.done }: { item: Extract<Item, { kind: 'work' }>; roots: string[]; thoughtLive?: boolean }) {
+function WorkGroup({
+  item,
+  roots,
+  loadFile,
+  onOpenGallery,
+  thoughtLive = !item.done,
+}: {
+  item: Extract<Item, { kind: 'work' }>;
+  roots: string[];
+  loadFile: (path: string) => Promise<Blob>;
+  onOpenGallery: (images: LightboxImage[], index: number) => void;
+  thoughtLive?: boolean;
+}) {
   // Open while the turn runs so progress is visible. Stopped turns stay open:
   // their interrupted thoughts are the user's history, not a completed work summary.
   const [open, setOpen] = useState(item.stopped || (!item.done && !item.deferred));
@@ -1810,6 +1823,10 @@ function WorkGroup({ item, roots, thoughtLive = !item.done }: { item: Extract<It
   const sections = workSections(entries);
   const activeSteps = running ? entries.flatMap((e) => (e.kind === 'step' && stepActive(e.step) ? [e.step] : [])) : [];
   const activeTitle = activeSteps.length ? (stepCommand(activeSteps[0]) || activeSteps[0].title || t('step.running')) : '';
+  const foldImages = useMemo(
+    () => extractWorkImagePaths(entries, { roots, extraFiles: item.files, precomputed: item.images }),
+    [entries, roots, item.files, item.images],
+  );
   return (
     <div className="row work">
       <button className="work-toggle" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
@@ -1819,6 +1836,15 @@ function WorkGroup({ item, roots, thoughtLive = !item.done }: { item: Extract<It
         {!open && activeSteps.length > 0 && <span className="work-active" title={activeTitle}>· {t('view.runningSteps', activeSteps.length, activeTitle)}</span>}
         <IconChevron size={14} open={open} />
       </button>
+      {foldImages.length > 0 && (
+        <ImageStrip
+          paths={foldImages}
+          roots={roots}
+          load={loadFile}
+          onOpenGallery={onOpenGallery}
+          variant="fold"
+        />
+      )}
       {open && (
         <div className="work-body">
           <ResourceStatus resource={resource} />

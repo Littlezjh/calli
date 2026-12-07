@@ -1,6 +1,7 @@
-/* Topic main-chat supervision timeline elements and Persona-inspired dock strip.
+/*
+ * Topic main-chat supervision timeline elements and LoopX Mist Blue bottom dock strip.
  * Strictly scoped under .tsup-* to prevent style clobbering (docs/LESSONS.md #9).
- * Uses only theme variables defined at the top of styles.css. */
+ */
 
 .tsup-row {
   display: flex;
@@ -16,64 +17,243 @@
   gap: 8px;
 }
 
-/* Inline branch handoff card in the main timeline (Persona Screenshot 1 aesthetic). */
+/* ---------- 1. Flat inline dispatched branch card (LoopX Screenshot style) ---------- */
+
 .tsup-handoff-card {
   display: flex;
-  align-items: center;
-  gap: 12px;
+  flex-direction: column;
   width: 100%;
-  min-height: 56px;
-  padding: 11px 14px;
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: 10px;
   background: var(--surface);
   color: var(--text);
-  text-align: left;
-  box-shadow: var(--shadow-card);
-  transition: border-color 0.12s ease;
+  overflow: hidden;
+  transition: border-color 0.12s ease, background 0.12s ease;
 }
 
-.tsup-handoff-card.interactive {
-  cursor: pointer;
+.tsup-handoff-card.is-waiting {
+  border-color: color-mix(in srgb, var(--warn) 38%, var(--border));
+}
+
+.tsup-handoff-card.is-error {
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
 }
 
 .tsup-handoff-card.interactive:hover {
   border-color: var(--border-strong);
-  background: var(--surface-2);
 }
 
-.tsup-handoff-lead {
-  width: 34px;
-  height: 34px;
-  border-radius: var(--radius-pill);
-  background: var(--user-bg);
-  color: var(--text);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex: none;
+.tsup-handoff-card.is-waiting.interactive:hover {
+  border-color: color-mix(in srgb, var(--warn) 56%, var(--border));
 }
 
-.tsup-handoff-meta {
+.tsup-dispatch-main {
   display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  min-width: 0;
+}
+
+.tsup-dispatch-hit {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  text-align: left;
+  font: inherit;
+}
+
+button.tsup-dispatch-hit {
+  cursor: pointer;
+}
+
+.tsup-dispatch-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 0.84rem;
+  line-height: 1.38;
+  min-width: 0;
+}
+
+.tsup-dispatch-title-wrap {
+  display: inline-flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
-  font-size: 0.76rem;
-  color: var(--muted);
+  max-width: 100%;
 }
 
-.tsup-handoff-time {
+.tsup-dispatch-branch {
+  color: var(--faint);
+  font-size: 0.82rem;
+  flex: none;
+}
+
+.tsup-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--muted);
+  flex: none;
+}
+
+.tsup-status-dot.is-waiting {
+  background: var(--warn);
+}
+
+.tsup-status-dot.is-running {
+  background: #3b63b8;
+  animation: tsupBreathe 2.2s ease-in-out infinite;
+}
+
+.tsup-status-dot.is-done {
+  background: var(--positive);
+}
+
+.tsup-status-dot.is-error {
+  background: var(--danger);
+}
+
+@keyframes tsupBreathe {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.86); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tsup-status-dot.is-running,
+  .tsup-dock-dot.running {
+    animation: none;
+  }
+}
+
+.tsup-dispatch-sep {
+  color: var(--faint);
+}
+
+.tsup-dispatch-status {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.tsup-dispatch-status.is-waiting {
+  color: var(--warn);
+}
+
+.tsup-dispatch-status.is-running {
+  color: #3b63b8;
+}
+
+.tsup-dispatch-status.is-done {
+  color: var(--positive);
+}
+
+.tsup-dispatch-status.is-error {
+  color: var(--danger);
+}
+
+.tsup-sup-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: rgba(22, 163, 74, 0.1);
+  color: #15803d;
+  font-size: 0.72rem;
+  font-weight: 550;
+  flex: none;
+}
+
+.tsup-dispatch-time {
+  font-size: 0.75rem;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.tsup-dispatch-arrow {
+  margin-left: auto;
+  color: var(--faint);
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.tsup-dispatch-meta {
+  padding-left: 24px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 0.75rem;
+  color: var(--muted);
+  min-width: 0;
+}
+
+.tsup-dispatch-agent {
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.tsup-dispatch-meta-item {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-/* Unified expandable auto-answer capsule (Persona AnsweredLine + batch collapse). */
+.tsup-dispatch-detail-btn {
+  flex: none;
+  min-height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.75rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.tsup-dispatch-detail-btn:hover {
+  background: var(--hover);
+  border-color: var(--border-strong);
+}
+
+.tsup-dispatch-reason {
+  padding: 7px 14px;
+  font-size: 0.78rem;
+  font-weight: 500;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.tsup-dispatch-reason.is-warn {
+  border-top: 1px solid color-mix(in srgb, var(--warn) 22%, var(--border));
+  background: color-mix(in srgb, var(--warn) 6%, var(--surface));
+  color: var(--warn);
+}
+
+.tsup-dispatch-reason.is-error {
+  border-top: 1px solid color-mix(in srgb, var(--danger) 24%, var(--border));
+  background: color-mix(in srgb, var(--danger) 6%, var(--surface));
+  color: var(--danger);
+}
+
+/* ---------- 2. Unified expandable auto-answer capsule ---------- */
+
 .tsup-answer-box {
   display: flex;
   flex-direction: column;
@@ -159,7 +339,8 @@
   border-top: 1px solid var(--border);
 }
 
-/* Generic collapsible supervision pill (silent turns & 3+ collapsed handoff group). */
+/* ---------- 3. Collapsible pills & borderless routine background fold ---------- */
+
 .tsup-pill {
   display: inline-flex;
   align-items: center;
@@ -175,13 +356,39 @@
   line-height: 1.35;
   cursor: pointer;
   text-align: left;
-  transition: border-color 0.12s ease;
+  transition: border-color 0.12s ease, background 0.12s ease;
 }
 
 .tsup-pill:hover {
   background: var(--hover);
   border-color: var(--border);
   color: var(--text);
+}
+
+/* LoopX quiet borderless routine fold line (`> 已在后台处理 ... ⌄`). */
+.tsup-pill.tsup-routine-toggle {
+  padding: 4px 8px 4px 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--faint);
+  font-size: 0.78rem;
+}
+
+.tsup-pill.tsup-routine-toggle:hover {
+  background: color-mix(in srgb, var(--hover) 65%, transparent);
+  color: var(--muted);
+}
+
+.tsup-pill.tsup-routine-toggle .tsup-pill-title {
+  color: inherit;
+  font-weight: 500;
+}
+
+.tsup-routine-quote {
+  font-family: var(--mono);
+  color: var(--faint);
+  flex: none;
 }
 
 .tsup-pill-icon {
@@ -243,7 +450,107 @@
   word-break: break-word;
 }
 
-/* Collapsed instruction card sent from main chat to a sub-branch (Persona Screenshot 1 aesthetic). */
+/* ---------- 4. @督办巡检 inline soft-grey patrol card (LoopX Screenshot style) ---------- */
+
+.tsup-patrol-card {
+  width: min(540px, 100%);
+  padding: 11px 14px;
+  border-radius: 14px;
+  background: #f4f5f7;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tsup-patrol-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 0.78rem;
+  line-height: 1.3;
+}
+
+.tsup-patrol-tag {
+  color: #1677ff;
+  font-weight: 600;
+}
+
+.tsup-patrol-chip {
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  font-size: 0.72rem;
+  font-weight: 550;
+}
+
+.tsup-patrol-chip.is-warn {
+  background: rgba(194, 65, 12, 0.12);
+  color: #c2410c;
+}
+
+.tsup-patrol-chip.is-info {
+  background: #e8f3ff;
+  color: #1677ff;
+}
+
+.tsup-patrol-chip.is-ok {
+  background: rgba(22, 163, 74, 0.12);
+  color: #15803d;
+}
+
+.tsup-patrol-time {
+  font-size: 0.72rem;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.tsup-patrol-body {
+  font-size: 0.85rem;
+  line-height: 1.55;
+  color: var(--text);
+  min-width: 0;
+}
+
+.tsup-patrol-body .row.assistant {
+  margin: 0;
+  padding: 0;
+}
+
+.tsup-patrol-body .markdown > :first-child {
+  margin-top: 0;
+}
+
+.tsup-patrol-body .markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.tsup-patrol-body.clamped {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.tsup-patrol-toggle {
+  align-self: flex-start;
+  border: 0;
+  background: transparent;
+  padding: 2px 0;
+  min-height: 24px;
+  color: #1677ff;
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .tsup-patrol-toggle:hover {
+    text-decoration: underline;
+  }
+}
+
+/* ---------- 5. Collapsed instruction card & quiet marks ---------- */
+
 .tsup-say {
   width: 100%;
   max-width: 100%;
@@ -283,7 +590,7 @@
   padding: 2px 4px;
   margin: -2px -4px;
   border-radius: var(--radius-sm);
-  color: var(--syn-title);
+  color: var(--link);
   font: inherit;
   font-weight: 500;
   cursor: pointer;
@@ -333,7 +640,7 @@
   padding: 2px 0;
   border: none;
   background: transparent;
-  color: var(--syn-title);
+  color: var(--link);
   font-size: 0.8rem;
   cursor: pointer;
 }
@@ -357,7 +664,6 @@
   transform: rotate(-90deg);
 }
 
-/* Recurring wake / watch quiet line in timeline. */
 .tsup-watch-line {
   display: inline-flex;
   align-items: center;
@@ -369,23 +675,24 @@
   padding: 3px 2px;
 }
 
-/* Silent supervision turn fold (whole background check turn collapsed into one pill). */
 .tsup-silent-wrap {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   margin: 4px 0;
 }
 
 .tsup-silent-body {
-  padding-left: 12px;
+  margin-left: 10px;
+  padding: 4px 0 4px 12px;
   border-left: 2px solid var(--border);
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
 
-/* Persona Screenshot 1 bottom dock: faded loop line above clean 3-pill strip. */
+/* ---------- 6. Bottom Dock: LoopX Mist Blue frameless pills & popover ---------- */
+
 .tsup-dock {
   display: flex;
   flex-direction: column;
@@ -442,7 +749,7 @@
 .tsup-dock-pills {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   max-width: 100%;
   overflow-x: auto;
   scrollbar-width: none;
@@ -455,30 +762,50 @@
 .tsup-dock-pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  min-height: 32px;
+  gap: 6px;
+  min-height: 30px;
   padding: 4px 12px;
-  border: 1px solid var(--border);
+  border: 0;
   border-radius: var(--radius-pill);
-  background: var(--surface);
+  background: #f1f2f4;
   color: var(--muted);
   font-size: 0.78rem;
-  font-weight: 500;
+  font-weight: 550;
   white-space: nowrap;
   cursor: pointer;
   flex: none;
-  transition: border-color 0.12s ease;
+  transition: background 0.12s ease, color 0.12s ease;
 }
 
 .tsup-dock-pill:hover {
-  background: var(--hover);
-  border-color: var(--border-strong);
+  background: var(--active);
   color: var(--text);
 }
 
-.tsup-dock-pill.attention {
-  color: var(--warn);
-  border-color: color-mix(in srgb, var(--warn) 38%, var(--border));
+/* Mist Blue pill when attention is needed (LoopX Screenshot style). */
+.tsup-dock-pill.is-needs.attention {
+  background: #e8f3ff;
+  color: #1677ff;
+}
+
+.tsup-dock-pill.is-needs.attention:hover {
+  background: #d8ebff;
+  color: #1677ff;
+}
+
+.tsup-dock-pill.is-needs.attention[aria-expanded='true'],
+.tsup-dock-pill.is-progress[aria-expanded='true'] {
+  background: #1677ff;
+  color: var(--on-color);
+}
+
+.tsup-dock-pill.is-progress[aria-expanded='true'] .tsup-dock-dot.running {
+  background: var(--on-color);
+}
+
+.tsup-dock-pill.is-done.is-unseen {
+  background: rgba(22, 163, 74, 0.1);
+  color: #15803d;
 }
 
 .tsup-dock-dot {
@@ -494,15 +821,17 @@
 }
 
 .tsup-dock-dot.running {
-  background: var(--positive);
+  background: #16a34a;
+  animation: tsupBreathe 2.2s ease-in-out infinite;
 }
 
-/* Popover panel listing single-row branch cards & in-place Needs-You actions. */
+/* ---------- 7. Popover tray & in-place decision cards ---------- */
+
 .tsup-pop {
-  width: min(368px, calc(100vw - 24px));
-  max-height: min(380px, 58vh);
+  width: min(388px, calc(100vw - 24px));
+  max-height: min(400px, 58vh);
   overflow-y: auto;
-  padding: 6px;
+  padding: 8px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -515,7 +844,8 @@
   gap: 8px;
   padding: 4px 8px 2px;
   font-size: 0.78rem;
-  color: var(--muted);
+  font-weight: 600;
+  color: var(--text);
 }
 
 .tsup-pop-status {
@@ -543,12 +873,12 @@
   min-height: 44px;
   padding: 8px 10px;
   border: 1px solid var(--border);
-  border-radius: var(--radius);
+  border-radius: 12px;
   background: var(--surface);
   color: var(--text);
   text-align: left;
   cursor: pointer;
-  transition: border-color 0.12s ease;
+  transition: border-color 0.12s ease, background 0.12s ease;
 }
 
 .tsup-branch-card:hover {
@@ -596,8 +926,9 @@
   flex: none;
   padding: 1px 7px;
   border-radius: var(--radius-pill);
-  background: var(--accent);
-  color: var(--accent-fg);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--muted);
   font-size: 0.68rem;
   font-weight: 500;
 }
@@ -613,12 +944,20 @@
   white-space: nowrap;
 }
 
-.tsup-branch-sub.warn {
+.tsup-branch-sub.is-waiting,
+.tsup-branch-sub.is-error {
   color: var(--warn);
 }
 
-.tsup-branch-sub.done {
+.tsup-branch-sub.is-done {
   color: var(--positive);
+}
+
+.tsup-branch-meta-tail {
+  color: var(--faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tsup-branch-open {
@@ -633,9 +972,9 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 8px 10px;
+  padding: 9px 10px;
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
+  border-radius: 10px;
   background: var(--surface-2);
   font-size: 0.78rem;
 }
@@ -679,11 +1018,11 @@
 .tsup-inline-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   min-height: 32px;
   padding: 4px 10px;
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
+  border-radius: 9px;
   background: var(--surface);
   color: var(--text);
   font-size: 0.76rem;
@@ -703,6 +1042,28 @@
 
 .tsup-inline-btn.primary:hover:not(:disabled) {
   opacity: 0.9;
+}
+
+.tsup-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  line-height: 1;
+}
+
+.tsup-inline-btn.primary .tsup-kbd {
+  border-color: transparent;
+  background: rgba(255, 255, 255, 0.2);
+  color: var(--accent-fg);
 }
 
 .tsup-rec-tag {
@@ -761,7 +1122,106 @@
   background: var(--hover);
 }
 
+/* ---------- Dark Theme Overrides ---------- */
+
+:root[data-theme='dark'] .tsup-status-dot.is-running,
+[data-theme='dark'] .tsup-status-dot.is-running {
+  background: #7ea6f8;
+}
+
+:root[data-theme='dark'] .tsup-dispatch-status.is-running,
+[data-theme='dark'] .tsup-dispatch-status.is-running {
+  color: #7ea6f8;
+}
+
+:root[data-theme='dark'] .tsup-sup-chip,
+[data-theme='dark'] .tsup-sup-chip,
+:root[data-theme='dark'] .tsup-dock-pill.is-done.is-unseen,
+[data-theme='dark'] .tsup-dock-pill.is-done.is-unseen {
+  background: rgba(52, 211, 153, 0.16);
+  color: #5eead4;
+}
+
+:root[data-theme='dark'] .tsup-patrol-card,
+[data-theme='dark'] .tsup-patrol-card {
+  background: rgba(255, 255, 255, 0.055);
+}
+
+:root[data-theme='dark'] .tsup-patrol-tag,
+[data-theme='dark'] .tsup-patrol-tag,
+:root[data-theme='dark'] .tsup-patrol-toggle,
+[data-theme='dark'] .tsup-patrol-toggle {
+  color: #6cb2ff;
+}
+
+:root[data-theme='dark'] .tsup-patrol-chip.is-warn,
+[data-theme='dark'] .tsup-patrol-chip.is-warn {
+  background: rgba(240, 147, 90, 0.16);
+  color: #f0935a;
+}
+
+:root[data-theme='dark'] .tsup-patrol-chip.is-info,
+[data-theme='dark'] .tsup-patrol-chip.is-info {
+  background: rgba(43, 127, 255, 0.18);
+  color: #6cb2ff;
+}
+
+:root[data-theme='dark'] .tsup-patrol-chip.is-ok,
+[data-theme='dark'] .tsup-patrol-chip.is-ok {
+  background: rgba(52, 211, 153, 0.16);
+  color: #5eead4;
+}
+
+:root[data-theme='dark'] .tsup-dock-pill,
+[data-theme='dark'] .tsup-dock-pill {
+  background: #2a2932;
+}
+
+:root[data-theme='dark'] .tsup-dock-pill.is-needs.attention,
+[data-theme='dark'] .tsup-dock-pill.is-needs.attention {
+  background: rgba(43, 127, 255, 0.18);
+  color: #6cb2ff;
+}
+
+:root[data-theme='dark'] .tsup-dock-pill.is-needs.attention:hover,
+[data-theme='dark'] .tsup-dock-pill.is-needs.attention:hover {
+  background: rgba(43, 127, 255, 0.26);
+}
+
+:root[data-theme='dark'] .tsup-dock-pill.is-needs.attention[aria-expanded='true'],
+[data-theme='dark'] .tsup-dock-pill.is-needs.attention[aria-expanded='true'],
+:root[data-theme='dark'] .tsup-dock-pill.is-progress[aria-expanded='true'],
+[data-theme='dark'] .tsup-dock-pill.is-progress[aria-expanded='true'] {
+  background: #2b7fff;
+  color: var(--on-color);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .tsup-status-dot.is-running { background: #7ea6f8; }
+  :root:not([data-theme='light']) .tsup-dispatch-status.is-running { color: #7ea6f8; }
+  :root:not([data-theme='light']) .tsup-sup-chip,
+  :root:not([data-theme='light']) .tsup-dock-pill.is-done.is-unseen { background: rgba(52, 211, 153, 0.16); color: #5eead4; }
+  :root:not([data-theme='light']) .tsup-patrol-card { background: rgba(255, 255, 255, 0.055); }
+  :root:not([data-theme='light']) .tsup-patrol-tag,
+  :root:not([data-theme='light']) .tsup-patrol-toggle { color: #6cb2ff; }
+  :root:not([data-theme='light']) .tsup-patrol-chip.is-warn { background: rgba(240, 147, 90, 0.16); color: #f0935a; }
+  :root:not([data-theme='light']) .tsup-patrol-chip.is-info { background: rgba(43, 127, 255, 0.18); color: #6cb2ff; }
+  :root:not([data-theme='light']) .tsup-patrol-chip.is-ok { background: rgba(52, 211, 153, 0.16); color: #5eead4; }
+  :root:not([data-theme='light']) .tsup-dock-pill { background: #2a2932; }
+  :root:not([data-theme='light']) .tsup-dock-pill.is-needs.attention { background: rgba(43, 127, 255, 0.18); color: #6cb2ff; }
+  :root:not([data-theme='light']) .tsup-dock-pill.is-needs.attention[aria-expanded='true'],
+  :root:not([data-theme='light']) .tsup-dock-pill.is-progress[aria-expanded='true'] { background: #2b7fff; color: var(--on-color); }
+}
+
+/* ---------- Mobile Touch Targets (>= 32px) ---------- */
+
 @media (max-width: 640px) {
+  .tsup-dispatch-meta {
+    padding-left: 16px;
+  }
+  .tsup-dispatch-detail-btn,
+  .tsup-patrol-toggle,
+  .tsup-dock-pill,
   .tsup-target-link,
   .tsup-expand-btn,
   .tsup-copy-btn,

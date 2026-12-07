@@ -484,3 +484,22 @@ test('partitionHistory matches cancelled timeline: trailing text stays in summar
   assert.ok(withTrailing.summary.some(e => e.type === 'message.delta' && e.data.text === 'trailing report'));
   assert.ok(!withTrailing.blocks.get(11)!.some(e => e.type === 'message.delta'));
 });
+
+test('HistoryStore projects local tool image paths onto history.work.data.images', async () => {
+  const f = fixture();
+  try {
+    f.add('t1', 'turn.started', { text: 'capture screenshots' });
+    f.add('t1', 'tool.start', { id: 'c1', kind: 'execute', title: 'shot /tmp/a.png' });
+    f.add('t1', 'tool.end', {
+      id: 'c1',
+      status: 'completed',
+      output: 'saved /tmp/a.png and /tmp/b.webp and https://example.com/skip.png',
+    });
+    f.add('t1', 'message.delta', { text: 'done' });
+    f.add('t1', 'turn.done', {});
+    const page = await f.store.history.page('thread');
+    const work = page.events.find(e => e.type === 'history.work');
+    assert.ok(work);
+    assert.deepEqual(work.data.images, ['/tmp/a.png', '/tmp/b.webp']);
+  } finally { f.close(); }
+});

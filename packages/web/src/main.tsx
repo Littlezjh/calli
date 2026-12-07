@@ -16,6 +16,7 @@ import './components/image-quote.css';
 import './components/supervision-feed.css';
 import './components/work-crab.css';
 import './components/links.css';
+import './components/image-strip.css';
 import './components/html-preview.css';
 
 // The language was settled when the i18n module loaded; the page says so for fonts, screen readers and spell check.
