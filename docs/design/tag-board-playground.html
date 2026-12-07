@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light" data-device="desktop" data-add="a" data-filter="both" data-view="board">
+<html lang="zh-CN" data-theme="light" data-device="desktop" data-add="a" data-view="board">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -90,18 +90,6 @@ button:focus-visible, input:focus-visible { outline: 2px solid var(--positive); 
 .pin.dashed { border-style: dashed; color: var(--faint); }
 [data-device='phone'] .pin { min-height: 34px; }
 
-.tag-bar { display: flex; align-items: center; gap: 7px; margin: 0 0 16px; overflow-x: auto; scrollbar-width: none; padding-bottom: 2px; }
-.tag-bar::-webkit-scrollbar { display: none; }
-.tag-bar-label { flex: none; color: var(--faint); font-size: 11px; letter-spacing: 0.04em; padding-right: 2px; }
-.tag-filter { display: inline-flex; align-items: center; gap: 5px; flex: none; min-height: 30px; padding: 4px 10px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--surface); color: var(--muted); font-size: 12px; }
-.tag-filter:hover { background: var(--hover); color: var(--text); }
-.tag-filter.on { background: var(--active); border-color: var(--border-strong); color: var(--text); }
-.tag-filter .ic { width: 12px; height: 12px; }
-.tag-filter .tag-count { color: var(--faint); font-size: 11px; font-variant-numeric: tabular-nums; }
-.tag-clear { flex: none; border: 0; background: none; color: var(--faint); font-size: 11.5px; padding: 6px 4px; }
-.tag-clear:hover { color: var(--text); }
-.tag-bar-empty { color: var(--faint); font-size: 12px; }
-
 .active-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: -4px 0 12px; }
 .active-chip { display: inline-flex; align-items: center; gap: 5px; min-height: 26px; padding: 2px 6px 2px 9px; border-radius: var(--radius-pill); background: var(--active); color: var(--text); font-size: 11.5px; }
 .active-chip .kind { color: var(--faint); font-size: 10.5px; }
@@ -188,9 +176,6 @@ button.tag:hover { background: var(--active); color: var(--text); }
 .menu-btn { display: grid; place-items: center; width: 34px; height: 34px; flex: none; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--surface); color: var(--muted); }
 .menu-btn:hover { background: var(--hover); color: var(--text); }
 .thread-meta { margin-top: 6px; color: var(--muted); font-size: 12px; }
-.thread-tags { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; margin-top: 12px; }
-.thread-tags .tag { max-width: 220px; padding: 2px 8px; font-size: 12px; line-height: 20px; }
-.thread-tags .tag-add { padding: 2px 8px; }
 .messages { display: grid; gap: 18px; padding: 24px 0 120px; }
 .msg { font-size: 14.5px; line-height: 1.7; }
 .msg.user { justify-self: end; max-width: 78%; padding: 10px 14px; border-radius: 18px; background: var(--user-bg); }
@@ -314,16 +299,6 @@ button.tag:hover { background: var(--active); color: var(--text); }
   </div>
 
   <div class="row">
-    <span class="lab">看板筛选</span>
-    <div class="seg" id="seg-filter" role="group" aria-label="看板筛选方式">
-      <button type="button" data-action="set-filter" data-value="popover" aria-pressed="false">弹层</button>
-      <button type="button" data-action="set-filter" data-value="inline" aria-pressed="false">标签条</button>
-      <button type="button" data-action="set-filter" data-value="both" aria-pressed="true">两者</button>
-    </div>
-    <span class="hint" id="hint-filter"></span>
-  </div>
-
-  <div class="row">
     <span class="lab">视图</span>
     <div class="seg" id="seg-view" role="group" aria-label="视图">
       <button type="button" data-action="set-view" data-value="board" aria-pressed="true">看板</button>
@@ -346,10 +321,11 @@ button.tag:hover { background: var(--active); color: var(--text); }
     <summary>实现要点</summary>
     <ul>
       <li>标签存在 daemon 的 <code>tags</code> / <code>thread_tags</code> 里，不写进标题；现在标题开头的 <code>[标签]</code>、<code>【标签】</code> 只作为迁移来源，迁移后不再用。</li>
+      <li>标签只显示在卡片上，供扫读；不加常驻标签条，筛选收在顶部原有的「标签」弹层里，点卡片上的标签也能直接筛。</li>
       <li>看板筛选：标签之间是「或」，和项目、实例、是否定时之间是「且」；标签计数按全部未归档线程算，不随其他筛选变化。</li>
-      <li>卡片最多显示 2 个标签，多的显示 <code>+N</code>；加标签的选择器最多 20 个字，同名不区分大小写。</li>
+      <li>卡片最多显示 2 个标签，多的显示 <code>+N</code>；加标签的选择器最多 20 个字，同名不区分大小写。会话页里不展示标签，进去以后不需要再看它。</li>
       <li>颜色只有普通和强调两档，在「配置 → 标签」里改；删除标签会同时解除关联。</li>
-      <li>手机：标签条横向滚动，选择器是底部面板；卡片上的 ⋯ 一直显示，桌面悬停才出现。</li>
+      <li>手机：筛选行横向滚动，选择器是底部面板；卡片上的 ⋯ 一直显示，桌面悬停才出现。</li>
     </ul>
   </details>
 </div>
@@ -407,15 +383,9 @@ const ADD_HINT = {
   b: '标签行末尾有一个 +；点开和菜单里「标签」是同一个选择器。菜单保留，两种路都能走。',
   c: '现状：只能改标题。在开头写 [标签] 或【标签】，看板把它解析成标签；保存标题会重写这条线程的全部标签。',
 };
-const FILTER_HINT = {
-  popover: '筛选条件收在顶部「标签」弹层里，关掉后只剩一个计数；看板上看不到选了哪些标签。',
-  inline: '标签条一直摆在看板上方，带数量，点一下即筛；选中的标签留在原位，一眼能看到。',
-  both: '标签条负责一眼可见和一点即筛；标签多到一行放不下时，仍可从顶部弹层搜索。',
-};
 
 const state = {
   add: 'a',
-  filter: 'both',
   view: 'board',
   device: 'desktop',
   theme: 'light',
@@ -541,7 +511,6 @@ function render() {
   document.documentElement.dataset.theme = state.theme;
   document.documentElement.dataset.device = state.device;
   document.documentElement.dataset.add = state.add;
-  document.documentElement.dataset.filter = state.filter;
   document.documentElement.dataset.view = state.view;
   updateControls();
   renderBoard();
@@ -551,13 +520,12 @@ function render() {
 }
 
 function updateControls() {
-  for (const [key, action] of [['add', 'set-add'], ['filter', 'set-filter'], ['view', 'set-view'], ['device', 'set-device'], ['theme', 'set-theme']]) {
+  for (const [key, action] of [['add', 'set-add'], ['view', 'set-view'], ['device', 'set-device'], ['theme', 'set-theme']]) {
     $$(`[data-action="${action}"]`).forEach((button) => {
       button.setAttribute('aria-pressed', String(button.dataset.value === state[key]));
     });
   }
   $('#hint-add').textContent = ADD_HINT[state.add];
-  $('#hint-filter').textContent = FILTER_HINT[state.filter];
   $('#board-view').hidden = state.view !== 'board';
   $('#thread-view').hidden = state.view !== 'thread';
 }
@@ -581,8 +549,6 @@ function filterIcon(kind) {
 function renderBoard() {
   const host = $('#board-view');
   const visible = state.threads.filter(matchesFilters);
-  const showTagFilter = state.filter !== 'inline';
-  const showTagBar = state.filter !== 'popover';
 
   const filterButton = (kind) => {
     const count = filterCount(kind);
@@ -596,7 +562,7 @@ function renderBoard() {
     <div class="filters">
       <button type="button" class="action" data-action="new-thread">${icon('plus')}<span>新对话</span></button>
       <button type="button" class="action" data-action="ask-assistant">${icon('sparkle')}<span>让助手看看</span></button>
-      ${showTagFilter ? filterButton('tags') : ''}
+      ${filterButton('tags')}
       ${filterButton('project')}
       ${filterButton('agent')}
       ${filterButton('scheduled')}
@@ -631,7 +597,7 @@ function renderBoard() {
     body = `<div class="columns${state.backlogOpen ? ' backlog-open' : ''}">${backlog}${MAIN_COLUMNS.map(columnHtml).join('')}</div>`;
   }
 
-  host.innerHTML = `<div class="board">${head}${active}${pins}${showTagBar ? tagBarHtml() : ''}${body}</div>`;
+  host.innerHTML = `<div class="board">${head}${active}${pins}${body}</div>`;
 }
 
 function activeFilterRow() {
@@ -641,32 +607,12 @@ function activeFilterRow() {
       <button type="button" class="x" data-action="remove-filter" data-kind="${kind}" data-value="${esc(value)}" aria-label="移除 ${esc(label)}">${icon('x')}</button>
     </span>`);
   };
-  if (state.filter === 'popover') for (const id of state.filters.tags) add('tags', id, tagName(id));
+  for (const id of state.filters.tags) add('tags', id, tagName(id));
   for (const project of state.filters.project) add('project', project, project);
   for (const agent of state.filters.agent) add('agent', agent, agent);
   for (const scheduled of state.filters.scheduled) add('scheduled', String(scheduled), scheduled ? '定时' : '非定时');
   if (chips.length === 0) return '';
   return `<div class="active-filters">${chips.join('')}<button type="button" class="clear-link" data-action="clear-filters">清除筛选</button></div>`;
-}
-
-function tagBarHtml() {
-  const tags = state.tags
-    .map((tag) => ({ ...tag, count: tagCount(tag.id) }))
-    .filter((tag) => tag.count > 0)
-    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
-  if (tags.length === 0) {
-    return `<div class="tag-bar"><span class="tag-bar-label">标签</span><span class="tag-bar-empty">还没有标签</span></div>`;
-  }
-  return `<div class="tag-bar" role="toolbar" aria-label="按标签筛选">
-    <span class="tag-bar-label">标签</span>
-    ${tags.map((tag) => {
-      const selected = state.filters.tags.includes(tag.id);
-      return `<button type="button" class="tag-filter${selected ? ' on' : ''}" data-action="toggle-filter-tag" data-tag="${tag.id}" aria-pressed="${selected}">
-        ${selected ? icon('check') : ''}<span>${esc(tag.name)}</span><span class="tag-count">${tag.count}</span>
-      </button>`;
-    }).join('')}
-    ${state.filters.tags.length ? `<button type="button" class="tag-clear" data-action="clear-tags">清除</button>` : ''}
-  </div>`;
 }
 
 function railHtml() {
@@ -718,14 +664,7 @@ function cardHtml(thread) {
 function renderThreadPage() {
   const host = $('#thread-view');
   const thread = threadById(state.activeThread) || state.threads[0];
-  const tags = thread.tags.map((id) => tagById(id)).filter(Boolean);
   const reason = reasonOf(thread);
-  const tagHtml = tags.map((tag) => `<button type="button" class="tag${tag.tone === 'accent' ? ' accent' : ''}" data-action="card-tag-filter" data-tag="${tag.id}" title="按「${esc(tag.name)}」筛选">${esc(tag.name)}</button>`).join('');
-  const add = state.add === 'b'
-    ? `<button type="button" class="tag tag-add" data-action="open-picker" data-thread="${thread.id}">${icon('plus')}标签</button>`
-    : state.add === 'c'
-      ? `<button type="button" class="tag tag-add" data-action="open-title" data-thread="${thread.id}">${icon('pencil')}编辑标题</button>`
-      : '';
   host.innerHTML = `<div class="thread-page">
     <button type="button" class="back" data-action="back-board">${icon('arrow-left')}看板</button>
     <header class="thread-head">
@@ -734,7 +673,6 @@ function renderThreadPage() {
         <button type="button" class="menu-btn" data-action="open-menu" data-thread="${thread.id}" aria-label="更多操作" aria-haspopup="menu">${icon('more')}</button>
       </div>
       <div class="thread-meta">${esc(thread.agent)} · ${esc(thread.project)} · ${esc(reason.text)}</div>
-      ${tags.length || add ? `<div class="thread-tags">${tagHtml}${add}</div>` : ''}
     </header>
     <div class="messages">
       <div class="msg user">支付回调在超时后没有重试，先看 orders 的重试逻辑。</div>
@@ -1011,19 +949,18 @@ function showToast(text) {
 }
 
 function syncHash() {
-  const hash = `#${state.add}-${state.filter}-${state.view}-${state.device}-${state.theme}`;
-  try { history.replaceState(null, '', hash); } catch { /* file:// still works without it */ }
+  const hash = `#${state.add}-${state.view}-${state.device}-${state.theme}`;
+  try { history.replaceState(null, '', hash); } catch { /* sandboxed frames may refuse; the UI itself is unaffected */ }
 }
 
 function readHash() {
-  const parts = location.hash.replace(/^#/, '').split('-');
-  if (parts.length < 5) return;
-  const [add, filter, view, device, theme] = parts;
-  if (['a', 'b', 'c'].includes(add)) state.add = add;
-  if (['popover', 'inline', 'both'].includes(filter)) state.filter = filter;
-  if (['board', 'thread'].includes(view)) state.view = view;
-  if (['desktop', 'phone'].includes(device)) state.device = device;
-  if (['light', 'dark'].includes(theme)) state.theme = theme;
+  // Position-independent: old links that carried a filter token (five parts) still work.
+  for (const part of location.hash.replace(/^#/, '').split('-')) {
+    if (['a', 'b', 'c'].includes(part)) state.add = part;
+    else if (['board', 'thread'].includes(part)) state.view = part;
+    else if (['desktop', 'phone'].includes(part)) state.device = part;
+    else if (['light', 'dark'].includes(part)) state.theme = part;
+  }
 }
 
 /* ---------------- Events ---------------- */
@@ -1041,11 +978,6 @@ document.addEventListener('click', (event) => {
   switch (action) {
     case 'set-add':
       state.add = target.dataset.value;
-      closePops();
-      render();
-      break;
-    case 'set-filter':
-      state.filter = target.dataset.value;
       closePops();
       render();
       break;
@@ -1139,13 +1071,6 @@ document.addEventListener('click', (event) => {
     }
     case 'card-tag-filter':
       toggleFilterTag(target.dataset.tag);
-      break;
-    case 'toggle-filter-tag':
-      toggleFilterTag(target.dataset.tag);
-      break;
-    case 'clear-tags':
-      state.filters.tags = [];
-      renderViews();
       break;
     case 'set-project':
       setProjectFilter(target.dataset.project || '');
