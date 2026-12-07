@@ -73,6 +73,9 @@
   --lightbox: rgba(18, 17, 20, 0.9);
   /* What a drawing with no background of its own is shown on. White in every theme: that is what it was drawn for. */
   --picture-bg: #ffffff;
+  /* What opens somewhere else is blue, the page's one use of it. Darker than a phone's system blue, to clear 4.5:1 on the page and on code. */
+  --link: #1d6fd6;
+  --link-hover: #155bb5;
   --code-bg: #f9f9fb;
   /* Syntax colours for the file viewer and code in answers. Mixed with the text colour, so every palette keeps its own tone. */
   --syn-keyword: color-mix(in srgb, #a4387a 84%, var(--text));
@@ -183,6 +186,8 @@
     --user-bg: #2d2c33;
   --positive-bg: #1d3327;
   --lightbox: rgba(0, 0, 0, 0.92);
+    --link: #4c9aff;
+    --link-hover: #7ab4ff;
     --code-bg: #1f1f24;
     --syn-keyword: color-mix(in srgb, #e58ac0 85%, var(--text));
     --syn-string: color-mix(in srgb, #7cc997 85%, var(--text));
@@ -247,6 +252,8 @@
   --user-bg: #2d2c33;
   --positive-bg: #1d3327;
   --lightbox: rgba(0, 0, 0, 0.92);
+  --link: #4c9aff;
+  --link-hover: #7ab4ff;
   --code-bg: #1f1f24;
   --syn-keyword: color-mix(in srgb, #e58ac0 85%, var(--text));
   --syn-string: color-mix(in srgb, #7cc997 85%, var(--text));
@@ -439,6 +446,9 @@
   --code-bg: color-mix(in srgb, var(--p-fg) 4.5%, var(--p-bg));
   --positive-bg: color-mix(in srgb, var(--positive) 13%, var(--p-bg));
   --danger-bg: color-mix(in srgb, var(--danger) 10%, var(--p-bg));
+  /* A link keeps its blue, taken a little toward the palette's own text, as the syntax colours are. */
+  --link: color-mix(in srgb, #1d6fd6 80%, var(--text));
+  --link-hover: color-mix(in srgb, #155bb5 80%, var(--text));
 }
 
 [data-palette]:not([data-palette='pure'])[data-theme='dark'] {
@@ -454,6 +464,8 @@
   --code-bg: color-mix(in srgb, var(--p-fg) 2.5%, var(--p-bg));
   --positive-bg: color-mix(in srgb, var(--positive) 22%, var(--p-bg));
   --danger-bg: color-mix(in srgb, var(--danger) 18%, var(--p-bg));
+  --link: color-mix(in srgb, #4c9aff 80%, var(--text));
+  --link-hover: color-mix(in srgb, #7ab4ff 80%, var(--text));
 }
 
 /* ---------- Base ---------- */
@@ -1638,11 +1650,10 @@ html.list-open body {
   line-height: 1.4;
 }
 
+/* Blue, and the one use of it: a link opens somewhere else (a tab, a file, another thread). The underline comes on hovering. */
 .markdown a {
-  color: inherit;
-  text-decoration: underline;
-  text-decoration-color: var(--border-strong);
-  text-underline-offset: 3px;
+  color: var(--link);
+  text-decoration: none;
 }
 
 /* A link to a file on the agent's host: a click opens the picture or copies the path, it goes nowhere.
@@ -2120,7 +2131,7 @@ html.list-open body {
   transition: color 0.12s;
 }
 
-.step-head:not(:disabled):hover {
+.step-toggle:not(:disabled):hover {
   color: var(--text);
 }
 
@@ -2129,7 +2140,8 @@ html.list-open body {
 }
 
 /* Operation marks keep their shape beside long commands on narrow screens. */
-.step-head > svg {
+.step-head > svg,
+.step-toggle > svg {
   flex-shrink: 0;
 }
 

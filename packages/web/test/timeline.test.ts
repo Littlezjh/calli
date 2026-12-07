@@ -15,6 +15,7 @@ import {
   splitThinking,
   splitUserQuote,
   stepDurationLabel,
+  stepFile,
   stepStatusLabel,
   stepTitle,
   toMarkdown,
@@ -193,6 +194,37 @@ test('a command that surfaced as "Terminal" takes its name and input from the up
   assert.equal(step?.output, '2 passing');
   assert.equal(stepCommand({ kind: 'read', input: { command: 'x' } }), null, 'only a command run has a command line');
   assert.equal(stepCommand({ kind: 'execute', input: {} }), null);
+});
+
+test('a row offers the one file its call read or wrote, and nothing for several, none or another kind of call', () => {
+  const diffs = [{ path: '/work/a.ts', oldText: null, newText: 'x', added: 1, removed: 0 }];
+  assert.equal(stepFile({ kind: 'read', input: { file_path: '/work/a.ts', offset: 12 }, diffs: [] }), '/work/a.ts');
+  assert.equal(stepFile({ kind: 'edit', input: { path: 'src/a.ts' }, diffs: [{ ...diffs[0]!, path: 'src/a.ts' }] }), 'src/a.ts');
+  assert.equal(stepFile({ kind: 'edit', diffs }), '/work/a.ts', 'a change shown as its diff names its file where the input is a list');
+  assert.equal(stepFile({ kind: 'edit', input: { changes: [{ path: '/work/a.ts' }, { path: '/work/b.ts' }] }, diffs: [...diffs, { ...diffs[0]!, path: '/work/b.ts' }] }), null);
+  assert.equal(stepFile({ kind: 'create', input: { revisedPrompt: 'a cat' }, diffs: [] }), null, 'a generated picture is no file on disk');
+  assert.equal(stepFile({ kind: 'search', input: { path: '/work', pattern: 'goalId' }, diffs: [] }), null);
+  assert.equal(stepFile({ kind: 'execute', input: { command: 'cat a.ts', cwd: '/work' }, diffs: [] }), null);
+  assert.equal(stepFile({ kind: 'read', diffs: [] }), null);
+});
+
+test('a finished call read back from the history, which keeps a title and no input, still offers its file', () => {
+  const change = (path: string) => ({ path, added: 1, removed: 0, detail: { turnId: 't1', id: 9, version: 10 } });
+  assert.equal(stepFile({ kind: 'read', title: 'packages/web/src/App.tsx', diffs: [] }), 'packages/web/src/App.tsx');
+  assert.equal(stepFile({ kind: 'edit', title: '/work/a.ts', files: [change('/work/a.ts')], diffs: [] }), '/work/a.ts');
+  assert.equal(stepFile({ kind: 'edit', title: '/work/a.ts, /work/b.ts 等 2 个文件', files: [change('/work/a.ts'), change('/work/b.ts')], diffs: [] }), null, 'a change to several files offers none of them');
+  assert.equal(stepFile({ kind: 'edit', title: 'Edit notes.md', diffs: [] }), null, 'a title that says more than the path is not followed');
+  assert.equal(stepFile({ kind: 'read', title: 'ls src', input: { path: 'src' }, diffs: [] }), null, 'a listed folder is no file to open');
+  assert.equal(stepFile({ kind: 'create', title: '图片', diffs: [] }), null);
+  assert.equal(stepFile({ kind: 'read', title: 'src/Makefile', diffs: [] }), 'src/Makefile');
+  seq = 0;
+  const tl = buildTimeline([
+    ev('turn.started', { text: 'look' }),
+    ev('history.tool.start', { id: 'h1', kind: 'read', title: 'packages/web/src/App.tsx', status: 'completed' }),
+    ev('turn.done', { stopReason: 'end_turn' }),
+  ]);
+  const work = tl.items.find((item) => item.kind === 'work');
+  assert.equal(work?.kind === 'work' && stepFile(work.steps[0]!), 'packages/web/src/App.tsx', 'the row the history builds offers the file its title names');
 });
 
 test('approval is shown and its decision is attached when resolved', () => {

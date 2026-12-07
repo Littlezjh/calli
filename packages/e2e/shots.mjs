@@ -65,7 +65,7 @@ await page.waitForTimeout(1500);
 // Steps unfolded: the work a turn did is the story the README should tell.
 await page.locator('.work-toggle').first().click();
 await page.waitForTimeout(300);
-await page.locator('.step-head[aria-expanded="false"]').first().click().catch(() => {});
+await page.locator('.step-toggle[aria-expanded="false"]').first().click().catch(() => {});
 await page.waitForTimeout(400);
 // Back to the top: with the detail card open the turn is taller than the viewport.
 await page.locator('.scroller').evaluate((el) => { el.scrollTop = 0; });

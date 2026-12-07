@@ -1384,6 +1384,33 @@ export function stepCommand(step: Pick<Step, 'kind' | 'input'>): string | null {
   return step.kind === 'execute' && typeof command === 'string' && command.trim() ? command : null;
 }
 
+/** Calls that are about a file, by the kind every adapter reports them in. */
+const FILE_KINDS = new Set(['read', 'edit', 'write', 'create']);
+
+/** A title that is a file's path and nothing else, as the adapters name a call about one file. One with a space in it says something else (`ls src`). */
+const TITLE_IS_PATH = /^(?:\S*\/\S*|\S+\.[A-Za-z0-9]{1,12})$/;
+
+/** The one name among the given ones, when they all say the same thing; several, or none, say nothing. */
+const oneName = (values: unknown[]): string | null => {
+  const named = new Set(values.filter((value): value is string => typeof value === 'string' && value.trim() !== ''));
+  return named.size === 1 ? [...named][0]! : null;
+};
+
+/**
+ * The one file a call read or wrote, when that is exactly one: what its row offers to open.
+ * Best known is the change it shows, then its input. A finished call read back from the hub's
+ * history has neither until its detail is opened: it keeps its title, which the adapters make the
+ * file's path, so that counts where it is one. A call about several files, or none, offers nothing.
+ */
+export function stepFile(step: Pick<Step, 'kind' | 'input' | 'diffs'> & Partial<Pick<Step, 'title' | 'files'>>): string | null {
+  if (!FILE_KINDS.has(step.kind)) return null;
+  const input = (step.input ?? {}) as Record<string, unknown>;
+  const title = step.title?.trim();
+  return oneName([...step.diffs.map((diff) => diff.path), ...(step.files ?? []).map((file) => file.path)])
+    ?? oneName([input.file_path, input.filePath, input.notebook_path])
+    ?? (title && TITLE_IS_PATH.test(title) ? title : null);
+}
+
 /** A row shows timing; failure belongs to the tool's expanded detail, not the conversation. */
 export function stepStatusLabel(step: Step): string {
   if (stepActive(step)) return t('step.running');

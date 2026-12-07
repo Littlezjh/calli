@@ -1,0 +1,477 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-variant="c">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Calli 消息里的链接 · 方案对比</title>
+  <style>
+    /* Tokens copied from packages/web/src/styles.css (pure palette), so the sketch opens on its own. */
+    :root {
+      --bg: #ffffff; --surface: #ffffff; --surface-2: #f9f9fb;
+      --text: #18181b; --muted: #6e6e78; --faint: #9898a3; --border: #eae9ef; --border-strong: #dcdbe3;
+      --hover: rgba(24, 24, 27, 0.04); --accent: #18181b; --accent-fg: #ffffff;
+      --user-bg: #f1f1f4; --code-bg: #f9f9fb;
+      --shadow-card: 0 1px 2px rgba(24, 24, 27, 0.03), 0 4px 12px rgba(24, 24, 27, 0.03);
+      --shadow-pop: 0 12px 32px rgba(24, 24, 27, 0.11), 0 2px 6px rgba(24, 24, 27, 0.05);
+      --radius-sm: 8px; --radius: 12px; --radius-lg: 16px; --radius-pill: 999px;
+      --font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Helvetica Neue', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif;
+      --mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, monospace;
+      /* The one new token all three proposals add: the colour of something that opens somewhere else.
+         Darker than the system blue of a phone so it clears 4.5:1 on white and on the code background. */
+      --link: #1d6fd6; --link-hover: #155bb5;
+    }
+    [data-theme='dark'] {
+      --bg: #1b1a1f; --surface: #232227; --surface-2: #1f1f24;
+      --text: #ededf0; --muted: #93929d; --faint: #64636e; --border: #2a2930; --border-strong: #393842;
+      --hover: rgba(255, 255, 255, 0.045); --accent: #ededf0; --accent-fg: #1b1a1f;
+      --user-bg: #2d2c33; --code-bg: #1f1f24;
+      --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.24), 0 4px 14px rgba(0, 0, 0, 0.2);
+      --shadow-pop: 0 12px 32px rgba(0, 0, 0, 0.44), 0 2px 6px rgba(0, 0, 0, 0.28);
+      --link: #4c9aff; --link-hover: #7ab4ff;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; color: var(--text); background: var(--bg); font-family: var(--font); font-size: 14px; }
+    button { font: inherit; cursor: pointer; color: inherit; border: 0; background: none; padding: 0; text-align: left; }
+    a { color: inherit; text-decoration: none; }
+    svg { display: block; flex: none; }
+    [hidden] { display: none !important; }
+
+    /* Sketch chrome */
+    .bar { position: sticky; top: 0; z-index: 50; display: flex; gap: 10px 14px; align-items: center; flex-wrap: wrap;
+      padding: 12px 24px; background: var(--bg); border-bottom: 1px solid var(--border); }
+    .bar h1 { font-size: 15px; font-weight: 650; margin: 0 6px 0 0; }
+    .seg { display: inline-flex; padding: 3px; border-radius: var(--radius-pill); background: var(--surface-2); border: 1px solid var(--border); }
+    .seg button { padding: 6px 12px; border-radius: var(--radius-pill); font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+    .seg button[aria-pressed='true'] { background: var(--accent); color: var(--accent-fg); font-weight: 600; }
+    .hint { color: var(--muted); font-size: 12.5px; }
+    .note { max-width: 900px; margin: 16px auto 0; padding: 0 24px 4px; font-size: 12.5px; line-height: 1.8; color: var(--muted); }
+    .note b { color: var(--text); font-weight: 600; }
+    .note p { margin: 0 0 4px; color: var(--text); }
+    .note p b { font-weight: 600; }
+    .note .v { display: none; margin-top: 4px; }
+    .note .v.on { display: block; }
+    .note code { padding: 0.1em 0.36em; border-radius: 5px; background: var(--code-bg); font-family: var(--mono); font-size: 0.9em; }
+    .stage { display: flex; justify-content: center; min-height: 60vh; padding: 16px 16px 60px; }
+    .frame:not(.desktop) .desk-only, .frame.desktop .ftop .back { display: none; }
+
+    /* The frame: one conversation, phone-narrow or desktop-wide */
+    .frame { position: relative; display: flex; flex-direction: column; width: 390px; height: 844px; overflow: hidden;
+      background: var(--bg); border: 1px solid var(--border); border-radius: 28px; box-shadow: var(--shadow-card); }
+    .frame.desktop { width: 860px; height: 800px; border-radius: 18px; }
+    .ftop { flex: none; display: flex; align-items: center; gap: 10px; height: 56px; padding: 0 10px 0 6px; }
+    .frame.desktop .ftop { height: 48px; padding: 0 14px 0 18px; }
+    .ftop .back { width: 38px; height: 38px; border: 1px solid var(--border); border-radius: var(--radius-pill); display: grid; place-items: center; }
+    .ftop .title { font-weight: 600; font-size: 15px; }
+    .ftop .sub { color: var(--muted); font-size: 13px; }
+    .ftop .sp { flex: 1; }
+    .icon-btn { width: 36px; height: 36px; border-radius: var(--radius-pill); display: grid; place-items: center; color: var(--text); }
+    .scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 16px 24px; }
+    .thread { display: flex; flex-direction: column; gap: 16px; }
+    .frame.desktop .thread { width: 780px; max-width: 100%; margin: 0 auto; }
+
+    /* Messages, as the thread draws them today */
+    .row { display: flex; flex-direction: column; min-width: 0; }
+    .row.user { align-items: flex-end; margin-top: 6px; }
+    .bubble { max-width: min(85%, 600px); padding: 8px 13px; border-radius: 14px; background: var(--user-bg);
+      font-size: 14px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .row.work { gap: 2px; }
+    .work-toggle { display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; min-height: 28px; color: var(--muted); font-size: 12.5px; }
+    .work-toggle svg, .run-head > svg:last-child { transition: transform 0.15s ease; }
+    .row.work:not(.open) .work-body, .step-run.folded .run-body { display: none; }
+    .row.work:not(.open) .work-toggle svg { transform: rotate(-90deg); }
+    .step-run:not(.folded) .run-head > svg:last-child { transform: rotate(180deg); }
+    .step-detail { display: none; }
+    .step.open .step-detail { display: block; }
+    .work-body { display: flex; flex-direction: column; gap: 2px; padding-top: 4px; }
+    .thinking-toggle { display: inline-flex; align-items: center; gap: 5px; align-self: flex-start; min-height: 28px; color: var(--faint); font-size: 12.5px; }
+    .run-body { display: flex; flex-direction: column; gap: 2px; margin: 0 0 6px; }
+    .step-head { display: flex; align-items: center; gap: 9px; width: 100%; min-height: 30px; color: var(--muted); }
+    /* `clip`, not `hidden`: a hidden overflow can be scrolled, and focusing a link that runs past the
+       ellipsis would scroll the verb out of the row. */
+    .step-title { flex: 1; min-width: 0; overflow: clip; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; }
+    .step-status { flex-shrink: 0; font-size: 12px; color: var(--faint); }
+    .step-open { display: grid; place-items: center; flex: none; width: 30px; height: 30px; margin: 0 -4px 0 -2px; border-radius: var(--radius-pill); }
+    .step-detail { margin: 2px 0 8px; overflow: hidden; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--code-bg); }
+    .step-detail-content { display: flex; flex-direction: column; align-items: flex-start; }
+    .step-detail pre { width: 100%; margin: 0; padding: 10px 12px; font-family: var(--mono); font-size: 12.5px; line-height: 1.5;
+      white-space: pre-wrap; overflow-wrap: anywhere; }
+    .step-detail-content > * + * { border-top: 1px solid var(--border); }
+    .text-btn { padding: 7px 12px; font-size: 12.5px; }
+    .step-result { padding: 6px 12px 10px; text-align: right; color: var(--muted); font-size: 12px; }
+    .row.actions { flex-direction: row; align-items: center; gap: 14px; height: 30px; margin-top: -6px; color: var(--faint); }
+    .row.actions time { margin-left: auto; font-size: 12.5px; }
+
+    /* The answer */
+    .md { overflow-wrap: anywhere; font-size: 14px; line-height: 1.65; }
+    .md p, .md ol { margin: 0 0 0.8em; }
+    .md ol { padding-left: 1.4em; }
+    .md code { padding: 0.12em 0.36em; border-radius: 5px; background: var(--code-bg); font-family: var(--mono); font-size: 0.88em; }
+    .md a.path { overflow-wrap: break-word; }
+
+    /* The composer, standing in for the real one */
+    .composer { flex: none; margin: 0 12px 14px; padding: 11px 8px 6px 14px; border: 1px solid var(--border); border-radius: 22px; background: var(--surface); box-shadow: var(--shadow-card); }
+    .frame.desktop .composer { width: 780px; max-width: calc(100% - 32px); margin: 0 auto 14px; }
+    .composer .ph { font-size: 14px; line-height: 21px; color: var(--faint); }
+    .composer .bar2 { display: flex; align-items: center; gap: 4px; height: 38px; color: var(--muted); }
+    .composer .sp { flex: 1; }
+    .composer .send { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 50%; background: var(--accent); color: var(--accent-fg); }
+    .composer .chip { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 10px; border-radius: var(--radius-pill); background: var(--surface-2); color: var(--text); font-size: 12.5px; }
+
+    /* ── A: today ─────────────────────────────────────────────────────────── */
+    [data-variant='a'] .md a { color: inherit; text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 3px; cursor: pointer; }
+    [data-variant='a'] .md a.path { text-decoration: none; pointer-events: none; }
+    [data-variant='a'] .step .file { pointer-events: none; }
+    [data-variant='a'] .step-open { display: none; }
+
+    /* ── B: everything tappable is blue, no underline ─────────────────────── */
+    [data-variant='b'] .md a,
+    [data-variant='b'] .md code.pathcode,
+    [data-variant='b'] .step .file,
+    [data-variant='b'] .step-open,
+    [data-variant='b'] .text-btn { color: var(--link); cursor: pointer; }
+    [data-variant='b'] .md code.pathcode { padding: 0; background: none; }
+
+    /* ── C: blue only where a tap opens something else ────────────────────── */
+    [data-variant='c'] .md a,
+    [data-variant='c'] .step-open { color: var(--link); cursor: pointer; }
+
+    /* ── D: C, with a thin underline ───────────────────────────────────────── */
+    [data-variant='d'] .md a,
+    [data-variant='d'] .step-open { color: var(--link); cursor: pointer; }
+    [data-variant='d'] .md a { text-decoration: underline; text-decoration-color: color-mix(in srgb, var(--link) 55%, transparent); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+
+    /* Where the relative path stays code and the file name in a tool row stays text, a tap there
+       belongs to the reading or to the row, not to a link. */
+    [data-variant='a'] .md code.pathcode,
+    [data-variant='c'] .md code.pathcode,
+    [data-variant='d'] .md code.pathcode,
+    [data-variant='c'] .step .file,
+    [data-variant='d'] .step .file { pointer-events: none; }
+
+    @media (hover: hover) {
+      [data-variant='b'] .md a:hover, [data-variant='b'] .md code.pathcode:hover, [data-variant='b'] .step .file:hover, [data-variant='b'] .step-open:hover, [data-variant='b'] .text-btn:hover,
+      [data-variant='c'] .md a:hover, [data-variant='c'] .step-open:hover,
+      [data-variant='d'] .md a:hover, [data-variant='d'] .step-open:hover { color: var(--link-hover); }
+      [data-variant='c'] .md a:hover, [data-variant='d'] .md a:hover { text-decoration: underline; text-decoration-color: var(--link); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+    }
+    .step-open:focus-visible, .md a:focus-visible { outline: 2px solid var(--border-strong); outline-offset: 2px; border-radius: 3px; }
+
+    /* All four side by side */
+    .compare { display: grid; grid-template-columns: repeat(4, 390px); justify-content: center; gap: 20px; padding: 16px 20px 40px; }
+    .cell { min-width: 0; }
+    .compare.wide { grid-template-columns: repeat(2, minmax(0, 860px)); }
+    .cap { margin: 0 0 8px 6px; font-size: 13px; font-weight: 650; }
+    .cap span { margin-left: 8px; font-weight: 400; color: var(--muted); }
+    .cap i { margin-left: 8px; padding: 1px 8px; border-radius: var(--radius-pill); background: var(--accent); color: var(--accent-fg); font-size: 11.5px; font-style: normal; font-weight: 600; }
+    .compare .frame { height: auto; border-radius: 20px; }
+    .compare .frame.desktop { width: 100%; }
+    .compare .scroll { flex: none; overflow: visible; }
+
+    /* One row per proposal, one column per kind of thing; each cell as wide as a chat shows a picture,
+       so the table stays readable without being opened. */
+    .matrix { width: 420px; margin: 16px auto 28px; padding: 12px 14px 6px; border: 1px solid var(--border); border-radius: 18px; background: var(--bg); box-shadow: var(--shadow-card); }
+    .matrix h2 { margin: 0 0 8px 6px; font-size: 13px; font-weight: 650; }
+    .matrix h2 span { margin-left: 8px; font-weight: 400; color: var(--muted); }
+    .matrix table { width: 100%; border-spacing: 0; font-size: 12.5px; }
+    .matrix th, .matrix td { padding: 0 4px; text-align: left; vertical-align: top; font-weight: 400; }
+    .matrix thead th { padding-bottom: 3px; color: var(--muted); font-size: 11px; line-height: 1.5; white-space: nowrap; }
+    .matrix tbody th { width: 84px; min-width: 84px; padding: 6px 4px; font-weight: 650; }
+    .matrix tbody th span { white-space: nowrap; }
+    .matrix tbody th i { display: inline-block; margin-top: 2px; padding: 0 7px; border-radius: var(--radius-pill); background: var(--accent); color: var(--accent-fg); font-size: 10.5px; font-style: normal; font-weight: 600; }
+    .matrix tbody td { padding: 6px 4px; line-height: 20px; white-space: nowrap; }
+    .matrix tbody tr + tr > * { border-top: 1px solid var(--border); }
+    .matrix .step-head { min-height: 20px; gap: 3px; }
+    .matrix .step-title { font-size: 12.5px; line-height: 20px; }
+    .matrix .step-open { width: 20px; height: 20px; margin: 0 -2px 0 0; }
+    .matrix .step-open svg { width: 13px; height: 13px; }
+    .matrix .text-btn { display: block; padding: 0; font-size: 12.5px; line-height: 20px; }
+    .matrix .md { font-size: 12.5px; line-height: 20px; }
+    .matrix .md p { margin: 0; }
+
+    /* A phone opening the page itself */
+    @media (max-width: 1680px) { .compare { grid-template-columns: repeat(2, 390px); } }
+    @media (max-width: 1199px) { .compare.wide { grid-template-columns: minmax(0, 860px); } }
+    @media (max-width: 900px) { .compare { grid-template-columns: minmax(0, 390px); } }
+    @media (max-width: 440px) {
+      .bar, .note { padding-left: 14px; padding-right: 14px; }
+      .bar { position: static; gap: 8px 10px; }
+      .seg { max-width: 100%; flex-wrap: wrap; }
+      .stage { padding: 10px 0 40px; }
+      .frame, .frame.desktop { width: min(390px, 100%); height: min(844px, calc(100dvh - 20px)); border-left: 0; border-right: 0; border-radius: 0; }
+      .compare, .compare.wide { grid-template-columns: minmax(0, 1fr); padding: 16px 14px 40px; }
+      .compare .frame { width: 100%; height: auto; }
+      .matrix { width: 100%; margin-top: 10px; border-left: 0; border-right: 0; border-radius: 0; box-shadow: none; }
+    }
+
+    /* The table on a narrow phone: less padding, and a proposal's name may fold onto two lines. */
+    @media (max-width: 414px) {
+      .matrix { padding-left: 8px; padding-right: 8px; }
+      .matrix th, .matrix td { padding-left: 2px; padding-right: 2px; }
+      .matrix tbody th { width: auto; min-width: 0; padding-left: 4px; padding-right: 4px; }
+      .matrix tbody th span { white-space: normal; }
+      .matrix tbody th i { padding: 0 5px; }
+    }
+    /* Narrower than that, the table keeps its smallest size and the card scrolls it. */
+    @media (max-width: 339px) { .matrix { overflow-x: auto; } .matrix table { min-width: 302px; } }
+
+    /* What a tap would do */
+    .toast { position: fixed; left: 50%; bottom: 28px; z-index: 60; max-width: min(86vw, 520px); padding: 9px 16px; border-radius: var(--radius-pill);
+      background: var(--accent); color: var(--accent-fg); box-shadow: var(--shadow-pop); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      transform: translate(-50%, 12px); opacity: 0; pointer-events: none; transition: opacity 0.14s ease-out, transform 0.14s ease-out; }
+    .toast.on { opacity: 1; transform: translate(-50%, 0); }
+  </style>
+</head>
+<body>
+  <header class="bar">
+    <h1>消息里的链接</h1>
+    <div class="seg" id="variants">
+      <button data-v="a">A 现状</button>
+      <button data-v="b">B 全蓝</button>
+      <button data-v="c">C 可点才蓝</button>
+      <button data-v="d">D C 加下划线</button>
+    </div>
+    <div class="seg" id="views"><button data-v="compare">四案并排</button><button data-v="matrix">一张看全</button></div>
+    <div class="seg" id="devices"><button data-d="phone">手机</button><button data-d="desktop">桌面</button></div>
+    <div class="seg" id="themes"><button data-t="light">亮</button><button data-t="dark">暗</button></div>
+    <span class="hint">点草图里的链接和工具行，会提示它打开什么。</span>
+  </header>
+
+  <div class="note" id="notes">
+    <p><b>三个方案共同新增：</b>正文里直接写出来的路径变成链接，点了在文件查看器里打开并跳到行号；读写文件的工具行行尾多一个打开按钮。网址和文件链接本来就能点，三个方案只是把它们变成蓝色。差别只在蓝色铺多大、带不带下划线。</p>
+    <div class="v" data-v="a"><b>A 现状。</b>网址和文件链接能点，颜色与正文相同，只带一条浅灰下划线；正文里直接写出来的路径、工具行里的文件不可点。整页只有正文一个颜色。</div>
+    <div class="v" data-v="b"><b>B 全蓝，Personal 同款。</b>所有能点的都变蓝色、不带下划线：网址、直接写出来的路径、反引号里的相对路径、工具行里的文件名、动作链接「加载完整输出」。<br>好处：最接近 Personal，页面最活。代价：蓝色没有固定含义，「加载完整输出」和「打开文件」长得一样；现在「主操作用深色、彩色只表示状态」的规则要一起改；点工具行里的文件名会直接打开文件，不再是展开详情。</div>
+    <div class="v" data-v="c"><b>C 可点才蓝，推荐。</b>只有点了会打开别的东西的才是蓝色：网址、路径、文件链接，以及工具行行尾的打开按钮。反引号里的相对路径保持代码样式，「加载完整输出」保持深色。鼠标悬停时变色并出现下划线。<br>好处：蓝色有确定含义，一眼知道哪里点得开，动作和跳转不混淆；工具行点文字仍然是展开详情。代价：蓝色比 B 少，不如 B 活泼。</div>
+    <div class="v" data-v="d"><b>D 同 C，加下划线。</b>范围同 C，链接常带一条细的蓝色下划线。<br>好处：桌面上一眼认出是链接，延续现在「有下划线就是链接」的习惯。代价：正文多一层线，折成两行的路径会带出两条线，密集的段落显得碎。</div>
+    <div class="v" data-v="compare">四案同一段对话。蓝色是新增的主题变量 <code>--link</code>，默认主题亮色 #1d6fd6、暗色 #4c9aff，在白底和代码底上都过 4.5:1；其他主题各配自己的蓝色。三个开关可以混搭，比如 C 的范围加上 B 的工具行文件名变蓝。</div>
+    <div class="v" data-v="matrix"><b>一张看全。</b>每行一个方案，每格是这类东西在对话里的实际颜色。格子里为了排得下，路径写得短一些；每格第一行对上表头的第一行，第二行对上第二行。</div>
+  </div>
+
+  <template id="conversation">
+    <div class="frame">
+      <div class="ftop">
+        <span class="back"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></span>
+        <span class="title">督办的范围</span><span class="sub desk-only">calli-demo</span>
+        <span class="sp"></span>
+        <span class="icon-btn desk-only"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg></span>
+        <span class="icon-btn desk-only"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></span>
+        <span class="icon-btn"><svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg></span>
+      </div>
+      <div class="scroll">
+        <div class="thread">
+          <div class="row user"><div class="bubble">挂接条件对所有的对话都一样吗？还是只对循环对话生效</div></div>
+
+          <div class="row work open">
+            <button class="work-toggle">用时 0 秒 · 2 步<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+            <div class="work-body">
+              <button class="thinking-toggle">思考 · 0 秒<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
+              <div class="step-run">
+                <button class="step-head run-head"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/></svg><span class="step-title">已浏览 1 个文件，运行 1 条命令</span><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button>
+                <div class="run-body">
+                  <div class="step open">
+                    <div class="step-head">
+                      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
+                      <span class="step-title">读取了 <a class="file" data-act="file-row" href="#">/home/demo/task-todo/apps/workbench/packages/web/src/App.tsx</a></span>
+                      <button class="step-open" data-act="file-row" aria-label="打开文件" title="打开文件"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h6"/><path d="m21 3-9 9"/><path d="M15 3h6v6"/></svg></button>
+                      <span class="step-status">0.0 秒</span>
+                    </div>
+                    <div class="step-detail">
+                      <div class="step-detail-content">
+                        <pre>{
+  "path": "/home/demo/task-todo/apps/workbench/packages/web/src/App.tsx",
+  "offset": 3985,
+  "limit": 81
+}</pre>
+                        <pre>Showing lines 3985–4065 of 4532
+3985:         &lt;/&gt;
+3986:       ) : (
+3987:         &lt;h2&gt;{draftScratch ? t("desk.draftTitle") : null}&lt;/h2&gt;
+…</pre>
+                        <button class="text-btn more" data-act="more">加载完整输出</button>
+                      </div>
+                      <div class="step-result">成功</div>
+                    </div>
+                  </div>
+                  <div class="step">
+                    <div class="step-head">
+                      <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m7 11 2-2-2-2"/><path d="M11 13h4"/><rect width="18" height="18" x="3" y="3" rx="2"/></svg>
+                      <span class="step-title">运行了 grep -n "goalId" packages/web/src/App.tsx | head -20</span>
+                      <span class="step-status">0.0 秒</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="row">
+            <div class="md">
+              <p>两种对话都有督办，形态不同：</p>
+              <ol>
+                <li><strong>循环对话</strong>挂 Goal 账本，有持续的后台巡检；</li>
+                <li><strong>普通对话</strong>走单会话即时确认，不挂账本、不持续巡检；</li>
+                <li>普通对话想加督办，可以中途一键升级成 loop。</li>
+              </ol>
+              <p>相关判定代码：<a class="path" data-act="file" href="#">/home/demo/task-todo/apps/workbench/packages/web/src/App.tsx:3055</a></p>
+              <p>设计说明见 <code class="pathcode" data-act="file-rel">docs/supervision-design.md</code>，接口文档在 <a class="web" data-act="web" href="https://example.com/docs/loops/overview">https://example.com/docs/loops/overview</a>，方案对比见 <a class="doc" data-act="file-doc" href="#">方案对比</a>。</p>
+            </div>
+          </div>
+          <div class="row actions">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 21c3 0 7-1 7-8V5c0-1.25-.756-2.017-2-2H4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2 1 0 1 0 1 1v1c0 1-1 2-2 2s-1 .008-1 1.031V20c0 1 0 1 1 1z"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 1.9 5.8a2 2 0 0 0 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 0-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 0-1.3-1.3L3 12l5.8-1.9a2 2 0 0 0 1.3-1.3z"/></svg>
+            <time>12:47</time>
+          </div>
+        </div>
+      </div>
+      <div class="composer">
+        <div class="ph">继续这个线程</div>
+        <div class="bar2">
+          <span class="icon-btn"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></span>
+          <span class="icon-btn" style="font-size:15px">@</span>
+          <span class="sp"></span>
+          <span class="chip desk-only">Think<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 8h.01M11 12h1v4h1"/></svg><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></span>
+          <span class="send"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg></span>
+        </div>
+      </div>
+    </div>
+  </template>
+
+  <main class="stage" id="single"></main>
+  <main class="compare" id="compare" hidden></main>
+
+  <!-- One row per proposal. The proposal is named on the row, so every cell is drawn the way the
+       conversation frame draws that kind of thing; the rows are copied from the template below. -->
+  <section class="matrix" id="matrix" hidden aria-label="一张看全">
+    <h2>每个方案里每样东西的样子<span id="matrix-theme"></span></h2>
+    <table>
+      <thead>
+        <tr>
+          <th scope="col"></th>
+          <th scope="col">工具行里的文件名<br>"加载完整输出"</th>
+          <th scope="col">回答里的路径<br>反引号里的路径</th>
+          <th scope="col">网址<br>文件链接</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </section>
+  <template id="matrix-row">
+    <tr>
+      <th scope="row"></th>
+      <td>
+        <div class="step"><div class="step-head"><span class="step-title"><a class="file" data-act="file-row" href="#">…/App.tsx</a></span><button class="step-open" data-act="file-row" aria-label="打开文件" title="打开文件"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h6"/><path d="m21 3-9 9"/><path d="M15 3h6v6"/></svg></button></div></div>
+        <button class="text-btn more" data-act="more">加载完整输出</button>
+      </td>
+      <td>
+        <div class="md"><p><a class="path" data-act="file" href="#">…/App.tsx:3055</a></p></div>
+        <div class="md"><p><code class="pathcode" data-act="file-rel">docs/plan.md</code></p></div>
+      </td>
+      <td>
+        <div class="md"><p><a class="web" data-act="web" href="https://example.com/docs">example.com/…</a></p></div>
+        <div class="md"><p>见 <a class="doc" data-act="file-doc" href="#">方案对比</a></p></div>
+      </td>
+    </tr>
+  </template>
+  <div class="toast" id="toast" role="status"></div>
+
+  <script>
+    const APP = 'App.tsx';
+    const OPENS = {
+      file: `打开文件 ${APP}，跳到第 3055 行`,
+      'file-rel': '打开文件 docs/supervision-design.md',
+      web: '在新标签页打开 example.com',
+      'file-doc': '打开文件 docs/design/plan.md',
+      'file-row': `打开文件 ${APP}`,
+      more: '从会话读出这一步的完整输出',
+    };
+    const CAPTIONS = { a: 'A 现状', b: 'B 全蓝', c: 'C 可点才蓝', d: 'D 同 C，加下划线' };
+    const ROWS = { a: 'A 现状', b: 'B 全蓝', c: 'C 可点才蓝', d: 'D 加下划线' }; // short enough for the table's first column
+    const template = document.getElementById('conversation');
+    const single = document.getElementById('single');
+    const compare = document.getElementById('compare');
+    const matrix = document.getElementById('matrix');
+    const matrixTheme = document.getElementById('matrix-theme');
+    const devices = document.getElementById('devices');
+    const notes = document.getElementById('notes');
+    const toast = document.getElementById('toast');
+
+    // #c-phone-dark is one variant; #compare-phone-light lays all four out side by side; #matrix-dark
+    // is the table of what each proposal makes of each kind of thing.
+    function read() {
+      const [v = 'c', d = 'phone', t = 'light'] = location.hash.slice(1).split('-');
+      const theme = t === 'dark' || d === 'dark' ? 'dark' : 'light';
+      if (v === 'matrix') return { variant: 'matrix', device: 'phone', theme };
+      return { variant: v === 'compare' ? 'compare' : (v in CAPTIONS ? v : 'c'), device: d === 'desktop' ? 'desktop' : 'phone', theme };
+    }
+    function frame(variant, device) {
+      const node = template.content.firstElementChild.cloneNode(true);
+      node.dataset.variant = variant;
+      // Today a bare path is plain text and snaps wherever the column runs out. As a link it folds after a slash.
+      if (variant !== 'a') for (const path of node.querySelectorAll('.md a.path')) path.innerHTML = path.textContent.replaceAll('/', '/<wbr>');
+      if (device === 'desktop') node.classList.add('desktop');
+      return node;
+    }
+    function render() {
+      const { variant, device, theme } = read();
+      document.documentElement.dataset.theme = theme;
+      document.documentElement.dataset.variant = variant;
+      for (const group of [['data-v', variant], ['data-d', device], ['data-t', theme]]) {
+        for (const button of document.querySelectorAll(`.bar [${group[0]}]`)) button.setAttribute('aria-pressed', String(button.getAttribute(group[0]) === group[1]));
+      }
+      for (const note of notes.children) note.classList.toggle('on', note.dataset.v === variant);
+      const together = variant === 'compare';
+      const table = variant === 'matrix';
+      single.hidden = together || table;
+      compare.hidden = !together;
+      matrix.hidden = !table;
+      devices.hidden = table; // The table is the same on a phone and on a desktop.
+      single.replaceChildren();
+      compare.replaceChildren();
+      compare.classList.toggle('wide', device === 'desktop');
+      if (table) { matrixTheme.textContent = theme === 'dark' ? '深色' : '亮色'; return; }
+      if (!together) { single.append(frame(variant, device)); return; }
+      for (const v of Object.keys(CAPTIONS)) {
+        const cell = document.createElement('div');
+        cell.className = 'cell';
+        const cap = document.createElement('p');
+        cap.className = 'cap';
+        cap.innerHTML = `${CAPTIONS[v]}${v === 'c' ? '<i>推荐</i>' : ''}<span>${device === 'desktop' ? '桌面' : '手机'} · ${theme === 'dark' ? '暗' : '亮'}</span>`;
+        cell.append(cap, frame(v, device));
+        compare.append(cell);
+      }
+    }
+    function say(text) {
+      toast.textContent = `示意：${text}`;
+      toast.classList.add('on');
+      clearTimeout(say.timer);
+      say.timer = setTimeout(() => toast.classList.remove('on'), 2200);
+    }
+    // One handler for every frame. A link the variant draws as inert never is the target, so the
+    // tap falls through to the row, which opens and closes as it does today.
+    document.addEventListener('click', event => {
+      const link = event.target.closest('[data-act]');
+      if (link) { event.preventDefault(); event.stopPropagation(); say(OPENS[link.dataset.act]); return; }
+      const head = event.target.closest('.step-head');
+      if (head) { head.parentElement.classList.toggle(head.classList.contains('run-head') ? 'folded' : 'open'); return; }
+      const work = event.target.closest('.work-toggle');
+      if (work) work.closest('.row.work').classList.toggle('open');
+    });
+    document.querySelectorAll('.bar [data-v], .bar [data-d], .bar [data-t]').forEach(button => {
+      button.addEventListener('click', () => {
+        const now = read();
+        const next = { variant: button.dataset.v ?? now.variant, device: button.dataset.d ?? now.device, theme: button.dataset.t ?? now.theme };
+        // The table has no device of its own, so its address is two words, not three.
+        location.hash = next.variant === 'matrix' ? `matrix-${next.theme}` : `${next.variant}-${next.device}-${next.theme}`;
+      });
+    });
+    addEventListener('hashchange', render);
+    for (const v of Object.keys(ROWS)) {
+      const tr = document.getElementById('matrix-row').content.firstElementChild.cloneNode(true);
+      tr.dataset.variant = v;
+      tr.querySelector('th').innerHTML = `<span>${ROWS[v]}</span>${v === 'c' ? '<i>推荐</i>' : ''}`;
+      matrix.querySelector('tbody').append(tr);
+    }
+    render();
+  </script>
+</body>
+</html>

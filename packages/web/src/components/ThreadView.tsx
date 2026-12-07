@@ -10,7 +10,7 @@ import { hydrateWork, HistoryClient, type HistoryDetail, type HistoryWork, type 
 import { Children, createContext, Fragment, isValidElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import { threadLinkIndex, threadMentions, trimAutolinkJunk, type ThreadLinkIndex } from '../markdown-links';
+import { pathLinks, threadLinkIndex, threadMentions, trimAutolinkJunk, type ThreadLinkIndex } from '../markdown-links';
 import { MARKDOWN_REHYPE_PLUGINS, MARKDOWN_SANITIZE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
 import { remarkCalliMath } from '../markdown-math';
 import { placeImages, stripPaths } from '../image-places';
@@ -45,6 +45,7 @@ import {
   withNotes,
   stepActive,
   stepCommand,
+  stepFile,
   stepTitle,
   stepStatusLabel,
   noteImageKey,
@@ -1179,16 +1180,9 @@ const ThreadJump = createContext<{ open: (threadId: string) => void } | null>(nu
  * clipboard instead, for a terminal or an editor.
  */
 function MarkdownLink({ href, title, children }: { href?: string; title?: string; children?: ReactNode }) {
-  const pictures = useContext(Pictures);
   const jump = useContext(ThreadJump);
-  const [note, setNote] = useState<string | null>(null);
-  useEffect(() => {
-    if (!note) return;
-    const timer = setTimeout(() => setNote(null), 3200);
-    return () => clearTimeout(timer);
-  }, [note]);
-
   const target = linkTarget(href ?? '');
+  const file = useFileOpen(target.kind === 'file' ? target.path : '');
   if (target.kind === 'web') {
     return (
       <a href={target.url} title={title} target="_blank" rel="noopener noreferrer">
@@ -1220,7 +1214,46 @@ function MarkdownLink({ href, title, children }: { href?: string; title?: string
   if (target.kind === 'none') return <>{children}</>;
 
   const { path } = target;
+  return (
+    <a
+      className="file-link"
+      role="button"
+      tabIndex={0}
+      title={title ?? (file.picture ? t('view.viewImage', path) : file.opensText ? t('view.openFile', path) : t('view.copyPath', path))}
+      onClick={file.act}
+      onKeyDown={(e: KeyboardEvent) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        e.preventDefault();
+        file.act();
+      }}
+    >
+      {/* A path folds after its slashes, so its line number stays whole. */}
+      {Children.map(children, (child) => (typeof child === 'string' && child.includes('/') ? withBreaks(child, /(?<=\/)/) : child))}
+      {file.note && (
+        <span className="file-link-note" role="status">
+          {file.note}
+        </span>
+      )}
+    </a>
+  );
+}
+
+/**
+ * What a click on one file of the conversation does, and the note it leaves when that could not be
+ * done. A picture opens at full size, anything else in the file viewer; where the thread cannot
+ * show a file, its path goes to the clipboard instead, for a terminal or an editor. Shared by the
+ * links in an answer and the open button of a tool row, so both do the same thing.
+ */
+function useFileOpen(path: string) {
+  const pictures = useContext(Pictures);
+  const [note, setNote] = useState<string | null>(null);
+  useEffect(() => {
+    if (!note) return;
+    const timer = setTimeout(() => setNote(null), 3200);
+    return () => clearTimeout(timer);
+  }, [note]);
   const picture = pictures !== null && IMAGE_FILE.test(path);
+  const opensText = Boolean(pictures?.openText);
   const copy = async () => setNote((await copyText(path)) ? t('view.pathCopied') : t('view.copyFailedSelect'));
   const failed = async (error: unknown) => {
     const copied = await copyText(path);
@@ -1233,27 +1266,7 @@ function MarkdownLink({ href, title, children }: { href?: string; title?: string
     else if (pictures?.openText) pictures.openText(path).catch(failed);
     else void copy();
   };
-  return (
-    <a
-      className="file-link"
-      role="button"
-      tabIndex={0}
-      title={title ?? (picture ? t('view.viewImage', path) : pictures?.openText ? t('view.openFile', path) : t('view.copyPath', path))}
-      onClick={act}
-      onKeyDown={(e: KeyboardEvent) => {
-        if (e.key !== 'Enter' && e.key !== ' ') return;
-        e.preventDefault();
-        act();
-      }}
-    >
-      {children}
-      {note && (
-        <span className="file-link-note" role="status">
-          {note}
-        </span>
-      )}
-    </a>
-  );
+  return { act, note, picture, opensText };
 }
 
 /** How a finished answer's own pictures are fetched and opened, for the strips placed in its text. */
@@ -1272,6 +1285,12 @@ function MarkdownDiv({ node: _node, ...props }: ComponentProps<'div'> & { node?:
   );
 }
 
+/** The text cut where `at` says, its pieces joined by chances to fold: a path folds after a slash. */
+function withBreaks(text: string, at: RegExp): ReactNode {
+  const parts = text.split(at);
+  return parts.map((part, i) => <Fragment key={i}>{i > 0 && <wbr />}{part}</Fragment>);
+}
+
 /**
  * Inline code that folds at its own separators: a long path in a plan's file table wraps after a
  * `/` or before its extension, instead of the token being snapped in half wherever the column
@@ -1281,12 +1300,7 @@ function BreakableCode({ children, ...props }: ComponentProps<'code'>) {
   const text = typeof children === 'string' ? children : null;
   if (text === null || !/[/.]/.test(text)) return <code {...props}>{children}</code>;
   // 'src/pages/Products.tsx' → ['src/', 'pages/', 'Products', '.tsx'], joined with break chances.
-  const parts = text.split(/(?<=\/)|(?=\.)/);
-  return (
-    <code {...props}>
-      {parts.map((part, i) => <Fragment key={i}>{i > 0 && <wbr />}{part}</Fragment>)}
-    </code>
-  );
+  return <code {...props}>{withBreaks(text, /(?<=\/)|(?=\.)/)}</code>;
 }
 
 /** Wraps Markdown tables so they get a rounded hairline frame and scroll cleanly on narrow screens. */
@@ -1299,7 +1313,7 @@ function MarkdownTable({ node: _node, ...props }: ComponentProps<'table'> & { no
 }
 
 const MARKDOWN_COMPONENTS = { pre: CodeBlock, img: MarkdownImage, a: MarkdownLink, div: MarkdownDiv, code: BreakableCode, table: MarkdownTable };
-const MARKDOWN_PLUGINS = [remarkGfm, remarkCalliMath, trimAutolinkJunk, preserveNonHtmlTags];
+const MARKDOWN_PLUGINS = [remarkGfm, remarkCalliMath, trimAutolinkJunk, preserveNonHtmlTags, pathLinks()];
 const QUOTE_REMARK_PLUGINS = [remarkGfm, preserveNonHtmlTags];
 
 /**
@@ -1979,13 +1993,25 @@ function StepRow({ step: original, roots }: { step: Step; roots: string[] }) {
   const result = step.status === 'completed' ? t('view.succeeded') : step.status === 'failed' ? t('team.failed') : step.status === 'unknown' ? t('view.resultUnknown') : null;
   const hasContent = showInput || step.diffs.length > 0 || Boolean(step.output);
   const hasDetail = Boolean(original.detail) || hasContent || result !== null;
+  // A call about one file has the way into that file at the end of its words, where the thread can show files.
+  const target = stepFile(step);
+  const file = useFileOpen(target ?? '');
+  const path = target && file.opensText ? target : null;
   return (
     <div className={`step ${step.status}`}>
-      <button className="step-head" onClick={() => hasDetail && setOpen((v) => !v)} disabled={!hasDetail} aria-expanded={open}>
-        <ActivityIcon kind={step.kind} />
-        <span className="step-title">{nameAttachments(shortenPaths(stepTitle(step), roots)) || step.kind}</span>
+      <div className="step-head">
+        <button className="step-toggle" onClick={() => hasDetail && setOpen((v) => !v)} disabled={!hasDetail} aria-expanded={open}>
+          <ActivityIcon kind={step.kind} />
+          <span className="step-title">{nameAttachments(shortenPaths(stepTitle(step), roots)) || step.kind}</span>
+        </button>
+        {path && (
+          <button type="button" className="step-open" onClick={file.act} aria-label={t('view.openFile', path)} title={t('view.openFile', path)}>
+            <IconExternal size={15} />
+            {file.note && <span className="file-link-note" role="status">{file.note}</span>}
+          </button>
+        )}
         <span className="step-status">{stepStatusLabel(step)}</span>
-      </button>
+      </div>
       {open && (
         <div className="step-detail">
           <div className="step-detail-content">
