@@ -1,0 +1,398 @@
+/*
+ * Work-fold horizontal thumbnail strip with dynamic edge-fade cues, answer multi-image square
+ * grids, and multi-image gallery Lightbox chrome (header, side nav, filmstrip).
+ * Kept in its own stylesheet so styles.css remains within its UI budget.
+ */
+
+/* ---------- Answer single & multi-image strips / square grids ---------- */
+
+.file-images.is-single {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 10px;
+  max-width: 100%;
+}
+
+.file-images.is-single .file-image {
+  max-width: min(360px, 100%);
+}
+
+.file-images.is-single .file-image img {
+  max-height: 260px;
+}
+
+@media (max-width: 640px) {
+  .file-images.is-single .file-image img {
+    max-height: 210px;
+  }
+}
+
+.file-images.is-fold {
+  margin-top: 6px;
+  margin-bottom: 4px;
+}
+
+.file-images.is-strip {
+  position: relative;
+  display: block;
+  max-width: 100%;
+}
+
+.file-images-track {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  padding: 2px 0;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: none;
+}
+
+.file-images-track::-webkit-scrollbar {
+  display: none;
+}
+
+.file-images-edge-btn {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  height: 26px;
+  min-width: 26px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--surface) 84%, transparent);
+  -webkit-backdrop-filter: blur(12px) saturate(160%);
+  backdrop-filter: blur(12px) saturate(160%);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: var(--shadow-card);
+  transition: background 0.14s, border-color 0.14s;
+}
+
+.file-images-edge-btn.is-next {
+  right: 4px;
+  padding: 0 9px;
+}
+
+.file-images-edge-btn.is-next.is-icon-only {
+  width: 26px;
+  padding: 0;
+}
+
+.file-images-edge-btn.is-prev {
+  left: 4px;
+  width: 26px;
+  padding: 0;
+}
+
+.file-images-edge-btn:hover {
+  background: color-mix(in srgb, var(--surface) 96%, transparent);
+  border-color: var(--border-strong);
+}
+
+.file-images-edge-btn:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 1px;
+}
+
+:root[data-theme='dark'] .file-images-edge-btn,
+[data-theme='dark'] .file-images-edge-btn {
+  background: color-mix(in srgb, var(--surface) 82%, transparent);
+  border-color: var(--border-strong);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .file-images-edge-btn {
+    background: color-mix(in srgb, var(--surface) 82%, transparent);
+    border-color: var(--border-strong);
+  }
+}
+
+.file-image-tile {
+  flex: none;
+  margin: 0;
+}
+
+.file-image-tile-btn {
+  display: block;
+  width: 85px;
+  height: 64px;
+  max-width: 100%;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  overflow: hidden;
+  cursor: zoom-in;
+  transition: border-color 0.14s;
+}
+
+.file-image-tile-btn:hover {
+  border-color: var(--link);
+}
+
+.file-image-tile-btn:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 1px;
+}
+
+.file-image-tile-btn img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: transform 0.18s ease;
+}
+
+.file-image-tile-btn:hover img {
+  transform: scale(1.04);
+}
+
+/* Answer multi-image compact square grid (2-col, 3-col, 2x2 for 4, 3x2 max 6 with +N on cell 6). */
+.file-images.is-grid-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+  max-width: 100%;
+}
+
+.file-images-grid {
+  --file-grid-max-w: 440px;
+  --file-grid-gap: 6px;
+  display: grid;
+  gap: var(--file-grid-gap);
+  width: min(100%, var(--file-grid-max-w));
+  max-width: 100%;
+}
+
+.file-images-grid.is-cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.file-images-grid.is-cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.file-images-grid.is-four {
+  width: calc((min(100%, var(--file-grid-max-w)) - 2 * var(--file-grid-gap)) * 2 / 3 + var(--file-grid-gap));
+}
+
+.file-image-grid-tile {
+  margin: 0;
+  min-width: 0;
+}
+
+.file-image-grid-btn {
+  position: relative;
+  display: block;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  overflow: hidden;
+  cursor: zoom-in;
+  transition: border-color 0.14s;
+}
+
+.file-image-grid-btn.is-quoted {
+  border-color: var(--link);
+}
+
+.file-image-grid-btn:hover {
+  border-color: var(--link);
+}
+
+.file-image-grid-btn:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 1px;
+}
+
+.file-image-grid-btn img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: transform 0.18s ease;
+}
+
+.file-image-grid-btn:hover img {
+  transform: scale(1.04);
+}
+
+.file-image-grid-more {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.48);
+  color: var(--on-color);
+  font-size: 20px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+  pointer-events: none;
+  transition: background-color 0.14s;
+}
+
+.file-image-grid-btn:hover .file-image-grid-more {
+  background: rgba(0, 0, 0, 0.56);
+}
+
+.file-image-tile-btn img[src^='data:image/svg+xml'],
+.file-image-grid-btn img[src^='data:image/svg+xml'] {
+  background: var(--picture-bg);
+}
+
+/* ---------- Multi-image Gallery Lightbox Chrome ---------- */
+
+.lightbox-header {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  max-width: min(640px, calc(100vw - 112px));
+  padding: 5px 12px;
+  border-radius: var(--radius-pill);
+  background: rgba(24, 23, 21, 0.78);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  color: var(--on-color);
+  font-size: 12.5px;
+  line-height: 1.3;
+  flex-shrink: 0;
+  cursor: default;
+}
+
+.lightbox-filename {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+
+.lightbox-counter {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--on-color);
+}
+
+.lightbox-nav {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 2;
+  width: 40px;
+  height: 40px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: var(--radius-pill);
+  background: rgba(24, 23, 21, 0.68);
+  color: var(--on-color);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s, opacity 0.14s;
+}
+
+.lightbox-nav:hover:not(:disabled) {
+  background: rgba(24, 23, 21, 0.9);
+}
+
+.lightbox-nav:disabled {
+  opacity: 0.28;
+  cursor: default;
+}
+
+.lightbox-nav.is-prev {
+  left: 8px;
+}
+
+.lightbox-nav.is-prev svg {
+  transform: rotate(180deg);
+}
+
+.lightbox-nav.is-next {
+  right: 8px;
+}
+
+.lightbox-filmstrip {
+  display: flex;
+  align-items: center;
+  justify-content: safe center;
+  gap: 6px;
+  max-width: min(720px, 100%);
+  padding: 2px 4px;
+  overflow-x: auto;
+  flex-shrink: 0;
+  scrollbar-width: none;
+  cursor: default;
+}
+
+.lightbox-filmstrip::-webkit-scrollbar {
+  display: none;
+}
+
+.lightbox-film-item {
+  flex: none;
+  width: 56px;
+  height: 38px;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 6px;
+  overflow: hidden;
+  background: rgba(24, 23, 21, 0.7);
+  opacity: 0.55;
+  cursor: pointer;
+  transition: opacity 0.14s, border-color 0.14s;
+}
+
+.lightbox-film-item:hover {
+  opacity: 0.88;
+}
+
+.lightbox-film-item.is-active {
+  opacity: 1;
+  border-color: var(--on-color);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
+}
+
+.lightbox-film-item img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: 4px;
+  display: block;
+}
+
+@media (max-width: 640px) {
+  .lightbox-nav {
+    width: 34px;
+    height: 34px;
+  }
+  .lightbox-nav.is-prev {
+    left: 2px;
+  }
+  .lightbox-nav.is-next {
+    right: 2px;
+  }
+}

@@ -1,14 +1,30 @@
-import { hydrateHistoryFiles } from '../timeline';
-import { ApiError, type Api } from '../api';
+import { referencePreview, splitReferences, withReferences } from '../context-references';
+import { parseReferenceDraft } from '../reference-drafts';
+import { ReferenceChips } from './ContextReferences';
+import { captureReadingAnchor, restoreReadingAnchor, type ReadingAnchor } from '../scroll-anchor';
+import { MessageActionButton, MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
+import { channelRows, hydrateHistoryFiles } from '../timeline';
+import { advanceStatus } from '../advance';
+import { ApiError, type AgentInfo, type Api, type Thread } from '../api';
 import { hydrateWork, HistoryClient, type HistoryDetail, type HistoryWork, type ResourceKind, type WorkFiles } from '../history';
-import { Children, createContext, Fragment, isValidElement, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { Children, createContext, Fragment, isValidElement, memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type KeyboardEvent, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { pathLinks, threadLinkIndex, threadMentions, trimAutolinkJunk, type ThreadLinkIndex } from '../markdown-links';
+import { MARKDOWN_REHYPE_PLUGINS, MARKDOWN_SANITIZE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
+import { remarkCalliMath } from '../markdown-math';
+import { placeImages, stripPaths } from '../image-places';
+import { highlightLanguage, languageName } from '../code-language';
 import { enlargeMermaidDiagram, renderMermaidDiagram } from '../mermaid';
-import { copyText } from '../clipboard';
+import { conversationPointer, copiedQuoteText, copyRich, copyText, quoteMarkdown, rememberCopiedQuote } from '../clipboard';
+import { useReferenceMachine } from '../reference-input';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
 import { diffLines, numberLines } from '../diff';
 import { pictureUrl, svgPicture } from '../images';
 import { SentVideo } from './VideoPreview';
+import { PlanList, PlanRing, planProgress } from './PlanPanel';
+import { WorkCrab } from './WorkCrab';
 import { IMAGE_FILE, linkTarget, nameAttachments, relativePath, shortenPaths } from '../paths';
 import {
   buildTimeline,
@@ -16,49 +32,73 @@ import {
   type DetailRef,
   clockLabel,
   compactionLabel,
-  deliveredPreview,
   durationLabel,
+  firstSentence,
+  withoutProgress,
   groupByTurn,
-  imagePathsIn,
+  imagePlaces,
   liveWorkFromEvents,
+  progressState,
   runSummary,
   splitThinking,
   splitNotes,
   splitUserQuote,
-  thinkingPreview,
+  withNotes,
   stepActive,
+  stepCommand,
+  stepFile,
   stepTitle,
   stepStatusLabel,
+  noteImageKey,
+  noteImageLabel,
+  workHasFollowingOutput,
   workSections,
+  mergeWorkEntries,
   type ApprovalOption,
   type CoordinationNote,
+  type DeliveredState,
   type FileChange,
   type FileDiff,
   type ImageRef,
   type Item,
   type Note,
-  type PlanEntry,
+  type NoteImage,
   type Step,
   type Thought,
   type WorkSection,
 } from '../timeline';
 import { VoiceCloud } from './VoiceOrb';
-import { Lightbox } from './Lightbox';
-import { PlanCopyButton, PlanDownloadButton, PlanReader } from './PlanReader';
-import { IconBell, ActivityIcon, IconAgents, IconCheck, IconChevron, IconClose, IconCompact, IconCopy, IconEdit, IconFile, IconFork, IconHand, IconHandover, IconList, IconQuote, IconWorktree } from './icons';
+import { Lightbox, type LightboxImage } from './Lightbox';
+import { ImageStrip } from './ImageStrip';
+import { extractWorkImagePaths } from '../work-images';
+import { ImageQuoteOverlay, NoteImageThumb } from './NoteImageThumb';
+import { PlanCopyButton, PlanDownloadButton } from './plan-tools';
+import { IconBell, ActivityIcon, IconArrowRight, IconCheck, IconChevron, IconClipboard, IconClose, IconCompact, IconCopy, IconEdit, IconExternal, IconFile, IconFork, IconHand, IconHandover, IconImage, IconInfo, IconPaperclip, IconQuote, IconRead, IconRefresh, IconSparkle, IconTray, IconWorktree } from './icons';
+import { groupSupervisionItems, patrolTurnMeta, silentSupervisionTurn, type PatrolTurnMeta } from '../supervision';
+import {
+  SilentSupervisionTurn,
+  SupervisionAnswerGroup,
+  SupervisionBranchCards,
+  SupervisionInstructionCard,
+  SupervisionPatrolCard,
+  SupervisionStopLine,
+  SupervisionWatchLine,
+} from './SupervisionFeed';
 import { t } from '../i18n';
 
 // The daemon's confirmation marker is replaced by the localized notice label.
 const PERSONAL_CONFIRMATION_TEXT = '待你确认';
 
 interface Props {
+  /** Where a matter waiting for confirmation is looked at, when not the plans page: her desk's new finds. */
+  onOpenFinds?: () => void;
   beforeItems?: ReactNode;
-  chain?: boolean;
   observeOlder?: boolean;
   olderLabel?: string;
   olderError?: string;
   historyApi?: Api;
   historyThreadId?: string;
+  historyTitle?: string;
   items: Item[];
   /** Every spelling of the thread's directory (as stored, and resolved), so paths can be shown relative to it. */
   roots: string[];
@@ -75,13 +115,36 @@ interface Props {
   revealTurnId?: string;
   loadingOlder?: boolean;
   onLoadOlder?: () => void;
-  /** Copies the thread as it stands and opens the copy. Missing when the agent cannot fork, or there is no session yet. */
-  onFork?: (turnId: string) => void;
+  /** Codex-style 1-click native fork (omitting turnId on the latest reply), falling back to handoff while running. */
+  onFork?: (turnId?: string) => void;
+  /** Opens the "Continue in new chat" composer sheet from the reply's overflow / context menu. */
+  onHandoff?: () => void;
+  onQuote?: (text: string, turnId: string, threadId?: string) => void;
+  /** Quotes an image out of the conversation into the active composer. */
+  onQuoteImage?: (image: NoteImage) => void;
+  /** Maps `noteImageKey(img)` -> 1-based note index for images currently quoted in the draft. */
+  quotedImageNumbers?: Map<string, number>;
+  onMessageContext?: (text: string, turnId: string, threadId?: string) => Promise<void>;
+  onHandToAssistant?: (text: string, turnId: string, threadId?: string) => Promise<void>;
   /**
-   * When the last turn failed because the agent's plan ran out: hand the thread to another agent.
-   * `label` names the agent one click goes to; `choose` opens the handover to pick another.
+   * When the last turn failed because the agent's plan ran out: continue in a lightweight fork on
+   * another agent/model. `label` names the quota-aware one-click target when available; `choose`
+   * opens the minimal fork card to pick another agent/model.
    */
-  takeover?: { label: string; go: () => void; choose: () => void; busy?: boolean } | null;
+  takeover?: { label?: string; go?: () => void; choose: () => void; busy?: boolean } | null;
+  /**
+   * When the last turn failed because the agent's plan ran out: wait for the quota to reset and
+   * continue with the same agent. `armed` mirrors the daemon's watch; `onArm`/`onCancel` toggle it.
+   */
+  resume?: { armed: boolean; resetsAt?: string | null; onArm: () => void; onCancel: () => void; busy?: boolean; error?: string } | null;
+  /**
+   * When the last turn failed on a transient provider error: the daemon resends the ask by
+   * itself, a few times with spacing. `attempts` counts the ones made, `nextAt` when the next
+   * one is due; `onCancel` is the person's stop on the error card.
+   */
+  autoRetry?: { attempts: number; max: number; nextAt: string; onCancel: () => void; busy?: boolean } | null;
+  /** The daemon advancing this thread by itself: the quiet line under the last turn, with its cancel. */
+  advance?: { reason: 'wait' | 'continue'; attempts: number; max: number; nextAt: string; what?: string; onCancel: () => void; busy?: boolean } | null;
   /** The agent can end a copy at any finished turn, so every answer gets the button, not only the last. */
   forkAnyTurn?: boolean;
   /**
@@ -90,6 +153,26 @@ interface Props {
    * cannot copy a conversation up to just before a message.
    */
   onEdit?: (turnId: string, edit: { text: string; images: string[]; revision: number; requestId: string }) => Promise<void>;
+  /**
+   * A delivery names the member who sent it; this maps that name to the member's own thread, so
+   * the body's footer can offer a way in. `null` when the name is not on the team any more, and
+   * the button stays away.
+   */
+  memberThreadId?: (name: string) => string | null;
+  /** Opens a member's thread, resolved above, as the person's own navigation would. */
+  onOpenMemberThread?: (threadId: string) => void;
+  /**
+   * The threads a message may name in passing (a corner-bracketed title with a short id after
+   * it, or a whole id): enough to turn such mentions into jump links. Absent where nothing can
+   * be opened (a peek, a panel).
+   */
+  threads?: Array<Pick<Thread, 'id' | 'title'> & Partial<Thread>>;
+  /** Configured agents on the host, used to draw agent icons & labels on inline dispatch cards. */
+  agents?: AgentInfo[];
+  /** Whether continuous supervision watch is currently armed on this thread. */
+  supervising?: boolean;
+  /** Opens the thread such a mention names, as the person's own navigation would. */
+  onOpenThread?: (threadId: string) => void;
   /** The history this view was built from; an edit is sent against it. */
   revision?: number;
 }
@@ -101,43 +184,194 @@ const MAX_DIFF_LINES = 400;
 const RECENT_TURNS = 30;
 /** Scrolling up to within this distance of the top unfolds or fetches the earlier turns. */
 const NEAR_TOP_PX = 600;
+/** Nearest scrollable container for a thread: panel scrollers first, falling back to the main page scroller. */
+const THREAD_SCROLLER = '.chat-flow, .agent-panel-body, .thread-peek-body, .side-chat-body, .scroller';
 
-export function ThreadView({ chain = false, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, forkAnyTurn, onEdit, revision = 0, takeover }: Props) {
+export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olderLabel, olderError, revealTurnId, historyApi, historyThreadId, historyTitle, items: originalItems, roots, loadImage, loadFile, onOpenFile, onPreview, hasOlder, loadingOlder, onLoadOlder, onFork, onHandoff, onQuote, onQuoteImage, quotedImageNumbers, onMessageContext, onHandToAssistant, forkAnyTurn, onEdit, revision = 0, takeover, resume, autoRetry, advance, memberThreadId, onOpenMemberThread, threads, agents, supervising, onOpenThread }: Props) {
+  const machineId = useReferenceMachine(historyApi?.demo ? null : historyApi);
+  const sourceTitle = historyTitle ?? threads?.find(thread => thread.id === historyThreadId)?.title ?? historyThreadId ?? '';
+  const [selection, setSelection] = useState<{ text: string; turnId: string } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{ text: string; turnId: string; element: HTMLElement; x: number; y: number; nonce: number } | null>(null);
+  useEffect(() => { setSelection(null); setContextMenu(null); }, [historyThreadId]);
+  const actionsFor = (text: string, turnId: string, element?: HTMLElement): MessageAction[] => [
+    { key: 'copy', label: t('view.copyAnswer'), icon: IconCopy, run: async () => { if (!await copyText(text)) throw new Error(t('view.copyFailed')); } },
+    { key: 'copyQuote', label: t('view.copyQuote'), icon: IconClipboard, run: async () => {
+      if (historyThreadId && !machineId) throw new Error(t('references.copyUnavailable'));
+      const quote = { text, turnId, ...(historyThreadId ? { threadId: historyThreadId } : {}), ...(machineId ? { machineId } : {}) };
+      const pointer = historyThreadId && machineId ? conversationPointer({ id: historyThreadId, title: sourceTitle }, turnId, machineId) : undefined;
+      if (!await copyRich(copiedQuoteText(quote, sourceTitle), quoteHtml(text, pointer))) throw new Error(t('view.copyFailed'));
+      rememberCopiedQuote(quote);
+    } },
+    ...(onQuote ? [{ key: 'quote', label: t('references.quote'), icon: IconQuote, run: () => onQuote(text, turnId, historyThreadId) }] : []),
+    ...(onHandToAssistant ? [{ key: 'assistant', label: t('messageActions.assistant'), icon: IconSparkle, run: () => onHandToAssistant(text, turnId, historyThreadId) }] : []),
+    ...(onMessageContext ? [{ key: 'context', label: t('messageActions.context'), icon: IconPaperclip, run: () => onMessageContext(text, turnId, historyThreadId) }] : []),
+    ...(onHandoff ? [{ key: 'handoff', label: t('actions.handoffContinue'), icon: IconHandover, run: () => onHandoff() }] : []),
+    { key: 'select', label: t('messageActions.select'), icon: IconRead, run: () => setSelection({ text, turnId }) },
+    ...(element?.querySelector('.message-edit-btn') ? [{ key: 'edit', label: t('view.editMessage'), icon: IconEdit, run: () => element.querySelector<HTMLButtonElement>('.message-edit-btn')?.click() }] : []),
+  ];
+  const gestures = useMessageGestures((element, x, y) => {
+    const item = originalItems.find(item => item.key === element.dataset.messageKey);
+    if (!item || (item.kind !== 'user' && item.kind !== 'assistant') || (item.kind === 'assistant' && !item.done)) return;
+    const parsed = splitReferences(item.text);
+    const text = [...parsed.references.map(reference => reference.title), parsed.body].filter(Boolean).join('\n\n');
+    setContextMenu({ text, turnId: item.turnId, element, x, y, nonce: Date.now() });
+  });
   const [loadedFiles, setLoadedFiles] = useState<{ client?: HistoryClient; files: Map<string, WorkFiles> }>({ files: new Map() });
+  // The thread list changes as threads come and go; the index built from it keeps a stable shape,
+  // so parsed messages are not parsed again for every unrelated refresh.
+  const threadLinks = useMemo(() => (threads?.length ? threadLinkIndex(threads) : null), [threads]);
+  const jump = useMemo(() => (onOpenThread ? { open: onOpenThread } : null), [onOpenThread]);
   const historyClient = useMemo(() => {
     if (!historyApi || !historyThreadId) return undefined;
     const client = new HistoryClient(historyApi, historyThreadId, (ref, work) => {
       if (work.files) setLoadedFiles(previous => ({ client, files: new Map(previous.client === client ? previous.files : []).set(`${ref.turnId}:e${ref.id}`, work.files!) }));
-    }, chain);
+    });
     return client;
-  }, [historyApi, historyThreadId, chain]);
+  }, [historyApi, historyThreadId]);
   const items = useMemo(() => loadedFiles.client === historyClient ? hydrateHistoryFiles(originalItems, loadedFiles.files) : originalItems, [originalItems, loadedFiles, historyClient]);
-  const [lightbox, setLightbox] = useState<{ url: string; name?: string } | null>(null);
-  const show = useCallback((url: string, name?: string) => setLightbox({ url, name }), []);
-  // A picture opened from a link in an answer is fetched for the occasion, and let go of when it is closed.
+  type LightboxState = {
+    url: string;
+    name?: string;
+    quoteImage?: NoteImage;
+    images?: LightboxImage[];
+    initialIndex?: number;
+    gallery?: { images: ImageRef[]; index: number; failed?: boolean };
+  };
+  const [lightbox, setLightbox] = useState<LightboxState | null>(null);
+  const lightboxRef = useRef<LightboxState | null>(null);
+  lightboxRef.current = lightbox;
+  // A picture opened from a link in an answer or stepped to in a multi-image gallery is fetched on demand
+  // and revoked when the viewer closes or switches away.
   const fetched = useRef<string | null>(null);
-  const release = () => {
+  const galleryCache = useRef<Map<string, string>>(new Map());
+  const galleryOwned = useRef<Set<string>>(new Set());
+  const gallerySeq = useRef(0);
+  const release = useCallback(() => {
+    gallerySeq.current += 1;
     if (fetched.current) URL.revokeObjectURL(fetched.current);
     fetched.current = null;
-  };
+    for (const url of galleryOwned.current) URL.revokeObjectURL(url);
+    galleryOwned.current.clear();
+    galleryCache.current.clear();
+  }, []);
+  const show = useCallback((url: string, name?: string, quoteImage?: NoteImage) => {
+    release();
+    const next: LightboxState = { url, name, quoteImage };
+    lightboxRef.current = next;
+    setLightbox(next);
+  }, [release]);
+  const openGallery = useCallback((images: LightboxImage[], initialIndex = 0) => {
+    if (!images.length) return;
+    release();
+    const safeIdx = Math.max(0, Math.min(images.length - 1, initialIndex));
+    const current = images[safeIdx]!;
+    const next: LightboxState = {
+      url: current.url,
+      name: current.name,
+      quoteImage: current.name ? { kind: 'file', path: current.name } : undefined,
+      images,
+      initialIndex: safeIdx,
+    };
+    lightboxRef.current = next;
+    setLightbox(next);
+  }, [release]);
   const closeLightbox = useCallback(() => {
+    lightboxRef.current = null;
     setLightbox(null);
     release();
-  }, []);
+  }, [release]);
   const openPicture = useCallback(
     async (path: string) => {
       const url = await pictureUrl(await loadFile(path));
       release();
       fetched.current = url;
-      setLightbox({ url, name: path });
+      const next: LightboxState = { url, name: path, quoteImage: { kind: 'file', path } };
+      lightboxRef.current = next;
+      setLightbox(next);
     },
-    [loadFile],
+    [loadFile, release],
   );
-  useEffect(() => release, []);
-  const pictures = useMemo(() => ({ openFile: openPicture, show, openText: onOpenFile }), [openPicture, show, onOpenFile]);
+  const loadGalleryEntry = useCallback(
+    (images: ImageRef[], index: number) => {
+      const target = images[index];
+      if (!target) return;
+      const quoteImage: NoteImage = { kind: 'attachment', id: target.id };
+      const cached = galleryCache.current.get(target.id);
+      if (cached) {
+        gallerySeq.current += 1;
+        const next: LightboxState = { url: cached, quoteImage, gallery: { images, index } };
+        lightboxRef.current = next;
+        setLightbox(next);
+        return;
+      }
+      const seq = ++gallerySeq.current;
+      const pending: LightboxState = { url: '', quoteImage, gallery: { images, index } };
+      lightboxRef.current = pending;
+      setLightbox(pending);
+      loadImage(target.id)
+        .then((blob) => {
+          if (gallerySeq.current !== seq) return;
+          const url = URL.createObjectURL(blob);
+          galleryOwned.current.add(url);
+          galleryCache.current.set(target.id, url);
+          const loaded: LightboxState = { url, quoteImage, gallery: { images, index } };
+          lightboxRef.current = loaded;
+          setLightbox(loaded);
+        })
+        .catch(() => {
+          if (gallerySeq.current !== seq) return;
+          const failed: LightboxState = { url: '', quoteImage, gallery: { images, index, failed: true } };
+          lightboxRef.current = failed;
+          setLightbox(failed);
+        });
+    },
+    [loadImage],
+  );
+  const openSentGallery = useCallback(
+    (images: ImageRef[], index: number, initialUrl?: string) => {
+      release();
+      const target = images[index];
+      if (!target) return;
+      const quoteImage: NoteImage = { kind: 'attachment', id: target.id };
+      if (images.length <= 1) {
+        if (initialUrl) {
+          const next: LightboxState = { url: initialUrl, quoteImage };
+          lightboxRef.current = next;
+          setLightbox(next);
+        }
+        return;
+      }
+      if (initialUrl) {
+        galleryCache.current.set(target.id, initialUrl);
+        const next: LightboxState = { url: initialUrl, quoteImage, gallery: { images, index } };
+        lightboxRef.current = next;
+        setLightbox(next);
+        return;
+      }
+      loadGalleryEntry(images, index);
+    },
+    [loadGalleryEntry, release],
+  );
+  const stepGallery = useCallback(
+    (delta: -1 | 1) => {
+      const current = lightboxRef.current;
+      if (!current?.gallery) return;
+      const { images, index } = current.gallery;
+      const next = index + delta;
+      if (next < 0 || next >= images.length) return;
+      loadGalleryEntry(images, next);
+    },
+    [loadGalleryEntry],
+  );
+  useEffect(() => release, [release]);
+  const pictures = useMemo(
+    () => ({ openFile: openPicture, show, openText: onOpenFile, quoteImage: onQuoteImage, quotedImageNumbers }),
+    [openPicture, show, onOpenFile, onQuoteImage, quotedImageNumbers],
+  );
   const groups = useMemo(() => groupByTurn(items), [items]);
-  // "Show everything" is remembered per thread; switching threads starts folded again.
-  const threadKey = items[0]?.key ?? '';
+  // "Show everything" is remembered per thread; switching threads starts folded again. Not keyed
+  // on the first item: an earlier page put in front would fold away what is being read.
+  const threadKey = historyThreadId ?? items[0]?.key ?? '';
   const [expandedFor, setExpandedFor] = useState<{ key: string; value: boolean }>({ key: '', value: false });
   const expanded = expandedFor.key === threadKey && expandedFor.value;
   useLayoutEffect(() => {
@@ -153,9 +387,10 @@ export function ThreadView({ chain = false, observeOlder = true, beforeItems, ol
   // starts at the top and is pinned down) and the scroll restore after a load trigger nothing.
   const threadRef = useRef<HTMLDivElement | null>(null);
   const restoreFromBottom = useRef<number | null>(null);
+  const expandAnchor = useRef<ReadingAnchor | null>(null);
   const expand = () => {
-    const scroller = threadRef.current?.closest<HTMLElement>('.scroller');
-    if (scroller) restoreFromBottom.current = scroller.scrollHeight - scroller.scrollTop;
+    const scroller = threadRef.current?.closest<HTMLElement>(THREAD_SCROLLER);
+    if (scroller) { expandAnchor.current = captureReadingAnchor(scroller); restoreFromBottom.current = scroller.scrollHeight - scroller.scrollTop; }
     setExpandedFor({ key: threadKey, value: true });
   };
   const reachTop = useRef(() => {});
@@ -166,12 +401,13 @@ export function ThreadView({ chain = false, observeOlder = true, beforeItems, ol
   };
   // Unfolded turns land above the viewport; keep the same content in view.
   useLayoutEffect(() => {
-    const scroller = threadRef.current?.closest<HTMLElement>('.scroller');
-    if (scroller && restoreFromBottom.current !== null) scroller.scrollTop = scroller.scrollHeight - restoreFromBottom.current;
+    const scroller = threadRef.current?.closest<HTMLElement>(THREAD_SCROLLER);
+    if (scroller && restoreFromBottom.current !== null && restoreReadingAnchor(scroller, expandAnchor.current) === null) scroller.scrollTop = scroller.scrollHeight - restoreFromBottom.current;
+    expandAnchor.current = null;
     restoreFromBottom.current = null;
   }, [expanded]);
   useEffect(() => {
-    const scroller = threadRef.current?.closest<HTMLElement>('.scroller');
+    const scroller = threadRef.current?.closest<HTMLElement>(THREAD_SCROLLER);
     if (!scroller) return;
     let lastTop = scroller.scrollTop;
     let touchY = 0;
@@ -179,7 +415,8 @@ export function ThreadView({ chain = false, observeOlder = true, beforeItems, ol
     // A prepend or collapsing a long handover can move the scrollbar too. Only user navigation
     // may cross another segment; consume each gesture before inserting the next page.
     const reach = () => {
-      if (chain && !upward) return;
+      // 程序恢复滚动和内容折叠不能再触发分页，包括普通会话。
+      if (!upward) return;
       upward = false;
       reachTop.current();
     };
@@ -189,7 +426,6 @@ export function ThreadView({ chain = false, observeOlder = true, beforeItems, ol
       lastTop = top;
     };
     const nestedScrollConsumesUp = (target: EventTarget | null) => {
-      if (!chain) return false;
       for (let el = target instanceof Element ? target : null; el && el !== scroller; el = el.parentElement) {
         if (el.scrollTop > 0 && el.scrollHeight > el.clientHeight) return true;
       }
@@ -202,7 +438,10 @@ export function ThreadView({ chain = false, observeOlder = true, beforeItems, ol
     };
     const onTouchStart = (e: TouchEvent) => void (touchY = e.touches[0]?.clientY ?? 0);
     const onTouchMove = (e: TouchEvent) => {
-      if ((e.touches[0]?.clientY ?? 0) <= touchY + 10 || nestedScrollConsumesUp(e.target)) return;
+      const y = e.touches[0]?.clientY;
+      if (y === undefined) return;
+      if (y < touchY) { touchY = y; return; }
+      if (y <= touchY + 10 || nestedScrollConsumesUp(e.target)) return;
       upward = true;
       if (scroller.scrollTop < NEAR_TOP_PX) reach();
     };
@@ -227,45 +466,85 @@ export function ThreadView({ chain = false, observeOlder = true, beforeItems, ol
       scroller.removeEventListener('keydown', onKeyDown);
       scroller.removeEventListener('pointerdown', onPointerDown);
     };
-  }, [chain]);
-  // A fork from the last answer copies the whole thread; it is offered while that answer is the
-  // last thing in it. Where the agent can end a copy at an earlier turn, every answer offers one.
-  // The mark a fork starts with is not part of the conversation: the answer above it is still the last.
-  const tail = [...items].reverse().find((it) => it.kind !== 'fork');
-  const lastKey = tail?.kind === 'actions' ? tail.key : null;
+  }, []);
+  // A fork from the last answer copies the whole thread (or starts a lightweight branch while a
+  // newer turn is running). Where the agent can end a copy at an earlier turn, every answer offers one.
+  const lastActionsKey = [...items].reverse().find((it) => it.kind === 'actions')?.key ?? null;
 
-  const renderItems = (list: Item[]) =>
-    list.map((item) => {
+  const renderItems = (list: Item[], patrolMeta?: PatrolTurnMeta | null) =>
+    groupSupervisionItems(list).map((entry) => {
+      if (entry.kind === 'supervision-answers') {
+        return (
+          <SupervisionAnswerGroup
+            key={entry.key}
+            targetId={entry.targetId}
+            targetTitle={entry.targetTitle}
+            entries={entry.entries}
+            onOpenThread={onOpenThread}
+          />
+        );
+      }
+      if (entry.kind === 'supervision-branches') {
+        return (
+          <SupervisionBranchCards
+            key={entry.key}
+            entries={entry.entries}
+            threads={threads}
+            agents={agents}
+            supervising={supervising}
+            onOpenThread={onOpenThread}
+          />
+        );
+      }
+      const { item, originalIndex: idx } = entry;
       switch (item.kind) {
+        case 'supervision':
+          if (item.data.action === 'say') return <SupervisionInstructionCard key={item.key} data={item.data} onOpenThread={onOpenThread} />;
+          if (item.data.action === 'stop') return <SupervisionStopLine key={item.key} data={item.data} onOpenThread={onOpenThread} />;
+          if (item.data.action === 'watch') return <SupervisionWatchLine key={item.key} data={item.data} />;
+          return null;
         case 'voice-recap': return <VoiceRecap key={item.key} item={item} render={renderItems} />;
         case 'handover-summary': return <HandoverSummary key={item.key} item={item} />;
         case 'notice': {
           const title = item.confirmation ? item.text.replace(new RegExp(`^${PERSONAL_CONFIRMATION_TEXT}[：:]?`), '') : item.text;
-          return <div key={item.key} className="agent-notice"><IconBell size={14} /><span>{item.confirmation ? (title ? t('personal.confirmTitle', title) : t('personal.confirm')) : <>{t('personal.notice')} {title}</>}{item.confirmation && <> · <a href="#/todos">{t('personal.openPlans')}</a></>}</span></div>;
+          // In her own conversation a matter to confirm is looked at on the desk, among the new finds.
+          const go = onOpenFinds ? <button type="button" className="agent-notice-link" onClick={onOpenFinds}>{t('personal.openFinds')}</button> : <a href="#/todos">{t('personal.openPlans')}</a>;
+          return <div key={item.key} className="agent-notice"><IconBell size={14} /><span>{item.confirmation ? (title ? t('personal.confirmTitle', title) : t('personal.confirm')) : <>{t('personal.notice')} {title}</>}{item.confirmation && <> · {go}</>}</span></div>;
         }
+        case 'agent-warning': return <div key={item.key} className={'agent-notice agent-warning' + (item.warning ? ' warn' : '')}><IconInfo size={14} /><span>{item.text}</span></div>;
         case 'model-switch': return <div key={item.key} className="context-compaction handover-divider">{t('auto.switched', item.model, item.previous, t(item.reason === 'exhausted' ? 'auto.exhausted' : 'auto.near'))}</div>;
+        case 'quota-resume': return <div key={item.key} className="context-compaction handover-divider">{t('auto.resumed')}</div>;
+        case 'turn-retry': return <div key={item.key} className="context-compaction handover-divider">{t('auto.retried', item.attempt, item.max)}</div>;
         case 'user': {
           if (item.handoverCollapsed) return null;
           // Nobody wrote this turn: the agent picked up work on its own, e.g. a finished background task.
+          // A hairline across the thread with the word in the middle, like the fork mark but quiet.
           if (item.background) return (
-            <div key={item.key} className="row turn-note" data-turn={item.turnId}>
-              <span className="work-toggle"><span className="work-label">{t('view.backgroundTurn')}</span></span>
+            <div key={item.key} className="row turn-note" data-turn={item.turnId} role="separator" aria-label={t('view.backgroundTurn')}>
+              <span className="turn-note-label">{t('view.backgroundTurn')}</span>
             </div>
           );
-          if (item.coordination) return <DeliveredNote key={item.key} turnId={item.turnId} note={item.coordination} text={item.text} />;
+          // Nobody said this either: a channel handed over what it read. A quiet line, not a bubble.
+          if (item.channel) return channelRows(item.channel, item.text).map((row, index) => row.kind === 'person'
+            ? <div key={`${item.key}:${index}`} className="row user" data-turn={item.turnId}><div className="bubble">{row.text}</div></div>
+            : <div key={`${item.key}:${index}`} className="row channel-note" data-turn={item.turnId}>{item.channel!.kind === 'supervise' ? <IconRefresh size={13} /> : <IconTray size={13} />}<span>{row.text}</span></div>);
+          if (item.coordination) return <DeliveredNote key={item.key} turnId={item.turnId} note={item.coordination} text={item.text} memberThreadId={memberThreadId} onOpenMemberThread={onOpenMemberThread} />;
           // Notes (and the older single quote) ride in the message text; drawn apart here.
-          const noted = splitNotes(item.text);
-          const { quote, body } = noted.notes.length ? { quote: null, body: noted.body } : splitUserQuote(item.text);
+          const draft = parseReferenceDraft(item.text);
+          const { quote, body } = draft.notes.length ? { quote: null, body: draft.text } : splitUserQuote(draft.text);
           return (
-            <div key={item.key} className={`row user${item.voice ? ' voice' : ''}${item.streaming ? ' draft' : ''}`} data-turn={item.turnId}>
+            <div key={item.key} className={`row user${item.voice ? ' voice' : ''}${item.streaming ? ' draft' : ''}`} data-turn={item.turnId} data-message-key={item.key} {...(item.optimistic ? { 'data-optimistic': 'true' } : {})}>
               {item.images.length > 0 && (
-                <div className="sent-images">
-                  {item.images.map((img) => (
-                    <SentImage key={img.id} image={img} load={loadImage} onOpen={show} />
-                  ))}
-                </div>
+                <SentImages
+                  images={item.images}
+                  load={loadImage}
+                  onOpen={openSentGallery}
+                  onQuoteImage={onQuoteImage}
+                  quotedImageNumbers={quotedImageNumbers}
+                />
               )}
-              {noted.notes.length > 0 && <SentNotes notes={noted.notes} />}
+              <ReferenceChips references={draft.references} />
+              {draft.notes.length > 0 && <SentNotes notes={draft.notes} loadFile={loadFile} loadImage={loadImage} onOpen={show} />}
               {item.videos?.map(video => <SentVideo key={video.id} video={video} load={loadImage} />)}
               {quote !== null && (
                 <div className="bubble-quote" title={quote}>
@@ -286,7 +565,8 @@ export function ThreadView({ chain = false, observeOlder = true, beforeItems, ol
                   {item.scheduled && <span className="term-chip" title={t('view.fromSchedule')}>{t('view.scheduled')}</span>}
                 </div>
               )}
-              {onEdit && (body || item.images.length > 0) && !item.voice && !item.fromTerminal && !item.scheduled && !item.coordination && (
+              <div className="user-message-actions">
+              {onEdit && (body || item.images.length > 0 || draft.references.length > 0 || draft.notes.length > 0) && !item.optimistic && !item.voice && !item.fromTerminal && !item.scheduled && !item.coordination && (
                 <EditMessage
                   text={item.text}
                   imageIds={item.images.map((img) => img.id)}
@@ -294,6 +574,8 @@ export function ThreadView({ chain = false, observeOlder = true, beforeItems, ol
                   onSend={(edit) => onEdit(item.turnId, edit)}
                 />
               )}
+              {!item.streaming && item.text.trim() && <MessageMore actions={actionsFor(referencePreview(item.text), item.turnId)} />}
+              </div>
             </div>
           );
         }
@@ -313,13 +595,22 @@ export function ThreadView({ chain = false, observeOlder = true, beforeItems, ol
           return <TraceLine key={item.key} mark={questionTrace(item)} />;
         case 'proposal':
           return <ProposalCard key={item.key} text={item.text} streaming={!item.done} />;
-        case 'assistant':
+        case 'assistant': {
           if (!item.text) return null;
-          return <AssistantMessage key={item.key} text={item.text} done={item.done} roots={roots} loadFile={loadFile} onOpen={show} />;
+          const body = <AssistantMessage key={item.key} messageKey={item.key} text={item.text} done={item.done} roots={roots} loadFile={loadFile} onOpenGallery={openGallery} threadLinks={threadLinks} />;
+          if (patrolMeta) {
+            return (
+              <SupervisionPatrolCard key={item.key} meta={patrolMeta}>
+                {body}
+              </SupervisionPatrolCard>
+            );
+          }
+          return body;
+        }
         case 'plan':
           return <PlanCard key={item.key} item={item} />;
         case 'work':
-          return <WorkGroup key={item.key} item={item} roots={roots} />;
+          return <WorkGroup key={item.key} item={item} roots={roots} loadFile={loadFile} onOpenGallery={openGallery} thoughtLive={!item.done && !workHasFollowingOutput(list, idx, item.turnId)} />;
         case 'waiting':
           return <TurnWaiting key={item.key} item={item} />;
         case 'approval':
@@ -338,17 +629,20 @@ export function ThreadView({ chain = false, observeOlder = true, beforeItems, ol
           return (
             <div key={item.key} className="row message-actions">
               <CopyButton text={item.text} label={t('view.copyAnswer')} />
-              {onFork && (forkAnyTurn || item.key === lastKey) && (
+              {onQuote && <button type="button" className="quiet-btn" aria-label={t('references.quote')} title={t('references.quote')} onClick={() => onQuote(item.text, item.turnId, historyThreadId)}><IconQuote size={15} /></button>}
+              {actionsFor(item.text, item.turnId).filter(action => action.key === 'assistant' || action.key === 'context').map(action => <MessageActionButton key={action.key} action={action} />)}
+              {onFork && (forkAnyTurn || item.key === lastActionsKey) && (
                 <button
                   type="button"
                   className="quiet-btn"
                   aria-label={t('sidebar.fork')}
-                  title={item.key === lastKey ? t('view.forkLast') : t('view.forkHere')}
-                  onClick={() => onFork(item.turnId)}
+                  title={item.key === lastActionsKey ? t('view.forkLast') : t('view.forkHere')}
+                  onClick={() => onFork(item.key === lastActionsKey ? undefined : item.turnId)}
                 >
                   <IconFork size={15} />
                 </button>
               )}
+              <MessageMore actions={actionsFor(item.text, item.turnId)} />
               {item.at && (
                 <time className="message-time" dateTime={item.at} title={new Date(item.at).toLocaleString('zh-CN')}>
                   {clockLabel(item.at)}
@@ -356,22 +650,31 @@ export function ThreadView({ chain = false, observeOlder = true, beforeItems, ol
               )}
             </div>
           );
-        case 'error':
+        case 'error': {
+          // The current writer conflict owns the composer; older conflicts remain quiet history.
+          if (item.sessionInUse) return item === items[items.length - 1] ? null : <div key={item.key} className="row session-in-use-history">{item.message}</div>;
           return (
-            <div key={item.key} className="row">
-              <div className="error-box">
-                {item.message}
-                {item.planExhausted && takeover && item === items[items.length - 1] && (
-                  <div className="error-actions">
-                    <button className="primary" onClick={takeover.go} disabled={takeover.busy}>
-                      <IconHand size={15} /> {takeover.busy ? t('view.handingOver') : t('view.handTo', takeover.label)}
-                    </button>
-                    <button className="ghost" onClick={takeover.choose} disabled={takeover.busy}>{t('view.chooseOther')}</button>
-                  </div>
-                )}
-              </div>
-            </div>
-          );
+          <ErrorNotice key={item.key} item={item}>
+            {item.planExhausted && item === items[items.length - 1] && (takeover || resume) && <div className="exhausted-actions">
+              {takeover?.go && takeover.label && <button className="exhausted-hand" onClick={takeover.go} disabled={takeover.busy}>
+                {takeover.busy ? t('actions.forking') : t('view.forkContinueWith', takeover.label)}
+                <IconArrowRight size={14} />
+              </button>}
+              {takeover && <button className="exhausted-quiet" onClick={takeover.choose} disabled={takeover.busy}>{t('view.chooseOtherShort')}</button>}
+              {resume && !resume.armed && <button className="exhausted-quiet" onClick={resume.onArm} disabled={resume.busy}>{t('view.resumeArm')}</button>}
+              {resume?.armed && <>
+                <span role="status">{resume.resetsAt ? t('view.resumeArmedAt', resetClock(resume.resetsAt)) : t('view.resumeArmedAny')}</span>
+                <button className="exhausted-quiet" onClick={resume.onCancel} disabled={resume.busy}>{t('view.resumeCancel')}</button>
+              </>}
+              {resume?.error && <small className="exhausted-error">{resume.error}</small>}
+            </div>}
+            {autoRetry && item === items[items.length - 1] && <div className="error-retry">
+              <span role="status">{t('view.autoRetryStatus', autoRetry.attempts + 1, autoRetry.max, resetClock(autoRetry.nextAt))}</span>
+              <button onClick={autoRetry.onCancel} disabled={autoRetry.busy}>{t('view.autoRetryCancel')}</button>
+            </div>}
+          </ErrorNotice>
+        );
+        }
         case 'fork':
           return (
             <div key={item.key} className="row fork-mark" role="separator" aria-label={item.branch ? t('view.forkedInWorktree', item.branch) : t('view.forkedHere')}>
@@ -386,8 +689,9 @@ export function ThreadView({ chain = false, observeOlder = true, beforeItems, ol
     });
 
   return (
-    <div className="thread" ref={threadRef}>
+    <div className="thread" ref={threadRef} {...gestures}>
       <HistoryContext.Provider key={historyClient?.identity ?? historyThreadId} value={historyClient}>
+      <ThreadJump.Provider value={jump}>
       <Pictures.Provider value={pictures}>
         {/* Scrolling up loads these on its own; the buttons stay for keyboards and screen readers. */}
         {folded && (
@@ -410,15 +714,92 @@ export function ThreadView({ chain = false, observeOlder = true, beforeItems, ol
           </div>
         )}
         {beforeItems}
-        {shown.map((g) => renderItems(g.items))}
+        {shown.map((g) => {
+          // 按每组首条消息保持身份；前插历史不能重建旧消息和重置已加载的图片。
+          const silent = silentSupervisionTurn(g.items);
+          if (silent) {
+            return (
+              <SilentSupervisionTurn
+                key={g.items[0].key}
+                summary={silent.summary}
+                mode={silent.mode}
+                at={silent.at}
+                answerCount={silent.answerCount}
+                sayCount={silent.sayCount}
+              >
+                {() => renderItems(g.items)}
+              </SilentSupervisionTurn>
+            );
+          }
+          const patrol = patrolTurnMeta(g.items);
+          return <Fragment key={g.items[0].key}>{renderItems(g.items, patrol)}</Fragment>;
+        })}
+        {advance && <div className="advance-line">
+          <span role="status">{advanceStatus(advance)}</span>
+          <button onClick={advance.onCancel} disabled={advance.busy}>{t('view.advanceCancel')}</button>
+        </div>}
       </Pictures.Provider>
+      </ThreadJump.Provider>
       </HistoryContext.Provider>
-      {lightbox && <Lightbox url={lightbox.url} name={lightbox.name} onClose={closeLightbox} />}
+      {lightbox && (
+        <Lightbox
+          url={lightbox.url}
+          name={lightbox.name}
+          images={lightbox.images}
+          initialIndex={lightbox.initialIndex}
+          gallery={lightbox.gallery ? { index: lightbox.gallery.index, total: lightbox.gallery.images.length, failed: lightbox.gallery.failed, onStep: stepGallery } : undefined}
+          onQuote={
+            onQuoteImage && (lightbox.images?.some((im) => Boolean(im.name)) || lightbox.quoteImage)
+              ? (active) => {
+                  const ref: NoteImage | undefined = active?.name ? { kind: 'file', path: active.name } : lightbox.quoteImage;
+                  if (ref) onQuoteImage(ref);
+                }
+              : undefined
+          }
+          quoted={(active) => {
+            const ref: NoteImage | undefined = active?.name ? { kind: 'file', path: active.name } : lightbox.quoteImage;
+            return ref ? Boolean(quotedImageNumbers?.has(noteImageKey(ref))) : false;
+          }}
+          onClose={closeLightbox}
+        />
+      )}
+      {contextMenu && <PointMessageMenu key={contextMenu.nonce} point={contextMenu} actions={actionsFor(contextMenu.text, contextMenu.turnId, contextMenu.element)} />}
+      {selection && <SelectMessage text={selection.text} onClose={() => setSelection(null)} onQuote={onQuote ? text => onQuote(text, selection.turnId, historyThreadId) : undefined} />}
     </div>
   );
 }
 
 const HistoryContext = createContext<HistoryClient | undefined>(undefined);
+
+/** The same quiet failure notice in threads, assistant chats and collaboration history. */
+function ErrorNotice({ item, children }: { item: Extract<Item, { kind: 'error' }>; children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  return <div className={`row${item.planExhausted ? ' exhausted-note' : ''}`}>
+    <div className="error-box">
+      <div className="error-heading">
+        <span role="alert">{item.summary ?? t(item.planExhausted ? 'timeline.error.planExhaustedTitle' : 'timeline.error.failedTitle')}</span>
+        <button className="error-toggle" aria-expanded={open} aria-controls={id} onClick={() => setOpen(value => !value)}>
+          {t(open ? 'timeline.error.hideDetails' : 'timeline.error.showDetails')}
+        </button>
+      </div>
+      <div id={id} hidden={!open} className="error-detail">{open && <>
+        <div>{item.message}</div>
+        {item.detail && !item.message.includes(item.detail) && <div>{item.detail}</div>}
+      </>}</div>
+      {children}
+    </div>
+  </div>;
+}
+
+/** A quota reset time as a short local note: "17:00" today, "10/12 17:00" later. Empty when unknown. */
+function resetClock(iso: string | null | undefined, now = new Date()): string {
+  if (!iso) return '';
+  const at = new Date(iso);
+  if (Number.isNaN(at.getTime())) return '';
+  const hm = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+  return at.toDateString() === now.toDateString() ? hm : `${at.getMonth() + 1}/${at.getDate()} ${hm}`;
+}
 
 function VoiceRecap({ item, render }: { item: Extract<Item, { kind: 'voice-recap' }>; render: (items: Item[]) => ReactNode }) {
   const client = useContext(HistoryContext);
@@ -552,7 +933,6 @@ function DeferredFileDiff({ detail, path }: { detail: DetailRef; path: string })
   return <><ResourceStatus resource={resource} />{resource.value && <DiffView diffs={diffs} />}</>;
 }
 
-/** Copies on click and shows a tick for a moment, or says so when the browser refuses. */
 /**
  * The pencil by a user message, and the box it opens in place of the bubble. Sending copies the
  * conversation up to just before this message and asks again from there; the page then reloads
@@ -560,13 +940,16 @@ function DeferredFileDiff({ detail, path }: { detail: DetailRef; path: string })
  */
 function EditMessage({ text, imageIds, revision, onSend }: { text: string; imageIds: string[]; revision: number; onSend: (edit: { text: string; images: string[]; revision: number; requestId: string }) => Promise<void> }) {
   const [open, setOpen] = useState(false);
-  const [draft, setDraft] = useState(text);
+  const parsed = splitReferences(text);
+  const [references, setReferences] = useState(parsed.references);
+  const [draft, setDraft] = useState(parsed.body);
   const [kept, setKept] = useState(imageIds);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const area = useRef<HTMLTextAreaElement | null>(null);
   const start = () => {
-    setDraft(text);
+    setDraft(parsed.body);
+    setReferences(parsed.references);
     setKept(imageIds);
     setError('');
     setOpen(true);
@@ -579,11 +962,12 @@ function EditMessage({ text, imageIds, revision, onSend }: { text: string; image
     });
   };
   const send = async () => {
-    if (busy || !draft.trim()) return;
+    if (busy || (!draft.trim() && !references.length)) return;
     setBusy(true);
     setError('');
     try {
-      await onSend({ text: draft, images: kept, revision, requestId: editRequestId() });
+      const noted = splitNotes(draft);
+      await onSend({ text: withNotes(noted.notes, withReferences(references, noted.body)), images: kept, revision, requestId: editRequestId() });
       setOpen(false);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -598,6 +982,7 @@ function EditMessage({ text, imageIds, revision, onSend }: { text: string; image
   );
   return (
     <div className="message-edit">
+      <ReferenceChips references={references} onRemove={id => setReferences(current => current.filter(r => r.id !== id))} />
       <textarea
         ref={area}
         value={draft}
@@ -625,7 +1010,7 @@ function EditMessage({ text, imageIds, revision, onSend }: { text: string; image
       {error && <div className="message-edit-error" role="alert">{error}</div>}
       <div className="message-edit-actions">
         <button type="button" className="ghost" onClick={() => setOpen(false)} disabled={busy}>{t('common.cancel')}</button>
-        <button type="button" className="primary" onClick={() => void send()} disabled={busy || !draft.trim()}>
+        <button type="button" className="primary" onClick={() => void send()} disabled={busy || (!draft.trim() && !references.length)}>
           {busy ? t('view.editing') : t('view.editSend')}
         </button>
       </div>
@@ -639,8 +1024,8 @@ function editRequestId(): string {
   return `edit-${Date.now().toString(36)}-${(++editRequestSeq).toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-/** The history the page last read; an edit sent against a stale one is refused by the daemon. */
-function CopyButton({ text, label }: { text: string; label: string }) {  const [state, setState] = useState<'idle' | 'done' | 'failed'>('idle');
+/** Copies on click and shows a tick for a moment, or says so when the browser refuses. */
+function CopyButton({ text, label, size = 15 }: { text: string; label: string; size?: number }) {  const [state, setState] = useState<'idle' | 'done' | 'failed'>('idle');
   useEffect(() => {
     if (state === 'idle') return;
     const timer = setTimeout(() => setState('idle'), 1600);
@@ -654,7 +1039,7 @@ function CopyButton({ text, label }: { text: string; label: string }) {  const [
       title={state === 'failed' ? t('view.copyFailed') : state === 'done' ? t('common.copied') : label}
       onClick={async () => setState((await copyText(text)) ? 'done' : 'failed')}
     >
-      {state === 'done' ? <IconCheck size={15} /> : <IconCopy size={15} />}
+      {state === 'done' ? <IconCheck size={size} /> : <IconCopy size={size} />}
     </button>
   );
 }
@@ -676,6 +1061,19 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   const className = isValidElement<{ className?: string }>(code) ? (code.props.className ?? '') : '';
   const language = /language-([\w+#.-]+)/.exec(className)?.[1] ?? '';
   const text = plainText(children).replace(/\n$/, '');
+  const label = languageName(language);
+  // Colour comes in once the highlighter has loaded; until then, and for a language it does not
+  // know or a block too long to colour quickly, the code stays plain.
+  const [colored, setColored] = useState<string | null>(null);
+  useEffect(() => {
+    setColored(null);
+    if (!label || text.length > MAX_HIGHLIGHTED_BLOCK) return;
+    let alive = true;
+    void loadHighlighter().then((m) => alive && setColored(m.highlight(text, highlightLanguage(language)))).catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [text, language, label]);
   const picture = useMemo(() => svgPicture(text), [text]);
   // A source the browser cannot draw (not well formed) stays code.
   const [failed, setFailed] = useState<string | null>(null);
@@ -712,9 +1110,9 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   const pictures = useContext(Pictures);
   const drawn = (picture !== null && picture !== failed) || diagram !== null;
   return (
-    <div className="code-block">
+    <div className={`code-block${label || drawn ? '' : ' bare'}`}>
       <div className="code-head">
-        <span>{language}</span>
+        {label && <span className="code-lang">{label}</span>}
         <span className="code-actions">
           {drawn && (
             <span className="code-views" role="group" aria-label={t('view.display')}>
@@ -726,7 +1124,7 @@ function CodeBlock({ children }: { children?: ReactNode }) {
               </button>
             </span>
           )}
-          <CopyButton text={text} label={t('view.copyCode')} />
+          <CopyButton text={text} label={t('view.copyCode')} size={16} />
         </span>
       </div>
       {drawn && !showCode ? (
@@ -752,6 +1150,8 @@ function CodeBlock({ children }: { children?: ReactNode }) {
             <img src={picture ?? undefined} alt={t('view.svg')} onError={() => picture && setFailed(picture)} />
           </button>
         )
+      ) : colored !== null ? (
+        <pre><code className={className} dangerouslySetInnerHTML={{ __html: colored }} /></pre>
       ) : (
         <pre>{children}</pre>
       )}
@@ -759,13 +1159,48 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   );
 }
 
+// The highlighter is shared with the file viewer, and fetched the first time either needs it.
+let highlighter: Promise<typeof import('../highlight')> | null = null;
+const loadHighlighter = () => (highlighter ??= import('../highlight'));
+/** Past this, a block in an answer is left plain, so a long paste never holds the thread up. */
+const MAX_HIGHLIGHTED_BLOCK = 20_000;
+
 /**
  * An image in Markdown. One from the web is shown as it is. A local path cannot be loaded by the
- * browser (it is a file on the agent's host), so it is left out here and shown under the message.
+ * browser (it is a file on the agent's host), so it is left out here and shown after its passage.
  */
 function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
+  const pictures = useContext(Pictures);
+  const [canOverlay, setCanOverlay] = useState(false);
   if (!src || !/^(https?:|data:image\/)/i.test(src)) return null;
-  return <img src={src} alt={alt ?? ''} loading="lazy" />;
+  const quotable: NoteImage | undefined = /^https?:\/\//i.test(src) ? { kind: 'url', url: src } : undefined;
+  const quotedNumber = quotable ? pictures?.quotedImageNumbers?.get(noteImageKey(quotable)) : undefined;
+  if (!pictures) return <img src={src} alt={alt ?? ''} loading="lazy" />;
+  return (
+    <span className={`img-frame${quotedNumber !== undefined ? ' is-quoted' : ''}`}>
+      <button
+        type="button"
+        className="img-open md-image-open"
+        aria-label={t('view.enlarge')}
+        onClick={() => pictures.show(src, alt || undefined, quotable)}
+      >
+        <img
+          src={src}
+          alt={alt ?? ''}
+          loading="lazy"
+          onLoad={(e) => setCanOverlay(e.currentTarget.clientWidth >= 64 && e.currentTarget.clientHeight >= 56)}
+        />
+      </button>
+      {quotable && pictures.quoteImage && (canOverlay || quotedNumber !== undefined) && (
+        <ImageQuoteOverlay
+          quotedNumber={quotedNumber}
+          downloadUrl={src}
+          downloadName={alt || undefined}
+          onQuote={() => pictures.quoteImage!(quotable)}
+        />
+      )}
+    </span>
+  );
 }
 
 /**
@@ -776,10 +1211,21 @@ function MarkdownImage({ src, alt }: { src?: string; alt?: string }) {
  */
 const Pictures = createContext<{
   openFile: (path: string) => Promise<void>;
-  show: (url: string, name?: string) => void;
+  show: (url: string, name?: string, quoteImage?: NoteImage) => void;
   /** Opens any other file in the file viewer; rejects when the thread cannot show it. */
   openText?: (path: string) => Promise<void>;
+  /** Quotes an image out of the conversation into the active composer. */
+  quoteImage?: (image: NoteImage) => void;
+  /** Maps `noteImageKey(img)` -> 1-based note index in the active draft. */
+  quotedImageNumbers?: Map<string, number>;
 } | null>(null);
+
+/**
+ * How a link in an answer opens another thread: the person's own navigation, the same as picking
+ * it in the list. Reaches `MarkdownLink` through context for the same reason `Pictures` does.
+ * Where nothing was wired (a peek, a panel), a thread link shows as its plain text.
+ */
+const ThreadJump = createContext<{ open: (threadId: string) => void } | null>(null);
 
 /**
  * A link in an answer. One to the web opens in a tab of its own, so the hub stays where it is.
@@ -788,15 +1234,9 @@ const Pictures = createContext<{
  * clipboard instead, for a terminal or an editor.
  */
 function MarkdownLink({ href, title, children }: { href?: string; title?: string; children?: ReactNode }) {
-  const pictures = useContext(Pictures);
-  const [note, setNote] = useState<string | null>(null);
-  useEffect(() => {
-    if (!note) return;
-    const timer = setTimeout(() => setNote(null), 3200);
-    return () => clearTimeout(timer);
-  }, [note]);
-
+  const jump = useContext(ThreadJump);
   const target = linkTarget(href ?? '');
+  const file = useFileOpen(target.kind === 'file' ? target.path : '');
   if (target.kind === 'web') {
     return (
       <a href={target.url} title={title} target="_blank" rel="noopener noreferrer">
@@ -805,10 +1245,69 @@ function MarkdownLink({ href, title, children }: { href?: string; title?: string
     );
   }
   if (target.kind === 'anchor') return <a href={href}>{children}</a>;
+  if (target.kind === 'thread') {
+    if (!jump) return <>{children}</>;
+    const open = () => jump.open(target.id);
+    return (
+      <a
+        className="thread-link"
+        role="button"
+        tabIndex={0}
+        title={title ?? t('view.openThread')}
+        onClick={event => { event.currentTarget.focus({ preventScroll: true }); open(); }}
+        onKeyDown={(e: KeyboardEvent) => {
+          if (e.key !== 'Enter' && e.key !== ' ') return;
+          e.preventDefault();
+          open();
+        }}
+      >
+        {children}
+      </a>
+    );
+  }
   if (target.kind === 'none') return <>{children}</>;
 
   const { path } = target;
+  return (
+    <a
+      className="file-link"
+      role="button"
+      tabIndex={0}
+      title={title ?? (file.picture ? t('view.viewImage', path) : file.opensText ? t('view.openFile', path) : t('view.copyPath', path))}
+      onClick={file.act}
+      onKeyDown={(e: KeyboardEvent) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        e.preventDefault();
+        file.act();
+      }}
+    >
+      {/* A path folds after its slashes, so its line number stays whole. */}
+      {Children.map(children, (child) => (typeof child === 'string' && child.includes('/') ? withBreaks(child, /(?<=\/)/) : child))}
+      {file.note && (
+        <span className="file-link-note" role="status">
+          {file.note}
+        </span>
+      )}
+    </a>
+  );
+}
+
+/**
+ * What a click on one file of the conversation does, and the note it leaves when that could not be
+ * done. A picture opens at full size, anything else in the file viewer; where the thread cannot
+ * show a file, its path goes to the clipboard instead, for a terminal or an editor. Shared by the
+ * links in an answer and the open button of a tool row, so both do the same thing.
+ */
+function useFileOpen(path: string) {
+  const pictures = useContext(Pictures);
+  const [note, setNote] = useState<string | null>(null);
+  useEffect(() => {
+    if (!note) return;
+    const timer = setTimeout(() => setNote(null), 3200);
+    return () => clearTimeout(timer);
+  }, [note]);
   const picture = pictures !== null && IMAGE_FILE.test(path);
+  const opensText = Boolean(pictures?.openText);
   const copy = async () => setNote((await copyText(path)) ? t('view.pathCopied') : t('view.copyFailedSelect'));
   const failed = async (error: unknown) => {
     const copied = await copyText(path);
@@ -821,31 +1320,80 @@ function MarkdownLink({ href, title, children }: { href?: string; title?: string
     else if (pictures?.openText) pictures.openText(path).catch(failed);
     else void copy();
   };
+  return { act, note, picture, opensText };
+}
+
+/** How a finished answer's own pictures are fetched and opened, for the strips placed in its text. */
+const FileImages = createContext<{ roots: string[]; load: (path: string) => Promise<Blob>; onOpenGallery: (images: LightboxImage[], index: number) => void } | null>(null);
+
+/** A `div` in an answer is a strip of its pictures, put after the passage that names them. */
+function MarkdownDiv({ node: _node, ...props }: ComponentProps<'div'> & { node?: unknown }) {
+  const images = useContext(FileImages);
+  const pictures = useContext(Pictures);
+  const paths = stripPaths(props as { className?: string; 'data-paths'?: unknown });
+  if (!paths) return <div {...props} />;
+  if (!images) return null;
   return (
-    <a
-      className="file-link"
-      role="button"
-      tabIndex={0}
-      title={title ?? (picture ? t('view.viewImage', path) : pictures?.openText ? t('view.openFile', path) : t('view.copyPath', path))}
-      onClick={act}
-      onKeyDown={(e: KeyboardEvent) => {
-        if (e.key !== 'Enter' && e.key !== ' ') return;
-        e.preventDefault();
-        act();
-      }}
-    >
-      {children}
-      {note && (
-        <span className="file-link-note" role="status">
-          {note}
-        </span>
-      )}
-    </a>
+    <ImageStrip
+      paths={paths}
+      roots={images.roots}
+      load={images.load}
+      onOpenGallery={images.onOpenGallery}
+      quoteImage={pictures?.quoteImage}
+      quotedImageNumbers={pictures?.quotedImageNumbers}
+      variant="answer"
+    />
   );
 }
 
-const MARKDOWN_COMPONENTS = { pre: CodeBlock, img: MarkdownImage, a: MarkdownLink };
-const MARKDOWN_PLUGINS = [remarkGfm];
+/** The text cut where `at` says, its pieces joined by chances to fold: a path folds after a slash. */
+function withBreaks(text: string, at: RegExp): ReactNode {
+  const parts = text.split(at);
+  return parts.map((part, i) => <Fragment key={i}>{i > 0 && <wbr />}{part}</Fragment>);
+}
+
+/**
+ * Inline code that folds at its own separators: a long path in a plan's file table wraps after a
+ * `/` or before its extension, instead of the token being snapped in half wherever the column
+ * happens to run out. Wide columns never wrap, so nothing changes where it fits.
+ */
+function BreakableCode({ children, ...props }: ComponentProps<'code'>) {
+  const text = typeof children === 'string' ? children : null;
+  if (text === null || !/[/.]/.test(text)) return <code {...props}>{children}</code>;
+  // 'src/pages/Products.tsx' → ['src/', 'pages/', 'Products', '.tsx'], joined with break chances.
+  return <code {...props}>{withBreaks(text, /(?<=\/)|(?=\.)/)}</code>;
+}
+
+/** Wraps Markdown tables so they get a rounded hairline frame and scroll cleanly on narrow screens. */
+function MarkdownTable({ node: _node, ...props }: ComponentProps<'table'> & { node?: unknown }) {
+  return (
+    <div className="md-table-wrap">
+      <table {...props} />
+    </div>
+  );
+}
+
+const MARKDOWN_COMPONENTS = { pre: CodeBlock, img: MarkdownImage, a: MarkdownLink, div: MarkdownDiv, code: BreakableCode, table: MarkdownTable };
+const MARKDOWN_PLUGINS = [remarkGfm, remarkCalliMath, trimAutolinkJunk, preserveNonHtmlTags, pathLinks()];
+const QUOTE_REMARK_PLUGINS = [remarkGfm, preserveNonHtmlTags];
+
+/**
+ * A message as a block quote for another app's editor. Plain Markdown, none of this page's own
+ * blocks (copy buttons, highlighting, previews), drawn synchronously so the copy keeps the click.
+ */
+function quoteHtml(text: string, pointer?: string): string {
+  const box = document.createElement('div');
+  const root = createRoot(box);
+  flushSync(() => root.render(<Markdown remarkPlugins={QUOTE_REMARK_PLUGINS} rehypePlugins={MARKDOWN_SANITIZE_PLUGINS}>{text.trim()}</Markdown>));
+  const html = box.innerHTML;
+  root.unmount();
+  const heading = document.createElement('p');
+  pointer?.split('\n').forEach((line, index) => {
+    if (index) heading.append(document.createElement('br'));
+    heading.append(document.createTextNode(line));
+  });
+  return `${pointer ? heading.outerHTML : ''}<blockquote style="margin:0;padding-left:12px;border-left:3px solid #d0d7de">${html}</blockquote>`;
+}
 /**
  * Markdown drops addresses it does not know, `file://` among them, leaving a link that reloads
  * the page. Every address is kept instead: links and images are drawn by the components above,
@@ -854,34 +1402,38 @@ const MARKDOWN_PLUGINS = [remarkGfm];
 const keepUrl = (url: string) => url;
 
 interface AssistantProps {
+  messageKey?: string;
   text: string;
   done: boolean;
   roots: string[];
   loadFile: (path: string) => Promise<Blob>;
-  onOpen: (url: string, name?: string) => void;
+  onOpenGallery: (images: LightboxImage[], index: number) => void;
+  /** Names of the other threads this message may cite; `null` where none can be linked. */
+  threadLinks?: ThreadLinkIndex | null;
 }
 
 /**
  * Parsing Markdown is the costly part of rendering a thread, and every streamed event re-renders
  * the list. Memoising on the props means only the message being written is parsed again.
  */
-const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loadFile, onOpen }: AssistantProps) {
+const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loadFile, onOpenGallery, messageKey, threadLinks }: AssistantProps) {
   // Looked for once the message is complete: a path that is still being typed would not be found.
-  const images = useMemo(() => (done ? imagePathsIn(text, roots) : []), [done, text, roots]);
+  const plugins = useMemo(() => {
+    const mentions = threadLinks ? threadMentions(threadLinks) : null;
+    const places = done ? imagePlaces(text, roots) : [];
+    const list = mentions ? [...MARKDOWN_PLUGINS, mentions] : MARKDOWN_PLUGINS;
+    return places.length ? [...list, placeImages(places)] : list;
+  }, [done, text, roots, threadLinks]);
+  const images = useMemo(() => ({ roots, load: loadFile, onOpenGallery }), [roots, loadFile, onOpenGallery]);
   return (
-    <div className="row assistant">
+    <div className="row assistant" data-message-key={messageKey}>
       <div className="markdown">
-        <Markdown remarkPlugins={MARKDOWN_PLUGINS} components={MARKDOWN_COMPONENTS} urlTransform={keepUrl}>
-          {text}
-        </Markdown>
+        <FileImages.Provider value={images}>
+          <Markdown remarkPlugins={plugins} rehypePlugins={MARKDOWN_REHYPE_PLUGINS} components={MARKDOWN_COMPONENTS} urlTransform={keepUrl}>
+            {text}
+          </Markdown>
+        </FileImages.Provider>
       </div>
-      {images.length > 0 && (
-        <div className="file-images">
-          {images.map((path) => (
-            <FileImage key={path} path={path} roots={roots} load={loadFile} onOpen={onOpen} />
-          ))}
-        </div>
-      )}
     </div>
   );
 });
@@ -890,7 +1442,7 @@ const AssistantMessage = memo(function AssistantMessage({ text, done, roots, loa
 export function Prose({ text, className = '' }: { text: string; className?: string }) {
   return (
     <div className={`markdown ${className}`.trim()}>
-      <Markdown remarkPlugins={MARKDOWN_PLUGINS} components={MARKDOWN_COMPONENTS} urlTransform={keepUrl}>
+      <Markdown remarkPlugins={MARKDOWN_PLUGINS} rehypePlugins={MARKDOWN_REHYPE_PLUGINS} components={MARKDOWN_COMPONENTS} urlTransform={keepUrl}>
         {text}
       </Markdown>
     </div>
@@ -899,67 +1451,56 @@ export function Prose({ text, className = '' }: { text: string; className?: stri
 
 /**
  * What another agent of the team sent into this thread. It is not the user's words, so it is not
- * a bubble: a card folded to who sent it and how it opens, and read as Markdown once opened.
+ * a bubble: one quiet line — who, how it stands, the first of what they said — that folds out in
+ * place to the message itself as Markdown, with a way into the member's own thread.
  */
-const DeliveredNote = memo(function DeliveredNote({ turnId, note, text }: { turnId: string; note: CoordinationNote; text: string }) {
+const DeliveredNote = memo(function DeliveredNote({ turnId, note, text, memberThreadId, onOpenMemberThread }: {
+  turnId: string; note: CoordinationNote; text: string;
+  memberThreadId?: (name: string) => string | null; onOpenMemberThread?: (threadId: string) => void;
+}) {
   const [open, setOpen] = useState(false);
-  const preview = useMemo(() => deliveredPreview(text), [text]);
+  const state: DeliveredState = note.failed ? 'failed' : progressState(text);
+  // The protocol's closing line said what the dot and the word say; the message itself goes without.
+  const body = useMemo(() => withoutProgress(text), [text]);
+  const member = note.from && memberThreadId ? memberThreadId(note.from) : null;
+  const word = state === 'failed' ? t('team.failed')
+    : state === 'progress' ? t('view.deliveredProgress')
+    : state === 'review' ? t('view.deliveredReview')
+    : state === 'need' ? t('view.deliveredNeed')
+    : note.kind === 'task' ? t('view.deliveredTask')
+    : null;
   return (
     <div className={`row delivered${open ? ' open' : ''}`} data-turn={turnId}>
-      <button type="button" className="delivered-head" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        <span className="delivered-title">
-          <IconAgents size={15} />
-          <span className="delivered-from">{note.from || t('team.member')}</span>
-          <span className="muted">{note.kind === 'result' ? t('view.deliveredResult') : t('view.deliveredTask')}</span>
-          {note.failed && <span className="delivered-failed">{t('team.failed')}</span>}
-          <IconChevron size={14} open={open} />
-        </span>
-        {!open && preview && <span className="delivered-preview">{preview}</span>}
+      <button type="button" className="delivered-line" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <span className={`delivered-dot${state ? ` ${state}` : ''}`} />
+        <span className="delivered-from">{note.from || t('team.member')}</span>
+        {word && <span className={`delivered-status${state ? ` ${state}` : ''}`}>{word}</span>}
+        <span className="delivered-sum">{firstSentence(body) || t('team.noText')}</span>
+        <span className={`delivered-toggle${open ? ' open' : ''}`}><IconChevron size={13} open /></span>
       </button>
-      {open && <Prose className="delivered-body" text={text || t('team.noText')} />}
+      {open && (
+        <div className="delivered-body">
+          <Prose text={body || t('team.noText')} />
+          {member && onOpenMemberThread && (
+            <div className="delivered-foot">
+              <button type="button" className="text-btn" onClick={() => onOpenMemberThread(member)}>
+                <IconExternal size={13} />{t('view.openMember')}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 });
 
-/** An image file the answer points at. Shown only if the daemon confirms it is one; otherwise nothing. */
-function FileImage({ path, roots, load, onOpen }: { path: string; roots: string[]; load: (path: string) => Promise<Blob>; onOpen: (url: string, name?: string) => void }) {
-  const [url, setUrl] = useState<string | null>(null);
-
-  useEffect(() => {
-    let alive = true;
-    let made: string | null = null;
-    load(path)
-      .then(pictureUrl)
-      .then((address) => {
-        if (!alive) return void URL.revokeObjectURL(address);
-        made = address;
-        setUrl(made);
-      })
-      .catch(() => undefined); // not an image, not in this thread's directory, or gone
-    return () => {
-      alive = false;
-      if (made) URL.revokeObjectURL(made);
-    };
-  }, [path, load]);
-
-  if (!url) return null;
-  return (
-    <figure className="file-image">
-      <button type="button" onClick={() => onOpen(url, path)} aria-label={t('view.enlargePath', path)}>
-        <img src={url} alt={path} />
-      </button>
-      <figcaption title={path}>{relativePath(path, roots)}</figcaption>
-    </figure>
-  );
-}
-
-/** How deep a plan card goes before the rest fades away, and over what distance it fades. */
-const PLAN_FADE_PX = 64;
+/** The picture on the user's own bubble or referenced inline. */
 
 /**
- * A plan in the thread: a small card holding the opening of the plan, fading out where it is cut,
- * and opening to the whole of it. While it is still being written it follows along, pinned to the
- * newest lines with the top fading instead.
+ * A plan in the thread as a document, not a card: a quiet plan label, the plan's own text flowing
+ * on the page beside a rule that dissolves with it, cut with a fade where it runs long and opened
+ * to the whole of it in place. While it is still being written it follows along, pinned to the
+ * newest lines with the top fading instead — the way Codex's Proposed Plan reads in the flow.
  */
 function ProposalCard({ text, streaming = false }: { text: string; streaming?: boolean }) {
   const [open, setOpen] = useState(false);
@@ -969,28 +1510,28 @@ function ProposalCard({ text, streaming = false }: { text: string; streaming?: b
     const el = scrollRef.current;
     if (!el) return;
     if (streaming) el.scrollTop = el.scrollHeight;
-    setOverflow(el.scrollHeight - el.clientHeight > PLAN_FADE_PX / 2);
+    setOverflow(el.scrollHeight - el.clientHeight > 8);
   }, [text, streaming]);
   return (
     <div className="row">
-      <section className={`proposal${streaming ? ' streaming' : ''}${overflow ? ' overflow' : ''}`}>
+      <section className={`proposal${streaming ? ' streaming' : ''}${overflow ? ' overflow' : ''}${open ? ' full' : ''}`}>
         <div className="proposal-head">
-          <span className="proposal-title">
-            <IconList size={16} />
-            {streaming ? t('plan.cardStreaming') : t('plan.cardTitle')}
-          </span>
+          <span className="proposal-label">{streaming ? t('plan.cardStreaming') : t('plan.cardTitle')}</span>
           <span className="proposal-tools">
             <PlanDownloadButton text={text} />
             <PlanCopyButton text={text} />
           </span>
         </div>
-        <button type="button" className="proposal-body" aria-label={t('plan.openFull')} title={t('plan.openFull')} onClick={() => setOpen(true)}>
-          <div className="proposal-scroll" ref={scrollRef}>
-            <Prose text={text} />
-          </div>
-        </button>
+        <div className="proposal-scroll" ref={scrollRef}>
+          <Prose text={text || t('plan.empty')} />
+        </div>
+        {overflow && !streaming && (
+          <button type="button" className="proposal-more" aria-expanded={open} onClick={() => setOpen(v => !v)}>
+            <IconChevron size={13} open={open} />
+            {open ? t('plan.collapse') : t('plan.showAll')}
+          </button>
+        )}
       </section>
-      {open && <PlanReader text={text} onClose={() => setOpen(false)} />}
     </div>
   );
 }
@@ -1008,8 +1549,13 @@ function questionTrace(item: Extract<Item, { kind: 'input' }>): Trace {
   }
   const parts = item.questions.map((q) => {
     const said = (answer.answers[q.id] ?? []).map((value) => q.options.find((o) => o.value === value)?.label ?? value).join(' · ');
-    return `${q.header || q.question}：${said}`;
+    // The choice's own free-text line reads as part of the same answer, not a question of its own.
+    const note = q.note ? (answer.answers[q.note.id] ?? [])[0] : undefined;
+    return `${q.header || q.question}：${note && said ? `${said} · ${note}` : note ?? said}`;
   });
+  if (item.answeredBy?.kind === 'supervisor') {
+    return { icon: 'check', text: t('trace.supervisorAnswered', parts, item.answeredBy.reason) };
+  }
   return { icon: 'check', text: t('trace.answered', parts) };
 }
 
@@ -1018,9 +1564,14 @@ function planTrace(item: Extract<Item, { kind: 'input' }>): Trace {
   const answer = item.answer;
   if (!answer) return null;
   if ('cancelled' in answer) return { icon: 'hand', text: t('trace.planSkipped') };
+  // Full access answered the gate itself; the trace says so rather than claiming the person did.
+  if (item.auto) return { icon: 'check', text: t('trace.planAuto') };
   const q = item.questions[0];
   const said = q ? (answer.answers[q.id] ?? [])[0] ?? '' : '';
-  if (q && said === q.options[0]?.value) return { icon: 'check', text: t('trace.planConfirmed') };
+  if (q && said === q.options[0]?.value) {
+    if (item.answeredBy?.kind === 'supervisor') return { icon: 'check', text: t('trace.supervisorPlanConfirmed', item.answeredBy.reason) };
+    return { icon: 'check', text: t('trace.planConfirmed') };
+  }
   return { icon: 'hand', text: t('trace.planReturned', said) };
 }
 
@@ -1030,6 +1581,12 @@ function approvalTrace(item: Extract<Item, { kind: 'approval' }>, roots: string[
   if (!decision) return null;
   const title = shortenPaths(item.title, roots);
   const allowed = 'optionId' in decision && item.options.find((o) => o.optionId === decision.optionId)?.kind.startsWith('allow');
+  if (item.answeredBy?.kind === 'supervisor') {
+    return {
+      icon: allowed ? 'check' : 'hand',
+      text: allowed ? t('trace.supervisorAllowed', title, item.answeredBy.reason) : t('trace.supervisorRejected', title, item.answeredBy.reason),
+    };
+  }
   return { icon: allowed ? 'check' : 'hand', text: allowed ? t('trace.allowed', title) : t('trace.rejected', title) };
 }
 
@@ -1044,31 +1601,14 @@ function TraceLine({ mark }: { mark: Trace }) {
   );
 }
 
-/** How much of a plan is done, as a ring filling clockwise from the top. */
-function PlanRing({ done }: { done: number }) {
-  const filled = Math.max(0, Math.min(1, done)) * 100;
-  return (
-    <svg className="plan-ring" width={14} height={14} viewBox="0 0 16 16" aria-hidden="true">
-      <circle className="plan-ring-track" cx="8" cy="8" r="6" fill="none" strokeWidth={2.4} />
-      {filled > 0 && (
-        <circle className="plan-ring-fill" cx="8" cy="8" r="6" fill="none" strokeWidth={2.4} strokeLinecap={filled < 100 ? 'round' : 'butt'}
-          pathLength={100} strokeDasharray={`${filled} 100`} transform="rotate(-90 8 8)" />
-      )}
-    </svg>
-  );
-}
-
 /**
- * The agent's own task list for the turn, folded to one quiet line: how far along it is and the
- * step it is on. The whole list opens below it, in the same muted register as the work it steers.
+ * The agent's own task list for an earlier turn, folded to one quiet line: how far along it got.
+ * The whole list opens below it, in the same muted register as the work it steered. The newest
+ * turn's plan is in the top bar instead (see `PlanButton`).
  */
 function PlanCard({ item }: { item: Extract<Item, { kind: 'plan' }> }) {
   const [open, setOpen] = useState(false);
-  const total = item.entries.length;
-  const completed = item.entries.filter((e) => e.status === 'completed').length;
-  // Once the turn is over nothing is "in progress" any more; what was not finished is simply not done.
-  const stateOf = (entry: PlanEntry) => (entry.status === 'completed' ? 'completed' : entry.status === 'in_progress' && !item.done ? 'active' : 'pending');
-  const current = item.done ? undefined : item.entries.find((e) => stateOf(e) === 'active');
+  const { total, completed, current } = planProgress(item);
   return (
     <div className="row plan">
       <button type="button" className="plan-toggle" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
@@ -1077,33 +1617,74 @@ function PlanCard({ item }: { item: Extract<Item, { kind: 'plan' }> }) {
         {current && <span className="plan-current">· {current.content}</span>}
         <IconChevron size={14} open={open} />
       </button>
-      {open && (
-        <ol className="plan-list">
-          {item.entries.map((entry, i) => {
-            const state = stateOf(entry);
-            return (
-              <li key={i} className={`plan-entry ${state}`}>
-                <span className="plan-mark" aria-hidden="true">
-                  {state === 'completed' && <IconCheck size={12} />}
-                </span>
-                <span className="plan-text">{entry.content}</span>
-                <span className="sr-only">{state === 'completed' ? t('view.entryDone') : state === 'active' ? t('view.entryActive') : t('view.entryPending')}</span>
-              </li>
-            );
-          })}
-        </ol>
-      )}
+      {open && <PlanList item={item} />}
     </div>
   );
 }
 
-function SentImage({ image, load, onOpen }: { image: ImageRef; load: (id: string) => Promise<Blob>; onOpen: (url: string) => void }) {
+const MAX_SENT_IMAGES = 4;
+
+function SentImages({
+  images,
+  load,
+  onOpen,
+  onQuoteImage,
+  quotedImageNumbers,
+}: {
+  images: ImageRef[];
+  load: (id: string) => Promise<Blob>;
+  onOpen: (images: ImageRef[], index: number, url?: string) => void;
+  onQuoteImage?: (image: NoteImage) => void;
+  quotedImageNumbers?: Map<string, number>;
+}) {
+  const multi = images.length > 1;
+  const shown = images.length > MAX_SENT_IMAGES ? images.slice(0, MAX_SENT_IMAGES) : images;
+  const extra = images.length - shown.length;
+  return (
+    <div className={`sent-images ${multi ? 'sent-images-multi' : 'sent-images-single'}`}>
+      {shown.map((img, index) => (
+        <SentImage
+          key={img.id}
+          image={img}
+          load={load}
+          multi={multi}
+          more={index === shown.length - 1 ? extra : 0}
+          onOpen={(url) => onOpen(images, index, url)}
+          onQuoteImage={onQuoteImage}
+          quotedNumber={quotedImageNumbers?.get(noteImageKey({ kind: 'attachment', id: img.id }))}
+        />
+      ))}
+    </div>
+  );
+}
+
+function SentImage({
+  image,
+  load,
+  multi,
+  onOpen,
+  more = 0,
+  onQuoteImage,
+  quotedNumber,
+}: {
+  image: ImageRef;
+  load: (id: string) => Promise<Blob>;
+  multi: boolean;
+  onOpen: (url?: string) => void;
+  more?: number;
+  onQuoteImage?: (image: NoteImage) => void;
+  quotedNumber?: number;
+}) {
   const [url, setUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
+  const [canOverlay, setCanOverlay] = useState(false);
 
   useEffect(() => {
     let alive = true;
     let made: string | null = null;
+    setUrl(null);
+    setFailed(false);
+    setCanOverlay(false);
     load(image.id)
       .then((blob) => {
         if (!alive) return;
@@ -1117,12 +1698,49 @@ function SentImage({ image, load, onOpen }: { image: ImageRef; load: (id: string
     };
   }, [image.id, load]);
 
-  if (failed) return <div className="sent-image missing">{t('view.imageFailed')}</div>;
-  if (!url) return <div className="sent-image loading" aria-label={t('view.imageLoading')} />;
-  return (
-    <button type="button" className="sent-image" onClick={() => onOpen(url)} aria-label={t('view.enlarge')}>
-      <img src={url} alt={t('view.sentImage')} />
+  const overlay = more > 0 ? <span className="sent-image-more" aria-hidden="true">+{more}</span> : null;
+  const label = more > 0 ? t('view.moreImages', more) : t('view.enlarge');
+
+  if (failed) {
+    if (more > 0) {
+      return (
+        <button type="button" className="sent-image missing" onClick={() => onOpen()} aria-label={label}>
+          {t('view.imageFailed')}
+          {overlay}
+        </button>
+      );
+    }
+    return <div className="sent-image missing">{t('view.imageFailed')}</div>;
+  }
+  if (!url) {
+    return (
+      <div className="sent-image loading" aria-label={t('view.imageLoading')}>
+        {overlay}
+      </div>
+    );
+  }
+  const btn = (
+    <button type="button" className="sent-image img-open" onClick={() => onOpen(url)} aria-label={label}>
+      <img
+        src={url}
+        alt={t('view.sentImage')}
+        onLoad={(e) => setCanOverlay(multi || (e.currentTarget.clientWidth >= 64 && e.currentTarget.clientHeight >= 56))}
+      />
+      {overlay}
     </button>
+  );
+  if (!onQuoteImage || more > 0) return btn;
+  return (
+    <span className={`img-frame${quotedNumber !== undefined ? ' is-quoted' : ''}`}>
+      {btn}
+      {(canOverlay || quotedNumber !== undefined) && (
+        <ImageQuoteOverlay
+          quotedNumber={quotedNumber}
+          downloadUrl={multi ? undefined : url}
+          onQuote={() => onQuoteImage({ kind: 'attachment', id: image.id })}
+        />
+      )}
+    </span>
   );
 }
 
@@ -1136,7 +1754,7 @@ function TurnWaiting({ item }: { item: Extract<Item, { kind: 'waiting' }> }) {
     return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', tick); };
   }, [item.startedAt]);
   return <div className="row turn-waiting" role="status">
-    <span className="work-toggle"><span className="work-label">{t(item.phase === 'preparing' ? 'view.preparing' : 'view.waitingResponse')} · {durationLabel(item.startedAt, now)}</span></span>
+    <span className="work-toggle"><WorkCrab /><span className="work-label">{t(item.phase === 'preparing' ? 'view.preparing' : 'view.waitingResponse')} · {durationLabel(item.startedAt, now)}</span></span>
   </div>;
 }
 
@@ -1156,7 +1774,19 @@ function WorkLabel({ item }: { item: Extract<Item, { kind: 'work' }> }) {
   return <span className="work-label">{label}</span>;
 }
 
-function WorkGroup({ item, roots }: { item: Extract<Item, { kind: 'work' }>; roots: string[] }) {
+function WorkGroup({
+  item,
+  roots,
+  loadFile,
+  onOpenGallery,
+  thoughtLive = !item.done,
+}: {
+  item: Extract<Item, { kind: 'work' }>;
+  roots: string[];
+  loadFile: (path: string) => Promise<Blob>;
+  onOpenGallery: (images: LightboxImage[], index: number) => void;
+  thoughtLive?: boolean;
+}) {
   // Open while the turn runs so progress is visible. Stopped turns stay open:
   // their interrupted thoughts are the user's history, not a completed work summary.
   const [open, setOpen] = useState(item.stopped || (!item.done && !item.deferred));
@@ -1189,14 +1819,32 @@ function WorkGroup({ item, roots }: { item: Extract<Item, { kind: 'work' }>; roo
   const local = useMemo(() => liveWorkFromEvents(item), [item]);
   const loaded = useMemo(() => resource.value ? buildTimeline(hydrateWork(resource.value.events, item.liveEvents ?? [], resource.value.version)).items.find((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work') : undefined, [resource.value, item.liveEvents]);
   const count = item.count ?? item.steps.length;
-  const sections = workSections(loaded?.entries ?? local?.entries ?? item.entries);
+  const entries = loaded ? mergeWorkEntries(loaded.entries, item.entries) : (local?.entries ?? item.entries);
+  const sections = workSections(entries);
+  const activeSteps = running ? entries.flatMap((e) => (e.kind === 'step' && stepActive(e.step) ? [e.step] : [])) : [];
+  const activeTitle = activeSteps.length ? (stepCommand(activeSteps[0]) || activeSteps[0].title || t('step.running')) : '';
+  const foldImages = useMemo(
+    () => extractWorkImagePaths(entries, { roots, extraFiles: item.files, precomputed: item.images }),
+    [entries, roots, item.files, item.images],
+  );
   return (
     <div className="row work">
       <button className="work-toggle" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
+        <WorkCrab live={running} />
         <WorkLabel item={item} />
         {count > 0 && <span className="muted">· {t('view.steps', count)}</span>}
+        {!open && activeSteps.length > 0 && <span className="work-active" title={activeTitle}>· {t('view.runningSteps', activeSteps.length, activeTitle)}</span>}
         <IconChevron size={14} open={open} />
       </button>
+      {foldImages.length > 0 && (
+        <ImageStrip
+          paths={foldImages}
+          roots={roots}
+          load={loadFile}
+          onOpenGallery={onOpenGallery}
+          variant="fold"
+        />
+      )}
       {open && (
         <div className="work-body">
           <ResourceStatus resource={resource} />
@@ -1209,8 +1857,8 @@ function WorkGroup({ item, roots }: { item: Extract<Item, { kind: 'work' }>; roo
                 <span>{compactionLabel(section)}</span>
               </div>
             ) : (
-              // Only the stretch at the end of a running turn is still going on.
-              <StepRun key={section.key} run={section} live={!item.done && i === sections.length - 1} roots={roots} fold={!item.stopped} openThoughts={!!item.stopped} />
+              // Only the trailing thought stretch (with no answer emitted after it yet) is live; any still-running tool stays visible across sections.
+              <StepRun key={section.key} run={section} live={thoughtLive && i === sections.length - 1} running={running} roots={roots} fold={!item.stopped} openThoughts={!!item.stopped} />
             ),
           )}
           {!running && <ResourceMore resource={resource} />}
@@ -1224,7 +1872,7 @@ function WorkGroup({ item, roots }: { item: Extract<Item, { kind: 'work' }>; roo
 const WorkNote = memo(function WorkNote({ text }: { text: string }) {
   return (
     <div className="work-note markdown">
-      <Markdown remarkPlugins={MARKDOWN_PLUGINS} components={MARKDOWN_COMPONENTS} urlTransform={keepUrl}>
+      <Markdown remarkPlugins={MARKDOWN_PLUGINS} rehypePlugins={MARKDOWN_REHYPE_PLUGINS} components={MARKDOWN_COMPONENTS} urlTransform={keepUrl}>
         {text}
       </Markdown>
     </div>
@@ -1232,9 +1880,11 @@ const WorkNote = memo(function WorkNote({ text }: { text: string }) {
 });
 
 /**
- * One stretch of the agent's thinking, kept small: while it is being thought, a line or two of
- * where it has got to; afterwards a single "Thought · Xs" line. Either opens up to the whole text.
- * A model can think for minutes before it acts, and that must not fill the screen.
+ * One stretch of the agent's thinking, kept small: while it is being thought, a fixed window of
+ * a few lines that follows along inside itself; afterwards a single "Thought · Xs" line. Either
+ * opens up to the whole text. A model can think for minutes before it acts, and that must not
+ * fill the screen — nor may the window's height change as the stream writes, or the page under
+ * it jumps with every sentence; the plan is followed the same way (ProposalCard).
  */
 const ThinkingBlock = memo(function ThinkingBlock({ thought, live, defaultOpen = false }: { thought: Thought; live: boolean; defaultOpen?: boolean }) {
   const [open, setOpen] = useState(defaultOpen);
@@ -1262,15 +1912,36 @@ const ThinkingBlock = memo(function ThinkingBlock({ thought, live, defaultOpen =
           <ResourceMore resource={resource} />
         </div>
       ) : (
-        live && (
-          <div className="thinking-body">
-            <p className="thinking-para thinking-live">{thinkingPreview(paragraphs)}</p>
-          </div>
-        )
+        live && <ThinkingWindow paragraphs={paragraphs} />
       )}
     </div>
   );
 });
+
+/** The thought in progress: a window of fixed height whose newest lines are followed inside it, so
+ *  the page around the block never moves while the stream writes. Where the window cuts into what
+ *  has scrolled by, the top fades, like the plan does while it is written. */
+function ThinkingWindow({ paragraphs }: { paragraphs: string[] }) {
+  const [overflow, setOverflow] = useState(false);
+  const windowRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const el = windowRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+    setOverflow(el.scrollHeight - el.clientHeight > 8);
+  }, [paragraphs]);
+  return (
+    <div className="thinking-body">
+      <div className={`thinking-live${overflow ? ' overflow' : ''}`} ref={windowRef}>
+        {paragraphs.map((p, i) => (
+          <p key={i} className="thinking-para">
+            {p}
+          </p>
+        ))}
+      </div>
+    </div>
+  );
+}
 
 /** From this many finished calls on, a run is one line that counts them. Fewer are shown as they are. */
 const RUN_FOLD_MIN = 2;
@@ -1281,12 +1952,12 @@ const RUN_FOLD_MIN = 2;
  * the calls themselves. In a run that is still going on, what is in flight stays on screen as
  * itself; only what is over is folded.
  */
-function StepRun({ run, live, roots, fold, openThoughts = false }: { run: Extract<WorkSection, { kind: 'run' }>; live: boolean; roots: string[]; fold: boolean; openThoughts?: boolean }) {
+function StepRun({ run, live, running = live, roots, fold, openThoughts = false }: { run: Extract<WorkSection, { kind: 'run' }>; live: boolean; running?: boolean; roots: string[]; fold: boolean; openThoughts?: boolean }) {
   const [open, setOpen] = useState(false);
   const last = run.entries.length - 1;
   const inFlight = (i: number) => {
     const entry = run.entries[i];
-    return live && (entry.kind === 'step' ? stepActive(entry.step) : i === last);
+    return entry.kind === 'step' ? running && stepActive(entry.step) : live && i === last;
   };
   const row = (i: number) => {
     const entry = run.entries[i];
@@ -1345,21 +2016,35 @@ function StepRow({ step: original, roots }: { step: Step; roots: string[] }) {
   const shown = full.text ?? step.output;
   // An edit is best shown as its diff; the raw arguments would repeat the same text as JSON.
   const showInput = step.input !== undefined && step.diffs.length === 0 && JSON.stringify(step.input) !== '{}';
-  const result = step.status === 'completed' ? t('view.succeeded') : step.status === 'failed' ? t('team.failed') : null;
+  // A command reads as the line that was typed, not as the JSON it was sent in.
+  const command = stepCommand(step);
+  const result = step.status === 'completed' ? t('view.succeeded') : step.status === 'failed' ? t('team.failed') : step.status === 'unknown' ? t('view.resultUnknown') : null;
   const hasContent = showInput || step.diffs.length > 0 || Boolean(step.output);
   const hasDetail = Boolean(original.detail) || hasContent || result !== null;
+  // A call about one file has the way into that file at the end of its words, where the thread can show files.
+  const target = stepFile(step);
+  const file = useFileOpen(target ?? '');
+  const path = target && file.opensText ? target : null;
   return (
     <div className={`step ${step.status}`}>
-      <button className="step-head" onClick={() => hasDetail && setOpen((v) => !v)} disabled={!hasDetail} aria-expanded={open}>
-        <ActivityIcon kind={step.kind} />
-        <span className="step-title">{nameAttachments(shortenPaths(stepTitle(step), roots)) || step.kind}</span>
+      <div className="step-head">
+        <button className="step-toggle" onClick={() => hasDetail && setOpen((v) => !v)} disabled={!hasDetail} aria-expanded={open}>
+          <ActivityIcon kind={step.kind} />
+          <span className="step-title">{nameAttachments(shortenPaths(stepTitle(step), roots)) || step.kind}</span>
+        </button>
+        {path && (
+          <button type="button" className="step-open" onClick={file.act} aria-label={t('view.openFile', path)} title={t('view.openFile', path)}>
+            <IconExternal size={15} />
+            {file.note && <span className="file-link-note" role="status">{file.note}</span>}
+          </button>
+        )}
         <span className="step-status">{stepStatusLabel(step)}</span>
-      </button>
+      </div>
       {open && (
         <div className="step-detail">
           <div className="step-detail-content">
             <ResourceStatus resource={resource} />
-            {showInput && <pre>{JSON.stringify(step.input, null, 2)}</pre>}
+            {showInput && (command ? <pre className="step-command">{command}</pre> : <pre>{JSON.stringify(step.input, null, 2)}</pre>)}
             {step.diffs.length > 0 && <DiffView diffs={step.diffs} />}
             {truncated && resource.value?.fullAvailable && full.state !== 'loading' && <button className="text-btn history-more" onClick={loadFullOutput}>{t('view.toolFullOutput')}</button>}
             {truncated && full.state === 'loading' && <div className="history-status" role="status">{t('common.loading')}</div>}
@@ -1473,27 +2158,46 @@ export function optionLabel(option: ApprovalOption): string {
 }
 
 /** The notes a message went out with: one quiet chip, opened to read them, like Codex. */
-function SentNotes({ notes }: { notes: Note[] }) {
+function SentNotes({
+  notes,
+  loadFile,
+  loadImage,
+  onOpen,
+}: {
+  notes: Note[];
+  loadFile: (path: string) => Promise<Blob>;
+  loadImage: (id: string) => Promise<Blob>;
+  onOpen: (url: string, name?: string, quoteImage?: NoteImage) => void;
+}) {
   const [open, setOpen] = useState(false);
+  const singleImage = notes.length === 1 ? notes[0].image : undefined;
+  const chipLabel = singleImage
+    ? t('view.quotedImageChip', noteImageLabel(singleImage, t('composer.quotedImage')))
+    : t('composer.notes', notes.length);
   return (
     <>
       <button type="button" className="notes-chip" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        <IconQuote size={12} />
-        {t('composer.notes', notes.length)}
+        {singleImage ? <IconImage size={12} /> : <IconQuote size={12} />}
+        {chipLabel}
         <IconChevron size={12} open={open} />
       </button>
       {open && (
         <ol className="sent-notes">
-          {notes.map((n, i) => (
-            <li key={i} className="note-strip">
-              <span className="note-num">{i + 1}</span>
-              <span className="note-body">
-                {n.file && <span className="note-file" title={n.file}>{n.file}</span>}
-                <span className="note-quote">{n.quote}</span>
-                {n.comment && <span className="note-comment">{n.comment}</span>}
-              </span>
-            </li>
-          ))}
+          {notes.map((n, i) => {
+            const imgLabel = n.image ? noteImageLabel(n.image, t('composer.quotedImage')) : '';
+            const imgFile = n.image?.kind === 'file' ? n.image.path : n.image?.kind === 'url' ? n.image.url : n.file;
+            return (
+              <li key={i} className={`note-strip${n.image ? ' has-thumb' : ''}`}>
+                <span className="note-num">{i + 1}</span>
+                {n.image && <NoteImageThumb image={n.image} loadFile={loadFile} loadImage={loadImage} onOpen={onOpen} />}
+                <span className="note-body">
+                  {imgFile && <span className="note-file" title={imgFile}>{imgFile}</span>}
+                  {(n.quote || imgLabel) && <span className="note-quote">{n.quote || imgLabel}</span>}
+                  {n.comment && <span className="note-comment">{n.comment}</span>}
+                </span>
+              </li>
+            );
+          })}
         </ol>
       )}
     </>

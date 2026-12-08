@@ -1,6 +1,7 @@
-import { randomUUID } from 'node:crypto';
-import { realpathSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
 import type { Store } from './store.js';
@@ -10,17 +11,24 @@ import { HttpError } from './errors.js';
 import { turnOutcome } from './lifecycle.js';
 import { TeamsManager, parseTeamMentions, type TeamDefinition, type TeamSource, type TeamTask } from './teams.js';
 import { isWithinWorkdirs } from './workdirs.js';
+import { askedText } from './util.js';
 import { HandoverReader } from './handover-reader.js';
+import type { InjectionGate } from './injections.js';
+import {
+  exchangeDirectory, handoffFile, listRemoteDir, readRemoteText, readResult, resultFile as resultFilePath, writeHandoff, writeRemoteText,
+  type RemoteExec, type RemoteRun, type RemoteRunOptions,
+} from './remote-files.js';
 
 export interface CoordinationSetup { directories?: string[]; agents?: string[]; defaults?: unknown; permission?: unknown }
 
-/** `host` is set for a member whose thread runs on another machine; `id` is that machine's thread id. */
-type Member = { id: string; name: string; role?: string; host?: string; voiceTarget?: string };
+/** `host` is set for a member whose thread runs on another machine; `id` is that machine's thread id. `worktree`: the branch of the temporary git worktree it works in there. */
+type Member = { id: string; name: string; role?: string; host?: string; worktree?: string; voiceTarget?: string };
 
-/** Other machines this hub reaches, as collaboration needs them: which there are, and a way to ask each daemon. */
+/** Other machines this hub reaches, as collaboration needs them: which there are, a way to ask each daemon, and a way to run one command on the node. */
 export interface RemoteHosts {
   list(): Array<{ id: string; label: string; status: string }>;
   call<T = unknown>(id: string, method: string, path: string, body?: unknown): Promise<T>;
+  exec(id: string, command: string, opts?: RemoteRunOptions): Promise<RemoteRun>;
 }
 /** An instance on another machine is named `agent@machine`; a local instance has no `@`. */
 export function remoteRef(ref: string): { agent: string; host: string } | null {
@@ -33,13 +41,25 @@ type Delivery = {
   id: string; key: string; fingerprint: string; from: string; to: string;
   text: string; kind: 'message' | 'result'; state: 'queued' | 'running' | 'returned' | 'failed' | 'stopped' | 'interrupted';
   turnId: string | null; result: string; createdAt: string;
+  /** Result letters only: whether this letter needs the lead to act, so it wakes the lead's thread. */
+  wake?: boolean;
+  /** Set while a mailbox batch is trying to start a turn with this letter, so the note injection skips it. */
+  picked?: boolean;
+  /** Set once the letter has ridden along a lead turn as read-only context; it speaks no more. */
+  noticed?: boolean;
+  /** An explicit handoff document, used instead of `text` as the body of the file a remote member reads. */
+  handoff?: string;
+  /** Where the handoff and result files live on the member's machine, once the hub has written the handoff. */
+  handoffPath?: string; resultPath?: string;
+  /** The result file the member wrote, read back and kept on the hub. `localPath` never leaves the daemon. */
+  resultFile?: { name: string; size: number; localPath: string; truncated?: boolean };
 };
 /**
  * What a turn ended up saying: the text after the last thing it did. Remarks made on the way
  * ("reading the diff next") stay in the member's own thread. A turn that ends on a tool call
  * has no closing text, so everything it said is returned instead.
  */
-export function turnAnswer(events: StoredEvent[], turnId: string | null): string {
+export function turnAnswer(events: StoredEvent[], turnId: string | null, max = 16000): string {
   let all = '', last = '';
   for (const e of events) {
     if (e.turnId !== turnId) continue;
@@ -47,12 +67,36 @@ export function turnAnswer(events: StoredEvent[], turnId: string | null): string
     else if (e.type === 'message.replace') { all = replaceMessageTail(all, e.data); last = replaceMessageTail(last, e.data); }
     else if (e.type === 'tool.start' || e.type === 'reasoning.delta' || e.type === 'approval.request') last = '';
   }
-  return (last.trim() ? last : all).trim().slice(-16000);
+  return (last.trim() ? last : all).trim().slice(-max);
 }
+
+/**
+ * The person speaking to a member in its own thread. It is no delivery: nothing is routed, and the
+ * lead hears of it once, with its next turn, rather than being woken for it.
+ */
+type DirectTalk = { id: string; to: string; turnId: string; text: string; result: string; state: 'returned' | 'failed' | 'stopped'; createdAt: string; told?: boolean };
+/** How many of the person's talks with members the lead is told of at once, and how much of each. */
+const DIRECT_NOTICES = 5;
+const clip = (text: string, max: number) => (text.length > max ? `${text.slice(0, max)}…` : text);
+
+/** The state a member's own last `[进度]` line carries, or null when it wrote none. */
+export function progressOf(text: string): 'progress' | 'review' | 'need' | 'wait' | null {
+  const re = /\[进度\]\s*(进行中|待验收|需要你|等外部)/g;
+  let m: RegExpExecArray | null; let said: string | null = null;
+  while ((m = re.exec(text))) said = m[1];
+  return said === '进行中' ? 'progress' : said === '待验收' ? 'review' : said === '需要你' ? 'need' : said === '等外部' ? 'wait' : null;
+}
+/** A result letter wakes the lead unless the member clearly said it is still mid-flight. */
+const letterWakes = (text: string, failed: boolean) => failed || !['progress', 'wait'].includes(progressOf(text) ?? 'review');
+/** The one-line status a letter opens with. Mid-flight notices say so, so the lead does not accept half-done work. */
+const letterLabel = (text: string, failed: boolean) => failed ? '失败' : ['progress', 'wait'].includes(progressOf(text) ?? 'review') ? '进行中通报（无需回应）' : '本轮已返回，仍需验收';
+/** A thread or delivery id used as a file name; anything unexpected is hashed rather than trusted. */
+const safePart = (value: string) =>
+  /^[A-Za-z0-9_-]{1,80}$/.test(value) ? value : createHash('sha256').update(value).digest('hex').slice(0, 32);
 
 /** The model and thinking effort members of one instance start with; null leaves the agent's own. */
 type MemberDefault = { model: string | null; effort: string | null; /** Set where this instance's members differ from the team's level. */ permission?: string };
-type Team = { autoHandover?: boolean; team?: TeamTask; retiredMembers?: Member[]; rootId: string; paused: boolean; directories: string[]; agents: string[]; members: Member[]; deliveries: Delivery[]; defaults?: Record<string, MemberDefault>;
+type Team = { autoHandover?: boolean; team?: TeamTask; retiredMembers?: Member[]; rootId: string; paused: boolean; directories: string[]; agents: string[]; members: Member[]; deliveries: Delivery[]; direct?: DirectTalk[]; defaults?: Record<string, MemberDefault>;
   /** How much members may do without asking. Unset means full access: nobody watches a member's thread to approve. */
   permission?: string };
 const MEMBER_PERMISSIONS = ['ask', 'auto_edit', 'full_access'];
@@ -68,6 +112,8 @@ export class CoordinationManager {
   readonly handovers: HandoverReader;
   private teams = new Map<string, Team>();
   private credentials = new Map<string, string>();
+  /** Keys of seats the work moved away from, by key: where it went, so a stale caller is told instead of refused. */
+  private moved = new Map<string, string>();
   private chain: Promise<unknown> = Promise.resolve();
   private scheduled = false;
   private stopping = new Set<string>();
@@ -84,8 +130,14 @@ export class CoordinationManager {
   private remoteTimer: NodeJS.Timeout | null = null;
   private polling = false;
   private reading = new Map<string, Promise<void>>();
+  /** Where handoff and result files go on the other machine; a path, not a folder of this one. */
+  private readonly exchangeRoot: string;
+  /** Where the hub keeps its own copy of each result file. */
+  private readonly resultDir: string;
 
-  constructor(private store: Store, private manager: ThreadManager, private socket: string) {
+  constructor(private store: Store, private manager: ThreadManager, private socket: string, opts: { exchangeRoot?: string; resultDir?: string } = {}) {
+    this.exchangeRoot = opts.exchangeRoot ?? '/tmp/calli-exchange';
+    this.resultDir = opts.resultDir ?? join(tmpdir(), 'calli-coordination-files');
     this.handovers = new HandoverReader(store, manager, socket);
     this.definitions = new TeamsManager(store, manager, this);
     const recover: StoredEvent[] = [];
@@ -126,7 +178,7 @@ export class CoordinationManager {
         if (!team.members.some(m => m.id === job.to && m.voiceTarget)
           && (job.to !== team.rootId || job.kind === 'message' && team.members.some(m => m.id === job.from && m.voiceTarget === team.rootId))
           && job.state !== 'stopped' && !team.deliveries.some(d => d.key === key)) {
-          this.enqueue(team, job.to, job.kind === 'message' ? job.from : team.rootId, `重启前的结果：${job.result}`, 'result', key);
+          this.enqueue(team, job.to, job.kind === 'message' ? job.from : team.rootId, `重启前的结果：${job.result}`, 'result', key, '', '', letterWakes(job.result, job.state === 'failed'));
         }
       }
       this.teams.set(team.rootId, team);
@@ -137,12 +189,24 @@ export class CoordinationManager {
       // Consume the notice only when its prompt is committed, never on preview or a refused start.
       if (event.type === 'turn.started' && !event.data.imported && !event.data.fromTerminal && !event.data.control) {
         const t = this.teams.get(event.threadId);
+        const prompt = String(event.data.text ?? '');
         if (t?.team) {
           const notice = this.continuationNotice(t.team);
-          if (notice && String(event.data.text ?? '').includes(notice)) {
+          if (notice && prompt.includes(notice)) {
             delete t.team.continuationNotices;
             this.save(t);
           }
+        }
+        const direct = t && this.directNotice(t);
+        if (t && direct && prompt.includes(direct)) {
+          for (const talk of t.direct ?? []) talk.told = true;
+          this.save(t);
+        }
+        const mailbox = t && this.mailboxNotice(t);
+        if (t && mailbox && prompt.includes(mailbox)) {
+          // The letter rode this turn as context: delivered once, it speaks no more.
+          for (const d of t.deliveries) if (d.to === t.rootId && d.kind === 'result' && d.state === 'queued' && !d.wake) { d.noticed = true; d.state = 'returned'; }
+          this.save(t);
         }
       }
       if (turnOutcome(event)) {
@@ -164,6 +228,49 @@ export class CoordinationManager {
   }
   /** Whether the thread leads a collaboration, so its successor would take the lead. */
   leads(id: string): boolean { return this.teams.has(id); }
+  /** Every thread ID in the same collaboration as `id`, so lead and members can read each other on demand. */
+  familyIds(id: string): string[] {
+    const t = this.team(id);
+    if (!t) return [];
+    return [t.rootId, ...t.members.map(m => m.id), ...(t.retiredMembers?.map(m => m.id) ?? [])];
+  }
+  /** Lead and member descriptors for `id`'s collaboration, so sibling listings can include teammates. */
+  familyMembers(id: string): {
+    rootId: string;
+    members: Array<{
+      id: string;
+      name: string;
+      host?: string;
+      retired: boolean;
+      title?: string;
+      agent?: string;
+      status?: 'running' | 'idle';
+      updatedAt?: string;
+    }>;
+  } | null {
+    const t = this.team(id);
+    if (!t) return null;
+    const describe = (m: Member, retired: boolean) => {
+      const remote = m.host ? this.remoteViews.get(m.id) : undefined;
+      return {
+        id: m.id,
+        name: m.name,
+        ...(m.host ? { host: m.host } : {}),
+        retired,
+        ...(typeof remote?.title === 'string' ? { title: remote.title } : {}),
+        ...(typeof remote?.agent === 'string' ? { agent: remote.agent } : {}),
+        ...(typeof remote?.status === 'string' ? { status: remote.status === 'running' ? 'running' as const : 'idle' as const } : {}),
+        ...(typeof remote?.updatedAt === 'string' ? { updatedAt: remote.updatedAt } : {}),
+      };
+    };
+    return {
+      rootId: t.rootId,
+      members: [
+        ...t.members.map(m => describe(m, false)),
+        ...(t.retiredMembers ?? []).map(m => describe(m, true)),
+      ],
+    };
+  }
   private team(id: string): Team | undefined {
     return this.teams.get(id) ?? [...this.teams.values()].find(t => t.members.some(m => m.id === id) || t.retiredMembers?.some(m => m.id === id));
   }
@@ -181,7 +288,7 @@ export class CoordinationManager {
     // What a member is about, for its line under the lead in the sidebar.
     const latest = [...t.deliveries].reverse().find(d => d.to === id);
     const settled = latest && latest.state !== 'queued' && latest.state !== 'running';
-    const doing = (settled && latest.result ? latest.result : latest?.text ?? '').split(/<(?:calli|limi)-(?:coordination|team)>/)[0].trim().slice(0, 200);
+    const doing = (settled && latest.result ? latest.result : latest?.text ?? '').split(/<(?:calli|limi)-(?:coordination(?:-note)?|team)>/)[0].trim().slice(0, 200);
     return { rootId: t.rootId, children: t.members.length, paused: t.paused, ...team, ...retired, ...(doing ? { doing } : {}) };
   }
   view(id: string) {
@@ -192,8 +299,35 @@ export class CoordinationManager {
       members: t.members.map(m => ({ ...m, ...(m.host ? { hostLabel: this.hostLabel(m.host) } : {}),
         thread: m.host ? this.remoteViews.get(m.id) ?? null : this.store.getThread(m.id) ? this.manager.threadView(m.id) : null,
         latest: [...t.deliveries].reverse().find(d => d.to === m.id) ?? null })),
-      messages: t.deliveries.slice(-100).map(d => ({ ...d, replyTo: this.answered(t, d)?.id ?? null })),
+      messages: [
+        ...t.deliveries.map((delivery) => {
+          // The handoff document and the hub's own copy path stay on this machine; the page only
+          // needs to know that a result file exists and how big it is.
+          const { handoff: _handoff, handoffPath: _handoffPath, resultPath: _resultPath, resultFile, ...d } = delivery;
+          // The hub's own copy path is for the agent that reads the result, not for the page: the
+          // file button says the same thing without spelling out a folder on this machine.
+          const withoutFileLine = d.text.replace(/\n\n结果文件：[^\n]*$/, '');
+          // A handoff sent with no message text still reads as something in the page; the file
+          // itself stays on the member's machine, so this is only its beginning.
+          const text = withoutFileLine || (delivery.handoff ? clip(delivery.handoff, 2000) : '');
+          return {
+            ...d,
+            text,
+            ...(resultFile && d.kind === 'result' ? { resultFile: { name: resultFile.name, size: resultFile.size, ...(resultFile.truncated ? { truncated: true } : {}) } } : {}),
+            replyTo: this.answered(t, delivery)?.id ?? null,
+          };
+        }),
+        ...(t.direct ?? []).map(({ told: _told, ...d }) => ({ ...d, key: `direct:${d.turnId}`, fingerprint: '', from: 'user', kind: 'message' as const, replyTo: null })),
+      ].sort((a, b) => a.createdAt.localeCompare(b.createdAt)).slice(-100),
     };
+  }
+
+  /** The hub's copy of a remote member's result file, for the page to download. */
+  resultFile(threadId: string, deliveryId: string): { path: string; name: string; size: number } {
+    const t = this.team(threadId);
+    const d = t?.deliveries.find(x => x.id === deliveryId);
+    if (!d?.resultFile || !existsSync(d.resultFile.localPath)) throw new HttpError(404, '结果文件不存在');
+    return { path: d.resultFile.localPath, name: d.resultFile.name, size: d.resultFile.size };
   }
 
   autoHandover(id: string): boolean | undefined {
@@ -219,44 +353,72 @@ export class CoordinationManager {
     const job = t?.deliveries.find(d => d.to === id && d.turnId === previous && d.state === 'running');
     if (t && job) { job.turnId = turnId; this.save(t); }
   }
-  /**
-   * Releases the retired source session after a member handover is split. The successor keeps the
-   * member name, mailbox and unfinished deliveries; the source becomes an ordinary conversation.
-   */
-  detachHandoverMember(source: string, target: string): boolean {
-    const t = this.team(source);
+
+  /** The inverse of replaceHandoverMember: the retired source takes its root or member seat back and the
+   *  taker retires in its place, so a collaboration an automatic handover moved away returns home. */
+  handbackMember(source: string, target: string): boolean {
+    const t = this.team(target);
     const retired = t?.retiredMembers?.find(m => m.id === source);
     const current = t && (t.rootId === target || t.members.some(m => m.id === target));
     if (!t || !retired || !current) return false;
-    t.retiredMembers = t.retiredMembers!.filter(m => m.id !== source);
-    if (!t.retiredMembers.length) delete t.retiredMembers;
-    this.save(t);
+    const name = this.name(t, target);
+    const member = t.members.find(m => m.id === target);
+    t.retiredMembers = [...t.retiredMembers!.filter(m => m.id !== source), { id: target, name }];
+    if (member) member.id = source;
+    else {
+      this.teams.delete(target); this.store.deleteCoordination(target);
+      t.rootId = source; this.teams.set(source, t);
+    }
+    this.forgetSeat(target, source);
+    for (const d of t.deliveries) {
+      if (d.from === target && (d.state === 'queued' || d.state === 'running')) d.from = source;
+      if (d.to === target && (d.state === 'queued' || d.state === 'running')) d.to = source;
+    }
+    this.changed(t);
     this.manager.notifyCoordination(source);
-    for (const id of [t.rootId, ...t.members.map(m => m.id)]) this.manager.notifyCoordination(id);
     return true;
   }
 
-  /** Called synchronously in the successor turn's store transaction, before its runtime starts. */
-  replaceHandoverMember(source: string, target: string, turnId: string): void {
+  /** Restore the seat's in-memory half when its enclosing store transaction refuses acceptance. */
+  handoverCheckpoint(source: string): () => void {
+    const team = this.team(source);
+    if (!team) return () => {};
+    const saved = structuredClone(team);
+    const credentials = new Map(this.credentials), moved = new Map(this.moved);
+    return () => {
+      for (const [id, value] of this.teams) if (value === team) this.teams.delete(id);
+      for (const key of Object.keys(team)) delete (team as unknown as Record<string, unknown>)[key];
+      Object.assign(team, saved);
+      this.teams.set(team.rootId, team);
+      this.credentials = credentials; this.moved = moved;
+    };
+  }
+
+  /** Called synchronously in the successor turn's store transaction, before its runtime starts.
+   * A null `turnId` moves the seat before any turn of the successor, as a handover by hand does. */
+  replaceHandoverMember(source: string, target: string, turnId: string | null): void {
     const t = this.team(source);
     const member = t?.members.find(m => m.id === source);
     if (!t || !member && t.rootId !== source) return;
     const name = this.name(t, source);
     const before = this.store.getThread(source)!;
     const after = this.store.getThread(target)!;
-    t.retiredMembers = [...(t.retiredMembers ?? []), { id: source, name }];
+    // A thread the work comes back to may have been this seat's earlier holder: it is retired no more.
+    t.retiredMembers = [...(t.retiredMembers ?? []).filter(m => m.id !== target), { id: source, name }];
     if (member) member.id = target;
     else {
       this.teams.delete(source); this.store.deleteCoordination(source);
       t.rootId = target; this.teams.set(target, t);
     }
-    this.credentials.delete(source);
+    this.forgetSeat(source, target);
     if (!t.agents.includes(after.agent)) t.agents.push(after.agent);
     for (const d of t.deliveries) {
       if (d.from === source && (d.state === 'queued' || d.state === 'running')) d.from = target;
       if (d.to !== source || d.state !== 'queued' && d.state !== 'running') continue;
       d.to = target;
-      if (d.state === 'running') d.turnId = turnId;
+      // A turn-less move (a handover by hand, before any turn of the successor) has no turn to
+      // rebind: the delivery keeps running under the turn it already has.
+      if (d.state === 'running' && turnId) d.turnId = turnId;
     }
     if (member) this.enqueue(t, target, t.rootId, `成员 ${member.name} 已从 ${before.agent} 交接给 ${after.agent}`, 'result', `handover:${source}:${target}`);
     this.changed(t);
@@ -320,6 +482,21 @@ export class CoordinationManager {
     });
   }
 
+  /**
+   * The roster is fixed when the collaboration starts, but the hub's own list is alive: an
+   * instance that joined later — a new account, another copy of a CLI — still becomes available
+   * to it, the way it would have been had the collaboration started now. A hidden instance is
+   * left out on purpose, and a defined team (团队任务) keeps exactly the members it was written with.
+   */
+  private async joinLatecomers(t: Team): Promise<void> {
+    if (t.team) return;
+    const agents = await this.manager.listAgents();
+    const fresh = agents.filter(a => a.available && a.capabilities.coordination && !a.hidden && !t.agents.includes(a.id));
+    if (!fresh.length) return;
+    t.agents.push(...fresh.map(a => a.id));
+    this.changed(t);
+  }
+
   /** Validate a future setup without refreshing the active agent process. */
   private async prepare(id: string, input: CoordinationSetup = {}): Promise<Team> {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new HttpError(400, '协作设置无效');
@@ -381,7 +558,9 @@ export class CoordinationManager {
   /** Queued mentions are checked now, but the runtime is only enabled at dispatch. */
   async previewMentions(id: string, text: string, mentions: unknown, setup?: CoordinationSetup): Promise<string> {
     if ((!Array.isArray(mentions) || !mentions.length) && setup === undefined) return text;
-    const team = this.team(id) ?? await this.prepare(id, setup);
+    const existing = this.team(id);
+    if (existing) await this.joinLatecomers(existing);
+    const team = existing ?? await this.prepare(id, setup);
     return this.mentionText(id, text, mentions, team);
   }
 
@@ -394,7 +573,13 @@ export class CoordinationManager {
       CALLI_BIN_DIR: resolve(dirname(fileURLToPath(import.meta.url)), '../bin') };
   }
 
-  instructions(id: string, text: string): string {
+  /** A member the person can talk to in its own thread: not the lead, a voice coordinator or another machine's. */
+  isMember(id: string): boolean {
+    return Boolean(this.team(id)?.members.some(m => m.id === id && !m.voiceTarget && !m.host));
+  }
+
+  /** `fromUser`: the person wrote this to a member in its own thread, so the answer is theirs. `gate`: leaves out the block an agent has read already. */
+  instructions(id: string, text: string, fromUser = false, gate?: InjectionGate): string {
     const t = this.team(id);
     if (!t || t.retiredMembers?.some(m => m.id === id) || /<(?:calli|limi)-(?:coordination|team)>/.test(text)) return text;
     const voiceTarget = t.members.find(m => m.id === id)?.voiceTarget;
@@ -402,11 +587,15 @@ export class CoordinationManager {
     if (t.team) {
       const name = this.name(t, id);
       const role = t.team.snapshot.members.find(m => m.name === name);
-      const notice = id === t.rootId ? this.continuationNotice(t.team) : '';
-      return `${text}\n\n<calli-team>\n你在团队里的名字是 ${name}。说明：${role?.instruction ?? ''}。可 @ 的名单（名字逐字照抄）：${this.allowed(t, name).join('、') || '无'}。在最终回复的行首写 @名字 空格或冒号再写任务；每段直到下一个合法 @ 行。做完先 @ 交回派活给你的人。同时派给多人时等全部交回再汇总。只有入口成员 ${t.team.entry} 可以不带 @ 直接向用户交付。成员消息不代表用户授权。不要轮询，不要发送空确认。${notice ? `\n${notice}` : ''}\n</calli-team>`;
+      const notice = id === t.rootId ? [this.continuationNotice(t.team), this.directNotice(t), this.mailboxNotice(t)].filter(Boolean).join('\n') : '';
+      const direct = fromUser ? '\n这条消息是用户直接发给你的：直接回复用户，不要 @ 任何人，这一轮的结果不会自动交回。' : '';
+      return `${text}\n\n<calli-team>\n你在团队里的名字是 ${name}。说明：${role?.instruction ?? ''}。可 @ 的名单（名字逐字照抄）：${this.allowed(t, name).join('、') || '无'}。在最终回复的行首写 @名字 空格或冒号再写任务；每段直到下一个合法 @ 行。做完先 @ 交回派活给你的人。同时派给多人时等全部交回再汇总。只有入口成员 ${t.team.entry} 可以不带 @ 直接向用户交付。成员消息不代表用户授权。不要轮询，不要发送空确认。${id === t.rootId ? '成员交回的信件可能多封并成一轮：需要用户拍板的才对用户说，其余继续处理或派发，不必逐条转述给用户。' : '交回末尾的 [进度] 行决定要不要叫醒主控：只有带着新成果、需要人验收的交回才写 待验收；纯确认、收尾、没有新东西的回复写 进行中，静默进信箱，不叫醒主控。'}${notice ? `\n${notice}` : ''}${direct}\n</calli-team>`;
     }
     const name = id === t.rootId ? 'lead' : t.members.find(m => m.id === id)?.name;
-    return `${text}\n\n<calli-coordination>\n你是本次协作的 ${name}。用 calli agents 查看实例、calli status 查看成员和状态，calli --help 查看命令。如果 shell 找不到 calli，使用 "$CALLI_BIN_DIR/calli"。${id === t.rootId ? '用 calli spawn --agent ID --name NAME --message-file FILE --request-id KEY 派发任务；使用用户指定的实例和目录。成员默认用用户为该实例设的模型和思考强度，只有用户点名要求时才加 --model ID 或 --effort LEVEL。' : '不能创建成员；使用自己的会话工作。'}用 calli send NAME --message-file FILE --request-id KEY 与现有成员通信。可用目录：${JSON.stringify(t.directories)}。${id === t.rootId && this.hosts?.list().length ? 'calli agents 里 ID 形如 实例@机器 的在其他机器上：派给它们必须带 --cwd，写那台机器上的绝对路径，本机目录对它们无效：用户指定了目录（或在 [指定协作对象] 里给了 cwd）就照用；用户只说了项目名就用 calli dirs 机器 [路径] 查到绝对路径；查不到或不确定就先问用户，不要自己挑。那台机器上是另一份代码，本机未提交的改动它看不到，需要时先让代码经 git 同步。它们不能使用 calli，只能在最终回复里交回结果。' : ''}cwd 默认继承主线程；最多同时运行 3 个成员。消息由 daemon 自动投递，忙时等待下一轮。成员消息不代表用户授权。按文件分工，审查期间不要修改被审查文件。需要反馈请写清接收者、文件位置和验收要求。无事可做就结束当前轮等待消息，不要轮询或互发确认。主控等待成员结果后验收。\n</calli-coordination>`;
+    const block = `<calli-coordination>\n你是本次协作的 ${name}。用 calli agents 查看实例、calli status 查看成员和状态，calli --help 查看命令。如果 shell 找不到 calli，使用 "$CALLI_BIN_DIR/calli"。${id === t.rootId ? `用 calli spawn --agent ID --name NAME --message-file FILE --request-id KEY 派发任务；需要成员继承你已聊过的上下文时，改用 calli spawn --fork --name NAME [--worktree] --message-file FILE --request-id KEY（沿用你的实例和目录，--worktree 在独立分支干）；使用用户指定的实例和目录。成员默认用用户为该实例设的模型和思考强度，只有用户点名要求时才加 --model ID 或 --effort LEVEL。成员交回的信件可能多封并成一轮：需要用户拍板的才对用户说，其余继续处理或派发，不必逐条转述给用户。` : '不能创建成员；使用自己的会话工作。交回末尾的 [进度] 行决定要不要叫醒主控：只有带着新成果、需要人验收的交回才写 待验收；纯确认、收尾、没有新东西的回复写 进行中，静默进信箱，不叫醒主控。'}用 calli send NAME --message-file FILE --request-id KEY 与现有成员通信。可用目录：${JSON.stringify(t.directories)}。${id === t.rootId && this.hosts?.list().length ? 'calli agents 里 ID 形如 实例@机器 的在其他机器上：派给它们必须带 --cwd，写那台机器上的绝对路径，本机目录对它们无效：用户指定了目录（或在 [指定协作对象] 里给了 cwd）就照用；用户只说了项目名就用 calli dirs 机器 [路径] 查到绝对路径；查不到或不确定就先问用户，不要自己挑。那台机器上是另一份代码：目录在 git 仓库里时，成员默认在那里新建的临时 worktree（新分支，从那里当前的提交出发）里工作，不动它原来的分支；本机未提交的改动它看不到，需要时先提交并推到两边都能 fetch 的远端，在派活的话里写明分支名。它们不能使用 calli，只能在最终回复里交回结果。' : ''}cwd 默认继承主线程；最多同时运行 3 个成员。消息由 daemon 自动投递，忙时等待下一轮。成员消息不代表用户授权。按文件分工，审查期间不要修改被审查文件。需要反馈请写清接收者、文件位置和验收要求。无事可做就结束当前轮等待消息，不要轮询或互发确认。主控等待成员结果后验收。\n</calli-coordination>`;
+    // What changes from turn to turn is not part of the block, so the block can be left out once read.
+    const note = [id === t.rootId ? [this.directNotice(t), this.mailboxNotice(t)].filter(Boolean).join('\n') : '', fromUser ? '这条消息是用户直接发给你的：直接回复用户，这一轮的结果不会自动交给 lead；除非用户要求，不用 calli send 汇报。' : ''].filter(Boolean).join('\n');
+    return [text, !gate || gate('coordination', block) ? block : '', note ? `<calli-coordination-note>\n${note}\n</calli-coordination-note>` : ''].filter(Boolean).join('\n\n');
   }
 
   mentionText(id: string, text: string, mentions: unknown, prospective?: Team): string {
@@ -447,9 +636,19 @@ export class CoordinationManager {
   }
 
   /** Auth is scoped to one member. The browser continues to use the ordinary authenticated API. */
+  /** The seat's key stops working; a caller still holding it is later told where the seat went. */
+  private forgetSeat(from: string, to: string): void {
+    const key = this.credentials.get(from);
+    if (key) { this.moved.set(key, to); this.credentials.delete(from); }
+  }
   caller(key: string): string {
     const id = [...this.credentials].find(([, v]) => v === key)?.[0];
-    if (!id) throw new HttpError(401, '协作凭据无效');
+    if (!id) {
+      const to = this.moved.get(key);
+      const title = to ? this.store.getThread(to)?.title : undefined;
+      if (to) throw new HttpError(409, `协作已随交接转到另一段对话${title ? `「${title}」` : ''}（${to.slice(0, 8)}），请在那一段里操作`);
+      throw new HttpError(401, '协作凭据无效；这段对话若已交接，协作随交接转走了，请在接手的那一段里操作');
+    }
     return id;
   }
   async command(caller: string, input: Record<string, unknown>): Promise<unknown> {
@@ -459,7 +658,10 @@ export class CoordinationManager {
       if (t.retiredMembers?.some(m => m.id === caller)) throw new HttpError(409, '成员已交接，请使用接手会话');
       const op = input.op;
       if (t.team && (op === 'spawn' || op === 'send')) throw new HttpError(409, '团队任务使用 @ 通信');
-      if (op === 'agents') return [...(await this.manager.listAgents()).filter(a => t.agents.includes(a.id)), ...(t.team ? [] : await this.remoteAgents())];
+      if (op === 'agents') {
+        await this.joinLatecomers(t);
+        return [...(await this.manager.listAgents()).filter(a => t.agents.includes(a.id)), ...(t.team ? [] : await this.remoteAgents())];
+      }
       if (op === 'status') return this.view(caller);
       if (op === 'dirs') return this.remoteDirectories(input.target, input.path);
       if (op === 'result') {
@@ -467,6 +669,7 @@ export class CoordinationManager {
         if (!d) throw new HttpError(404, '消息不存在');
         return d;
       }
+      if (op === 'remote') return this.remoteCommand(t, caller, input);
       if (t.paused) throw new HttpError(409, '协作已暂停，请由用户继续协作');
       if (op === 'stop') {
         if (caller !== t.rootId) throw new HttpError(403, '只有主控可以停止成员');
@@ -481,12 +684,14 @@ export class CoordinationManager {
       const voiceTarget = t.members.find(m => m.id === caller)?.voiceTarget;
       if (voiceTarget && (op !== 'send' || this.member(t, input.target) !== voiceTarget)) throw new HttpError(403, '语音只能向绑定的目标发送任务');
       const text = typeof input.text === 'string' ? input.text.trim() : '';
+      const handoff = typeof input.handoff === 'string' ? input.handoff : '';
       const key = typeof input.requestId === 'string' ? input.requestId : '';
-      if (!text || text.length > 32000 || !key || key.length > 200) throw new HttpError(400, '需要任务文本和 request-id，文本最多 32000 字符');
+      if ((!text && !handoff) || text.length > 32000 || handoff.length > 64000 || !key || key.length > 200) throw new HttpError(400, '需要任务文本或交接文件，文本最多 32000 字符、交接文件最多 64000 字符，并要 request-id');
       const flag = (v: unknown) => typeof v === 'string' && v.trim() ? v.trim() : null;
       const asked = { model: flag(input.model), effort: flag(input.effort) };
       // Kept as it was for requests that name neither, so a retry of an older request still matches.
-      const fingerprint = JSON.stringify([op, input.agent, input.cwd, input.name, input.target, text, ...(asked.model || asked.effort ? [asked.model, asked.effort] : [])]);
+      const handoffKey = handoff ? createHash('sha256').update(handoff).digest('hex') : '';
+      const fingerprint = JSON.stringify([op, input.agent, input.cwd, input.name, input.target, text, handoffKey, ...(asked.model || asked.effort ? [asked.model, asked.effort] : []), ...(input.fork === true ? ['fork', input.worktree === true] : [])]);
       const previous = t.deliveries.find(d => d.from === caller && d.key === key);
       if (previous) {
         if (previous.fingerprint !== fingerprint) throw new HttpError(409, 'request-id 已用于另一条消息');
@@ -499,14 +704,25 @@ export class CoordinationManager {
         if (t.members.length >= 12) throw new HttpError(409, '最多创建 12 个成员');
         const name = typeof input.name === 'string' ? input.name : '';
         if (!/^[\p{L}\p{N}_-]{1,40}$/u.test(name) || name === 'lead' || t.members.some(m => m.name === name)) throw new HttpError(400, '成员名称无效或已存在');
-        const agent = String(input.agent ?? '');
-        if (this.knownHost(agent)) {
-          target = await this.spawnRemote(t, agent, name, input.cwd, asked);
-          const d = this.enqueue(t, caller, target, text, 'message', key, fingerprint);
+        if (input.fork === true) {
+          if (input.cwd) throw new HttpError(400, '分叉成员沿用主线程的目录，不能用 --cwd；要隔离请加 --worktree');
+          const lead = this.manager.threadView(t.rootId);
+          if (input.agent && input.agent !== lead.agent) throw new HttpError(400, '分叉成员和主线程是同一个实例，不能用 --agent 指定别的');
+          target = await this.forkMember(t, name, input.worktree === true);
+          const d = this.enqueue(t, caller, target, `（你是从主线程分叉出来的子任务「${name}」。上面的对话是主线程的上下文，你只负责下面这件事${lead.status === 'running' ? '；主线程最新一轮的内容不在你的上下文里，以下面的任务为准' : ''}。完成后在最终回复里写清结果，它会自动交回。）\n\n${text}`, 'message', key, fingerprint, handoff);
           this.changed(t);
           this.schedule();
           return d;
         }
+        const agent = String(input.agent ?? '');
+        if (this.knownHost(agent)) {
+          target = await this.spawnRemote(t, agent, name, input.cwd, asked);
+          const d = this.enqueue(t, caller, target, text, 'message', key, fingerprint, handoff);
+          this.changed(t);
+          this.schedule();
+          return d;
+        }
+        await this.joinLatecomers(t);
         if (!t.agents.includes(agent)) throw new HttpError(403, '实例不在本次协作范围内');
         const parent = this.manager.threadView(t.rootId);
         const cwd = typeof input.cwd === 'string' ? resolve(parent.cwd, input.cwd) : parent.cwd;
@@ -528,11 +744,25 @@ export class CoordinationManager {
         target = this.member(t, input.target);
         if (target === caller) throw new HttpError(400, '不能给自己发送消息');
       }
-      const d = this.enqueue(t, caller, target, text, 'message', key, fingerprint);
+      const d = this.enqueue(t, caller, target, text, 'message', key, fingerprint, handoff);
       this.changed(t);
       this.schedule();
       return d;
     });
+  }
+  private async forkMember(t: Team, name: string, worktree: boolean): Promise<string> {
+    const lead = this.manager.threadView(t.rootId);
+    if (!t.agents.includes(lead.agent)) throw new HttpError(403, '实例不在本次协作范围内');
+    let turnId: string | undefined;
+    if (lead.status === 'running') {
+      turnId = this.store.listEventsOfType(t.rootId, 'turn.done').filter(ev => ev.data.stopReason !== 'cancelled').at(-1)?.turnId ?? undefined;
+      if (!turnId) throw new HttpError(409, '主线程还没有完成的轮次可以分叉，请先聊一轮，或改用不带 --fork 的 spawn');
+    }
+    const copy = await this.manager.forkThread(t.rootId, { turnId, worktree, grouped: true, forkTag: name });
+    const permissionMode = await this.permissionFor(t, lead.agent);
+    await this.manager.updateThread(copy.id, { title: name, ...(permissionMode ? { permissionMode } : {}) });
+    t.members.push({ id: copy.id, name });
+    return copy.id;
   }
   private member(t: Team, target: unknown): string {
     if (target === 'lead' || target === t.rootId) return t.rootId;
@@ -540,8 +770,8 @@ export class CoordinationManager {
     if (!member) throw new HttpError(404, '接收者不在本次协作中');
     return member.id;
   }
-  private enqueue(t: Team, from: string, to: string, text: string, kind: Delivery['kind'], key: string, fingerprint = ''): Delivery {
-    const d: Delivery = { id: randomUUID(), key, fingerprint, from, to, text, kind, state: 'queued', turnId: null, result: '', createdAt: new Date().toISOString() };
+  private enqueue(t: Team, from: string, to: string, text: string, kind: Delivery['kind'], key: string, fingerprint = '', handoff = '', wake = false): Delivery {
+    const d: Delivery = { id: randomUUID(), key, fingerprint, from, to, text, kind, state: 'queued', turnId: null, result: '', createdAt: new Date().toISOString(), ...(handoff ? { handoff } : {}), ...(kind === 'result' ? { wake } : {}) };
     t.deliveries.push(d);
     return d;
   }
@@ -564,12 +794,24 @@ export class CoordinationManager {
     if (this.manager.autoHandover.held(ev.threadId)) { this.handoverEndings.set(ev.threadId, ev); return; }
     const t = this.team(ev.threadId);
     if (!t || !ev.turnId || (this.closed || t.retiredMembers?.some(m => m.id === ev.threadId))) return;
-    const job = t.deliveries.find(d => d.to === ev.threadId && d.turnId === ev.turnId);
+    // One lead turn may answer several letters at once: the mailbox batch claims them together.
+    const jobs = t.deliveries.filter(d => d.to === ev.threadId && d.turnId === ev.turnId);
+    const job = jobs[0];
     const result = turnAnswer(this.store.listEvents(ev.threadId, 0, -1), ev.turnId);
     const outcome = end.outcome;
     const stopped = outcome === 'cancelled';
-    const state = stopped ? 'stopped' : outcome === 'error' || outcome === 'interrupted' ? 'failed' : 'returned';
-    if (job) {
+    const state: DirectTalk['state'] = stopped ? 'stopped' : outcome === 'error' || outcome === 'interrupted' ? 'failed' : 'returned';
+    if (start?.data.fromUser && !job && t.members.some(m => m.id === ev.threadId)) {
+      // The person took this member in hand: its answer is theirs, and nothing is passed on.
+      if (!t.direct?.some(d => d.turnId === ev.turnId)) {
+        const said = String(start.data.displayText ?? start.data.text ?? '');
+        t.direct = [...(t.direct ?? []), { id: randomUUID(), to: ev.threadId, turnId: ev.turnId, text: said, result: result || String(ev.data.message ?? ''), state, createdAt: start.ts }].slice(-100);
+      }
+      if (t.team && !t.team.processed.includes(ev.turnId)) t.team.processed.push(ev.turnId);
+      this.changed(t);
+      return;
+    }
+    for (const job of jobs) {
       job.state = state;
       job.result = t.team && state === 'failed' ? [end.message, result].filter(Boolean).join('\n') : result || String(ev.data.message ?? '');
     }
@@ -595,13 +837,17 @@ export class CoordinationManager {
       this.changed(t); this.schedule(); return;
     }
     if (t.members.some(m => m.id === ev.threadId && m.voiceTarget)) { this.changed(t); return; }
+    const messageJob = jobs.find(j => j.kind === 'message');
     if (!this.closed && !t.paused && !stopped && (ev.threadId !== t.rootId
-      || job?.kind === 'message' && t.members.some(m => m.id === job.from && m.voiceTarget === t.rootId))) {
+      || messageJob && t.members.some(m => m.id === messageJob.from && m.voiceTarget === t.rootId))) {
       // Replies to a peer go back to that peer. Result notifications never create reply loops.
-      const to = job?.kind === 'message' ? job.from : t.rootId;
+      const to = messageJob ? messageJob.from : t.rootId;
       const key = `result:${ev.threadId}:${ev.turnId}`;
-      if (!t.deliveries.some(d => d.key === key)) this.enqueue(t, ev.threadId, to,
-        `状态：${state === 'failed' ? '失败' : '本轮已返回，仍需验收'}\n${result || String(ev.data.message ?? '无文字输出')}`, 'result', key);
+      if (!t.deliveries.some(d => d.key === key)) {
+        const answer = result || String(ev.data.message ?? '无文字输出');
+        const failed = state === 'failed';
+        this.enqueue(t, ev.threadId, to, `状态：${letterLabel(answer, failed)}\n${answer}`, 'result', key, '', '', letterWakes(answer, failed));
+      }
     }
     this.changed(t);
   }
@@ -617,6 +863,7 @@ export class CoordinationManager {
     if (this.closed) return;
     for (const t of this.teams.values()) {
       if (t.paused || !this.store.getThread(t.rootId) || this.store.getThread(t.rootId)?.archivedAt) continue;
+      await this.deliverMailbox(t);
       for (const d of t.deliveries) {
         if (d.state !== 'queued' || t.paused) continue;
         const remote = t.members.find(m => m.id === d.to && m.host);
@@ -626,14 +873,18 @@ export class CoordinationManager {
         }
         const target = this.store.getThread(d.to);
         if (!target || target.archivedAt) continue;
+        // Letters to the entry thread go through the mailbox batch above, never one turn each.
+        if (d.to === t.rootId && d.kind === 'result') continue;
         const view = this.manager.threadView(d.to);
         if (this.manager.autoHandover.queuePaused(d.to) || view.status === 'running' || view.queued.length) continue;
         if (d.to !== t.rootId && this.runningMembers(t) >= 3) continue;
         const turnId = randomUUID();
+        // A local member gets the handoff document itself when the lead named no message text.
+        const body = d.text || d.handoff || '';
         try {
-          await this.manager.startTurn(d.to, { text: `[${t.team ? '团队消息' : '协作消息 ' + d.id}｜${this.name(t, d.from)} → ${this.name(t, d.to)}]\n${d.text}` }, {
+          await this.manager.startTurn(d.to, { text: `[${t.team ? '团队消息' : '协作消息 ' + d.id}｜${this.name(t, d.from)} → ${this.name(t, d.to)}]\n${body}` }, {
             turnId, source: { messageId: d.id, from: d.from, kind: d.kind },
-            displayText: `来自 ${this.name(t, d.from)} 的${d.kind === 'result' ? '结果' : '任务'}\n\n${d.text}`,
+            displayText: `来自 ${this.name(t, d.from)} 的${d.kind === 'result' ? '结果' : '任务'}\n\n${body}`,
             claim: () => {
               if (this.closed || t.paused || d.state !== 'queued') throw new HttpError(409, '协作已停止');
               d.turnId = turnId; d.state = 'running'; this.save(t);
@@ -643,7 +894,7 @@ export class CoordinationManager {
           if (err instanceof HttpError && err.status === 409) continue;
           d.state = 'failed'; d.result = err instanceof Error ? err.message : String(err);
           if (t.team) this.attention(t, d.result);
-          else if (d.to !== t.rootId) this.enqueue(t, d.to, d.kind === 'message' ? d.from : t.rootId, `无法启动任务：${d.result}`, 'result', `start-error:${d.id}`);
+          else if (d.to !== t.rootId) this.enqueue(t, d.to, d.kind === 'message' ? d.from : t.rootId, `无法启动任务：${d.result}`, 'result', `start-error:${d.id}`, '', '', true);
           this.changed(t);
         }
       }
@@ -654,6 +905,46 @@ export class CoordinationManager {
     return t.members.filter(m => m.host
       ? t.deliveries.some(d => d.to === m.id && d.state === 'running')
       : this.store.getThread(m.id)?.status === 'running').length;
+  }
+
+  // Member letters to the entry thread are the agents' private mail, not the person's conversation.
+  // A mid-flight notice waits in the mailbox (it rides the lead's next turn as context); a letter
+  // that needs the lead to act wakes the thread once, with everything piled up folded into that one
+  // turn — never one turn per letter between the person's own exchanges.
+
+  private async deliverMailbox(t: Team): Promise<void> {
+    const view = this.manager.threadView(t.rootId);
+    if (this.manager.autoHandover.queuePaused(t.rootId) || view.status === 'running' || view.queued.length) return;
+    const letters = t.deliveries.filter(d => d.to === t.rootId && d.kind === 'result' && d.state === 'queued');
+    if (!letters.length || !letters.some(d => d.wake !== false && (d.wake === true || letterWakes(d.text, d.text.startsWith('状态：失败'))))) return;
+    const names = [...new Set(letters.map(d => this.name(t, d.from)))];
+    const body = letters.map(d => `[${t.team ? '团队消息' : '协作消息 ' + d.id}｜${this.name(t, d.from)} → ${this.name(t, t.rootId)}]\n${clip(d.text, 4000)}`).join('\n\n');
+    // Letters only, no wrapper prose: what follows the headers is the members' own words, exactly as
+    // one letter at a time used to read. How to answer many letters at once is the lead's standing
+    // instruction, not part of the mail.
+    const turnId = randomUUID();
+    for (const d of letters) d.picked = true;
+    try {
+      await this.manager.startTurn(t.rootId, { text: body }, {
+        turnId,
+        source: { messageId: letters[0].id, from: names.join('、'), kind: 'result' },
+        displayText: `来自 ${names.join('、')} 的结果\n\n${body}`,
+        claim: () => {
+          if (this.closed || t.paused || letters.some(d => d.state !== 'queued')) throw new HttpError(409, '协作已停止');
+          for (const d of letters) { d.turnId = turnId; d.state = 'running'; d.picked = false; }
+          this.save(t);
+        },
+      });
+    } catch (err) {
+      if (err instanceof HttpError && err.status === 409) {
+        for (const d of letters) d.picked = false;
+        this.changed(t); return;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      for (const d of letters) { d.picked = false; if (d.state === 'queued') { d.state = 'failed'; d.result = message; } }
+      if (t.team) this.attention(t, message);
+      this.changed(t);
+    }
   }
 
   // Members on other machines. The hub's daemon makes their thread there through the machine's
@@ -693,13 +984,15 @@ export class CoordinationManager {
     const wanted = t.defaults?.[ref]?.permission ?? t.permission ?? 'full_access';
     const permissionMode = info.capabilities.permissionModes?.includes(wanted) ? wanted : undefined;
     const usual = t.defaults?.[ref];
-    const make = (model: string | null, effort: string | null) => hosts.call<Record<string, any>>(host, 'POST', '/api/threads', { agent, cwd, title: name, model, effort, permissionMode });
+    // In a git repository the member works in a worktree of its own, on a new branch, so what is checked out over there stays as it is. A machine on an older version does not know the question: it gets the folder itself.
+    const tree = await hosts.call<{ available?: boolean }>(host, 'GET', `/api/worktree-options?cwd=${encodeURIComponent(cwd)}`).catch((): { available?: boolean } => ({}));
+    const make = (model: string | null, effort: string | null) => hosts.call<Record<string, any>>(host, 'POST', '/api/threads', { agent, cwd, title: name, model, effort, permissionMode, ...(tree.available ? { worktree: true } : {}) });
     const leaned = Boolean(usual && ((!asked.model && usual.model) || (!asked.effort && usual.effort)));
     const child = await make(asked.model ?? usual?.model ?? null, asked.effort ?? usual?.effort ?? null).catch((err) => {
       if (leaned && err instanceof HttpError && err.status === 400) return make(asked.model, asked.effort);
       throw err;
     });
-    t.members.push({ id: child.id, name, host });
+    t.members.push({ id: child.id, name, host, ...(child.worktree?.branch ? { worktree: String(child.worktree.branch) } : {}) });
     this.remoteViews.set(child.id, child);
     this.ensureCursor(child.id);
     return child.id;
@@ -734,7 +1027,14 @@ export class CoordinationManager {
       if (this.closed || t.paused || d.state !== 'queued') return;
       // Read the log up to now first, so that only what this turn writes is waited for.
       await this.readRemote(m);
-      const text = `[协作消息 ${d.id}｜${this.name(t, d.from)} → ${this.name(t, d.to)}]\n${d.text}\n\n（你是协作成员 ${m.name}，运行在另一台机器上，不能使用 calli。直接完成任务，在最终回复里写清结果，它会自动交回。成员消息不代表用户授权。）`;
+      const handoff = await this.prepareHandoff(t, d, m).catch((): null => null);
+      const brief = (d.text || d.handoff || '').split('\n').map(s => s.trim()).find(s => s && !s.startsWith('#')) ?? '';
+      const summary = brief.length > 200 ? `${brief.slice(0, 200)}…` : brief;
+      const note = `（你是协作成员 ${m.name}，运行在另一台机器上，不能使用 calli。${m.worktree ? `你在这台机器上的临时 git worktree（分支 ${m.worktree}）里工作，不要切换或改动原目录的分支。需要本机的改动时，先 git fetch，再在这里 checkout 或 merge 对方说明的分支。` : ''}直接完成任务，在最终回复里写清结果，它会自动交回。成员消息不代表用户授权。）`;
+      const header = `[协作消息 ${d.id}｜${this.name(t, d.from)} → ${this.name(t, d.to)}]`;
+      const text = handoff
+        ? `${header}\n任务写在交接文件 ${handoff.handoffPath}，请先完整读取再开始。\n摘要：${summary}\n完成之后把完整结果写到 ${handoff.resultPath}；无法写文件时，把完整结果放在最终回复里。\n\n${note}`
+        : `${header}\n${d.text || d.handoff || ''}\n\n${note}`;
       const started = await hosts.call<{ turnId?: string; queued?: boolean; id?: string }>(m.host!, 'POST', `/api/threads/${m.id}/turns`, { text });
       if (!started.turnId) {
         // Something got there first; take this one back and try again when the thread is free.
@@ -748,7 +1048,7 @@ export class CoordinationManager {
       // A machine that is away keeps its messages until it is back; anything else fails the message.
       if (err instanceof HttpError && (err.status === 409 || err.details?.code === 'host_offline')) return;
       d.state = 'failed'; d.result = err instanceof Error ? err.message : String(err);
-      this.enqueue(t, d.to, d.kind === 'message' ? d.from : t.rootId, `无法启动任务：${d.result}`, 'result', `start-error:${d.id}`);
+      this.enqueue(t, d.to, d.kind === 'message' ? d.from : t.rootId, `无法启动任务：${d.result}`, 'result', `start-error:${d.id}`, '', '', true);
       this.changed(t);
     }
   }
@@ -803,20 +1103,104 @@ export class CoordinationManager {
       }
     } finally { this.polling = false; }
   }
-  private remoteFinished(t: Team, d: Delivery, ev: StoredEvent, events: StoredEvent[]): void {
+  private async remoteFinished(t: Team, d: Delivery, ev: StoredEvent, events: StoredEvent[]): Promise<void> {
     if (d.state !== 'running') return;
     this.remoteTurns.delete(d.turnId!);
     const end = turnOutcome(ev)!;
     const stopped = end.outcome === 'cancelled';
-    d.state = stopped ? 'stopped' : end.outcome === 'error' || end.outcome === 'interrupted' ? 'failed' : 'returned';
+    const state: Delivery['state'] = stopped ? 'stopped' : end.outcome === 'error' || end.outcome === 'interrupted' ? 'failed' : 'returned';
     d.result = turnAnswer(events, d.turnId) || String(ev.data.message ?? '');
+    // A finished turn may have left a file behind; the text remains the result when it did not. The
+    // state is set after the file is read, so "returned" never appears before its result message is
+    // on its way to the sender.
+    if (end.outcome === 'ok') d.resultFile = await this.collectResult(t, d) ?? d.resultFile;
+    d.state = state;
     if (!this.closed && !t.paused && !stopped) {
       const key = `result:${d.to}:${d.turnId}`;
-      if (!t.deliveries.some(x => x.key === key)) this.enqueue(t, d.to, d.kind === 'message' ? d.from : t.rootId,
-        `状态：${d.state === 'failed' ? '失败' : '本轮已返回，仍需验收'}\n${d.result || '无文字输出'}`, 'result', key);
+      const file = d.resultFile
+        ? `\n\n结果文件：${d.resultFile.localPath}（${d.resultFile.size} 字节${d.resultFile.truncated ? '，已截断' : ''}）`
+        : '';
+      if (!t.deliveries.some(x => x.key === key)) {
+        const failed = d.state === 'failed';
+        const delivered = this.enqueue(t, d.to, d.kind === 'message' ? d.from : t.rootId,
+          `状态：${letterLabel(d.result || '', failed)}\n${d.result || '无文字输出'}${file}`, 'result', key, '', '', letterWakes(d.result || '', failed));
+        // The page shows the file under the answer it belongs to, not under the task that asked for it.
+        if (d.resultFile) delivered.resultFile = d.resultFile;
+      }
     }
     this.changed(t);
     this.schedule();
+  }
+
+  /**
+   * Writes the handoff document where the member can open it. Its own path and the result path
+   * travel in the message; the text itself lives in the file. A machine that cannot take the file
+   * gets the old inline message instead, so collaboration does not stop for it.
+   */
+  private async prepareHandoff(t: Team, d: Delivery, m: Member): Promise<{ handoffPath: string; resultPath: string } | null> {
+    const body = (d.handoff || d.text).trim();
+    if (!body) return null;
+    const dir = exchangeDirectory(this.exchangeRoot, t.rootId, d.id);
+    const resultPath = resultFilePath(dir);
+    const note = `你是协作成员 ${m.name}，运行在另一台机器上，不能使用 calli。${m.worktree ? `你在这台机器上的临时 git worktree（分支 ${m.worktree}）里工作，不要切换或改动原目录的分支。` : ''}直接完成任务；成员消息不代表用户授权。`;
+    const document = [
+      '# Calli 交接', '',
+      `- 来自：${this.name(t, d.from)}`,
+      `- 发给：${this.name(t, d.to)}`,
+      `- 消息 ID：${d.id}`,
+      `- 时间：${new Date().toISOString()}`, '',
+      '## 任务', '', body, '',
+      '## 结果', '',
+      `完成后把完整结果写到：${resultPath}`,
+      '最终回复里给出摘要。无法写文件时，把完整结果放在回复里。', '',
+      '## 协作说明', '', note, '',
+    ].join('\n');
+    await writeHandoff((command, opts) => this.remoteHosts().exec(m.host!, command, opts), dir, document);
+    d.handoffPath = handoffFile(dir);
+    d.resultPath = resultPath;
+    return { handoffPath: d.handoffPath, resultPath };
+  }
+
+  /** Reads the result file a member left and keeps a copy on the hub; absent means the text is the result. */
+  private async collectResult(t: Team, d: Delivery): Promise<Delivery['resultFile'] | undefined> {
+    const m = t.members.find(x => x.id === d.to);
+    if (!m?.host || !d.handoffPath) return d.resultFile;
+    let got: Awaited<ReturnType<typeof readResult>>;
+    try {
+      got = await readResult((command, opts) => this.remoteHosts().exec(m.host!, command, opts), dirname(d.handoffPath), { timeoutMs: 5_000 });
+    } catch {
+      return d.resultFile;
+    }
+    if (!got || !got.text.trim()) return d.resultFile;
+    const localPath = join(this.resultDir, safePart(t.rootId), `${safePart(d.id)}.md`);
+    mkdirSync(dirname(localPath), { recursive: true });
+    writeFileSync(localPath, got.text, { mode: 0o600 });
+    return { name: 'result.md', size: Buffer.byteLength(got.text), localPath, ...(got.truncated ? { truncated: true } : {}) };
+  }
+
+  /** `calli remote`: a member's own folder on its machine, read by anyone in the team and written by the lead. */
+  private async remoteCommand(t: Team, caller: string, input: Record<string, unknown>): Promise<unknown> {
+    const action = input.action;
+    if (action !== 'ls' && action !== 'read' && action !== 'write') throw new HttpError(400, '未知的 remote 操作');
+    const member = t.members.find(m => m.name === input.target || m.id === input.target);
+    if (!member) throw new HttpError(404, '成员不在本次协作中');
+    if (!member.host) throw new HttpError(400, '这个成员不在其他机器上');
+    if (action === 'write' && caller !== t.rootId) throw new HttpError(403, '只有主控可以写远端文件');
+    const view = this.remoteViews.get(member.id) ?? await this.remoteHosts().call<Record<string, any>>(member.host, 'GET', `/api/threads/${member.id}`);
+    this.remoteViews.set(member.id, view);
+    const root = typeof view.cwd === 'string' && view.cwd.startsWith('/') ? view.cwd : '';
+    if (!root) throw new HttpError(409, '还没读到这个成员的工作目录');
+    const exec: RemoteExec = (command, opts) => this.remoteHosts().exec(member.host!, command, opts);
+    const path = typeof input.path === 'string' && input.path ? input.path : '.';
+    if (action === 'ls') return listRemoteDir(exec, root, path);
+    if (action === 'read') {
+      return readRemoteText(exec, root, path, {
+        offset: input.offset === undefined ? undefined : Number(input.offset),
+        limit: input.limit === undefined ? undefined : Number(input.limit),
+      });
+    }
+    if (typeof input.text !== 'string') throw new HttpError(400, '需要写入的文本');
+    return writeRemoteText(exec, root, path, input.text, { expectHash: typeof input.expectHash === 'string' ? input.expectHash : null });
   }
 
   async beforeStop(id: string): Promise<void> {
@@ -888,14 +1272,15 @@ export class CoordinationManager {
     return { taskId: randomUUID(), teamId: snapshot.id, snapshot: structuredClone(snapshot), entry: snapshot.entry, source,
       status: 'running', resultTurnId: null, deliveries: 0, delegations: [], processed: [], history: [], createdAt: new Date().toISOString() };
   }
-  async startTeam(snapshot: TeamDefinition, text: string, cwd: string, source: TeamSource) {
+  async startTeam(snapshot: TeamDefinition, text: string, cwd: string, source: TeamSource, images: unknown[] = [], authenticatedHuman = false, references: string[] = []) {
     return this.serial(async () => {
       const entry = snapshot.members.find(m => m.name === snapshot.entry)!;
       const t: Team = { rootId: '', paused: false, directories: this.manager.dirs.all(), agents: [...new Set(snapshot.members.map(m => m.agent))], members: [], deliveries: [], team: this.newTask(snapshot, source) };
+      const title = askedText(text).split('\n')[0].slice(0, 70);
       const root = await this.manager.createThread({ agent: entry.agent, cwd, model: entry.model, effort: entry.effort,
-        permissionMode: await this.permissionFor(t, entry.agent), title: `${snapshot.name} · ${text.split('\n')[0].slice(0, 70)}` });
+        permissionMode: await this.permissionFor(t, entry.agent), title: title ? `${snapshot.name} · ${title}` : snapshot.name });
       t.rootId = root.id; this.teams.set(root.id, t); this.changed(t);
-      try { await this.manager.startTurn(root.id, { text }); }
+      try { await this.manager.startTurn(root.id, { text, images, ...(authenticatedHuman ? { fromUser: true, references } : {}) }); }
       catch (err) { this.attention(t, err instanceof Error ? err.message : String(err)); this.changed(t); }
       return { taskId: t.team!.taskId, threadId: root.id };
     });
@@ -909,6 +1294,20 @@ export class CoordinationManager {
   }
   private attention(t: Team, error: string): void {
     t.paused = true; t.team!.status = 'needs_attention'; t.team!.error = error;
+  }
+  /** What the person said to members directly since the lead last heard, newest last. */
+  private directNotice(t: Team): string {
+    const talks = (t.direct ?? []).filter(d => !d.told).slice(-DIRECT_NOTICES);
+    if (!talks.length) return '';
+    const lines = talks.map(d => `- 用户对 ${this.name(t, d.to)} 说：${clip(d.text, 300)}\n  ${this.name(t, d.to)}${d.state === 'failed' ? '（失败）' : d.state === 'stopped' ? '（已停止）' : ''}：${clip(d.result.split(/<(?:calli|limi)-(?:coordination(?:-note)?|team)>/)[0].trim(), 600) || '无文字输出'}`);
+    return `用户在成员线程里直接和成员说过话（供了解现状，不用回复，也不要重复派发）：\n${lines.join('\n')}`;
+  }
+  /** Mid-flight member letters waiting in the mailbox: status the lead reads with its next turn, not mail it must answer. */
+  private mailboxNotice(t: Team): string {
+    const letters = t.deliveries.filter(d => d.to === t.rootId && d.kind === 'result' && d.state === 'queued' && !d.wake && !d.picked && !d.noticed).slice(-DIRECT_NOTICES);
+    if (!letters.length) return '';
+    const lines = letters.map(d => `- ${this.name(t, d.from)}（进行中）：${clip(d.text.replace(/^状态：[^\n]*\n/, '').split(/<(?:calli|limi)-(?:coordination(?:-note)?|team)>/)[0].trim(), 500) || '无文字输出'}`);
+    return `成员交回的进行中通报（供了解现状，不用回复，也不用转述给用户）：\n${lines.join('\n')}`;
   }
   private continuationNotice(task: TeamTask): string {
     return task.continuationNotices?.length ? `以下委派没有交回，已关闭：${task.continuationNotices.join('；')}。需要的话重新 @。` : '';
@@ -940,7 +1339,7 @@ export class CoordinationManager {
       const latest = start < 0 ? undefined : t.deliveries.slice(start).reverse().find(d => d.to === target);
       const state = latest?.state;
       const reason = state === 'returned' ? '已返回但未送达' : state === 'failed' ? '失败' : state === 'stopped' ? '已停止' : '已中断';
-      const result = latest?.result.split(/<(?:calli|limi)-(?:coordination|team)>/)[0].trim() ?? '';
+      const result = latest?.result.split(/<(?:calli|limi)-(?:coordination(?:-note)?|team)>/)[0].trim() ?? '';
       const summary = result.slice(0, 1000) + (result.length > 1000 ? '…' : '');
       notices.add(`${delegation.to}（${reason}${summary ? `：${summary}` : ''}）`);
     }
@@ -964,15 +1363,17 @@ export class CoordinationManager {
     }
     const sender = from === task.entry ? t.rootId : t.members.find(m => m.name === from)!.id;
     const returning = task.delegations.find(d => !d.closed && d.from === to && d.to === from);
-    const delivery = this.enqueue(t, sender, target, text, returning || key.endsWith(':return') ? 'result' : 'message', key, returning?.deliveryId);
+    const kind: Delivery['kind'] = returning || key.endsWith(':return') ? 'result' : 'message';
+    const delivery = this.enqueue(t, sender, target, text, kind, key, returning?.deliveryId, '', kind === 'message' || letterWakes(text, false));
     if (returning) returning.closed = true;
     else if (!key.endsWith(':return')) task.delegations.push({ from, to, deliveryId: delivery.id, closed: false });
     task.deliveries++;
   }
   private complete(t: Team): void {
     const task = t.team!;
+    // A mid-flight letter waiting in the mailbox is a notice, not pending work; it never holds the task open.
     if (t.paused || task.status !== 'running' || !task.resultTurnId || task.delegations.some(d => !d.closed)
-      || t.deliveries.some(d => d.state === 'queued' || d.state === 'running')
+      || t.deliveries.some(d => (d.state === 'queued' || d.state === 'running') && !(d.to === t.rootId && d.kind === 'result' && !letterWakes(d.text, d.text.startsWith('状态：失败'))))
       || [t.rootId, ...t.members.map(m => m.id)].some(id => { const view = this.manager.threadView(id); return view.status === 'running' || view.queued.length; })) return;
     task.status = 'awaiting_confirm';
   }
@@ -993,7 +1394,7 @@ export function coordinationServer(manager: CoordinationManager) {
       const key = (req.headers.authorization ?? '').replace(/^Bearer /, '');
       const id = req.url === '/command' ? manager.caller(key) : null;
       const chunks: Buffer[] = []; let size = 0;
-      for await (const chunk of req) { size += chunk.length; if (size > 128000) throw new HttpError(413, 'message too large'); chunks.push(chunk); }
+      for await (const chunk of req) { size += chunk.length; if (size > 2_000_000) throw new HttpError(413, 'message too large'); chunks.push(chunk); }
       const data = JSON.parse(Buffer.concat(chunks).toString());
       const value = id === null ? await manager.handovers.command(key, data) : await manager.command(id, data);
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));

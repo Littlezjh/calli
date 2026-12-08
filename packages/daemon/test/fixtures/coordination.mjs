@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 
 // Deliberately use the same CLI a real agent would execute, with its injected environment.
 export function coordinationFixture(text) {
-  const body = text.split(/<calli-(?:coordination|team)>/)[0].trim();
+  const body = text.split(/<calli-(?:coordination(?:-note)?|team)>/)[0].trim();
   if (text.includes('<calli-team>')) {
     if (body.endsWith('TEAM_ENV')) return `calli-ready:${Boolean(process.env.CALLI_TEAM_SOCKET && process.env.CALLI_TEAM_KEY)}`;
     if (body.endsWith('TEAM_FINISH')) return 'Task finished after continuation.';
@@ -37,8 +37,12 @@ export function coordinationFixture(text) {
     if (body.endsWith('TEAM_BUDGET')) return '@dev Loop TEAM_LOOP';
   }
   if (body.endsWith('CALLI_REPORT')) return '文档审查完成。\n\n已检查接口约定、目录分工和异常处理。建议补充重启后的恢复步骤，测试覆盖其余预期行为。';
+  // Mailbox fixtures: what a member's closing words look like at each stage of its own [进度] protocol.
+  if (body.endsWith('CALLI_PROGRESS_WORK')) return '第一阶段已提交，等 CI。\n\n[进度] 进行中：等 CI 结果';
+  if (body.endsWith('CALLI_PROGRESS_DONE')) return '做完了，结论如下。\n\n[进度] 待验收：可以验收';
+  if (body.endsWith('CALLI_PROGRESS_ASK')) return '卡住了，要人决定。\n\n[进度] 需要你：重试还是跳过';
   if (body === 'CALLI_ENV' || body.endsWith('\nCALLI_ENV')) return `calli-ready:${Boolean(process.env.CALLI_TEAM_SOCKET && process.env.CALLI_TEAM_KEY)};cwd:${process.cwd()}`;
-  if (body === 'CALLI_HANDOVER_ENV') {
+  if (body === 'CALLI_HANDOVER_ENV' || body.startsWith('CALLI_HANDOVER_ENV\n')) {
     const ready = Boolean(process.env.CALLI_HANDOVER_SOCKET && process.env.CALLI_HANDOVER_KEY);
     return `handover-ready:${ready};collaboration:${Boolean(process.env.CALLI_TEAM_SOCKET && process.env.CALLI_TEAM_KEY)};${ready ? execFileSync('calli', ['handover'], { encoding: 'utf8' }).trim() : ''}`;
   }
@@ -59,5 +63,11 @@ export function coordinationFixture(text) {
   }
   if (body.startsWith('[协作消息') && body.includes('状态：')) return '已收到成员结果，将继续检查并汇总。';
   if (body.startsWith('请审查接口文档')) return '已收到协作要求。';
+  // A remote member that leaves the report the handoff asked for, in the file it named.
+  if (body.includes('CALLI_RESULT_FILE')) {
+    const target = /把完整结果写到[：:\s]+(\S+?)(?:；|\s|$)/.exec(body)?.[1];
+    if (target) writeFileSync(target, '# REPORT\n\nfrom the fixture\n');
+    return '结果已写入文件。';
+  }
   return null;
 }

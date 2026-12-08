@@ -11,6 +11,10 @@ export interface TurnInput {
 }
 
 export type WorkMode = 'execute' | 'plan';
+export interface UserQuestionNote {
+  /** The schema field the note is answered under, so the agent gets it back untouched. */
+  id: string;
+}
 export interface UserQuestion {
   id: string;
   question: string;
@@ -19,6 +23,8 @@ export interface UserQuestion {
   multiple?: boolean;
   freeText?: boolean;
   required?: boolean;
+  /** The agent's own optional free-text line for this choice ("other" answer or note), asked on the same card. */
+  note?: UserQuestionNote;
 }
 export interface UserInputRequest {
   /** Native request identity, used to coalesce reannouncements and cancellations. */
@@ -27,6 +33,12 @@ export interface UserInputRequest {
   kind?: 'question' | 'plan';
   plan?: string;
   questions: UserQuestion[];
+  /**
+   * Nothing is really being asked: the decision this carries has already been made on the user's
+   * behalf by their settings (full access approves a plan gate itself). The request is recorded in
+   * the thread like any other — the plan stays readable — but no sheet ever waits for a person.
+   */
+  auto?: UserInputAnswer;
 }
 export type UserInputAnswer = { answers: Record<string, string[]> } | { cancelled: true };
 
@@ -82,6 +94,8 @@ export interface TurnResult {
 
 /** A live agent session bound to one thread. */
 export interface AgentSession {
+  /** A speculative process may have exited since it became ready. */
+  isAlive?(): boolean;
   /** Stable id on the agent side, used to resume the session after a restart. */
   readonly agentSessionId: string;
   /** Changes the permission level of a live session. Only called when the adapter lists modes. */
@@ -99,6 +113,8 @@ export interface AgentSession {
   goalState?(): Promise<GoalSnapshot | null>;
   /** Hooks for agent-initiated turns (voice). Set once per session; present only where the adapter implements them. */
   setSessionHooks?(hooks: SessionHooks): void;
+  /** Syncs a human-readable conversation title to the native session store when supported. */
+  setTitle?(title: string): Promise<void>;
   /**
    * A one-use native voice channel on this session's own connection. Null when the session's
    * process is gone: the caller refuses instead of respawning it silently.
@@ -168,9 +184,21 @@ export interface QuotaWindow {
   loadPercent?: number;
 }
 
+/** Money left on a pay-as-you-go key, as the vendor states it; never turned into a percentage. */
+export interface QuotaBalance {
+  /** Whose balance: the provider or account behind it. */
+  scope: string;
+  /** The amount with its currency, as reported, such as "¥60.52". */
+  amount: string;
+  /** Exact model IDs billed from this balance; absent means unmapped. */
+  modelIds?: string[];
+}
+
 /** Plan usage of an agent instance, read outside any session so nothing is left behind. */
 export interface PlanQuota {
   windows: QuotaWindow[];
+  /** Balances of keys billed per use, next to the plans' windows. */
+  balances?: QuotaBalance[];
   /** An adapter's explanation of missing or limited quota data. */
   note?: string;
   /**
@@ -190,6 +218,14 @@ export interface ModelOption {
   description?: string;
   /** How busy this model is right now; above 100 means overloaded. */
   loadPercent?: number;
+  /** Total queued requests when reported. Null means unavailable, not zero; absent means no queue metadata. */
+  queueSize?: number | null;
+  /** Observed request position, not total queue size. Zero means observed nonqueued; null means unknown/stale. */
+  queuePosition?: number | null;
+  /** Queue observation time in epoch milliseconds; absent when no valid observation exists. */
+  queueObservedAt?: number;
+  /** The upstream load query failed; distinguish a failed read from unreported metadata. */
+  loadError?: boolean;
   /**
    * Thinking effort levels this model accepts. An empty list means the model has no effort setting.
    * Left out when the agent does not say, in which case the agent-wide list applies.
@@ -224,6 +260,9 @@ export interface SystemPrompt {
   source: string;
 }
 
+/** A past turn as far as forking needs it: what was asked, and where a copy ending with it stops. */
+export type ForkPoint = Pick<HistoryTurn, 'text' | 'forkRef'>;
+
 /** One past exchange, in the shape a live turn would have produced. */
 export interface HistoryTurn {
   text: string;
@@ -254,6 +293,14 @@ export interface DiscoveredAccount {
 }
 
 export interface StartOptions {
+  /** Cancels a speculative startup and closes its owned process. */
+  signal?: AbortSignal;
+  /** Internal metadata probes must not take the shortcuts used to create a real conversation. */
+  probe?: boolean;
+  /** A one-off background run that must not persist a native session on disk. */
+  ephemeral?: boolean;
+  /** Human-readable conversation title to sync to native sessions when created. */
+  title?: string;
   /** Native capability requested for an isolated Calli tool job, absent on ordinary threads. */
   borrowedTool?: string;
   workMode?: WorkMode;
@@ -266,6 +313,8 @@ export interface StartOptions {
   cwd: string;
   /** Agent-side session id to resume, if the thread already has one. */
   resumeId?: string;
+  /** A lazily created native conversation announced its id during a real prompt. */
+  onSessionId?: (id: string) => void;
   /** Permission level for this session. Adapters without permission modes ignore it. */
   permissionMode?: PermissionMode;
   model?: string;
@@ -280,7 +329,15 @@ export interface MemoryReader {
   read(id: string): Promise<MemoryDocument>;
 }
 
+/** Compatibility information for an opt-in bridge that patches a private runtime copy. */
+export interface StreamBridgeCapability {
+  platform: string;
+  temporaryMegabytes: number;
+}
+
 export interface AgentAdapter {
+  /** Starting without a prompt is cancellable and can prepare a new draft. */
+  readonly prewarm?: boolean;
   /** Optional task capabilities exposed through Calli's on-demand CLI. */
   readonly borrowedTools?: readonly import('./borrowed-tools.js').BorrowedTool[];
   readonly id: string;
@@ -290,6 +347,8 @@ export interface AgentAdapter {
   /** Command or guide to install this agent when it is not yet on PATH. */
   readonly installGuide?: string;
   readonly capabilities: {
+    /** The adapter can prepare a cancellable session before the first message. */
+    prewarm?: boolean;
     /** The adapter can inspect existing generated memory; this does not imply generation is enabled. */
     memory?: boolean;
     workModes?: readonly WorkMode[];
@@ -298,6 +357,10 @@ export interface AgentAdapter {
     coordination?: boolean;
     /** Changing model preserves the native conversation, including through a resumed process. */
     modelSwitch?: boolean;
+    /** False when the native CLI has no model catalog; keep its defaults without a picker. */
+    modelCatalog?: boolean;
+    /** User-controlled experimental streaming bridge, not a native protocol capability. */
+    streamBridge?: StreamBridgeCapability;
     resume: boolean;
     approvals: boolean;
     /** Permission levels this agent supports. Empty means the UI shows no permission picker. */
@@ -343,6 +406,13 @@ export interface AgentAdapter {
      */
     realtimeVoice?: boolean;
   };
+  /** Effective setting, including this instance's environment and an inherited hub default. */
+  readonly streamBridgeEnabled?: boolean;
+  /**
+   * Save the adapter-owned setting environment. Enabling never fails on an incompatible
+   * installation; `incompatible` explains why turns will run without the bridge instead.
+   */
+  streamBridgeEnvironment?(enabled: boolean): Promise<{ environment: Record<string, string>; incompatible?: string }>;
   memoryReader?(): MemoryReader;
   /** Whether the agent can be started on this host. */
   available(): Promise<boolean>;
@@ -352,6 +422,9 @@ export interface AgentAdapter {
   models(refresh?: boolean): Promise<ModelOption[]>;
   /** A background catalog or capability probe changed the last published list. */
   onModelsChanged?: (models: ModelOption[]) => void;
+  /** Plan usage observed in-band as the agent answers (Claude Code's rate_limit_event): free and
+   *  fresher than any probe, so it feeds the between-turn quota decisions and the cache it reads. */
+  onQuotaObserved?: (quota: PlanQuota) => void;
   /** Resolve deferred image capabilities before accepting an image attachment. */
   modelForImages?(model: string | null): Promise<ModelOption | undefined>;
   /** Read-only runtime identity; no prompt, login or config write. */
@@ -368,6 +441,22 @@ export interface AgentAdapter {
    * so the hub can offer another agent to take over. Agents word this differently; each says its own.
    */
   planExhausted?(message: string): boolean;
+  /**
+   * Whether two models on this instance bill from independent quota pools, judging by their ids
+   * alone — a gateway whose plan models and routed providers bill separately, say. Switching a
+   * thread's model within its own instance is only offered with evidence like this, where the
+   * quota windows cannot name per-model pools. Returning false (or not defining this) keeps the
+   * windows as the only evidence.
+   */
+  separateModelPools?(from: string, to: string): boolean;
+  /**
+   * Whether this instance reaches its models through a gateway rather than the account's own
+   * subscription. Both may report usage windows, so automatic handover asks this to keep the
+   * default order from moving work between a subscription and a gateway.
+   */
+  routesThroughGateway?(): boolean;
+  /** Whether the native session explicitly refused another writer. */
+  sessionInUse?(message: string): boolean;
   /** Read-only location of this instance's native session, without starting an agent. */
   sessionLocation?(agentSessionId: string | null, cwd: string): Promise<{
     configDir: string;
@@ -375,6 +464,19 @@ export interface AgentAdapter {
     /** Account-scoped command, to run in the thread's working directory. */
     resumeCommand?: string;
   }>;
+  /**
+   * Copies a session file of another instance of the same agent (another account) into this
+   * instance's own store, under a new id, and returns that id. The copy resumes here with the whole
+   * conversation; the original is left as it was. Agents that cannot resume a conversation
+   * another account wrote leave this out.
+   */
+  importSession?(sourcePath: string): Promise<string>;
+  /**
+   * Writes conversation titles to the agent's own session store, the way its own rename does, so
+   * its session list shows them too. Works whether or not the session is running. Sessions it
+   * cannot find are skipped.
+   */
+  renameSessions?(entries: Array<{ agentSessionId: string; cwd: string; title: string }>): Promise<void>;
   /** Removes the agent's own record of a session. Present only when capabilities.deleteSession is true. */
   deleteSession?(agentSessionId: string, cwd: string): Promise<void>;
   /**
@@ -389,6 +491,13 @@ export interface AgentAdapter {
   getSession?(agentSessionId: string): Promise<AgentSessionSummary | null>;
   /** The past turns of a conversation. Reading must not change the conversation. With capabilities.history. */
   loadHistory?(agentSessionId: string, cwd: string): Promise<HistoryTurn[]>;
+  /**
+   * Every turn of the conversation with the place a copy stops at its end, for an agent whose
+   * loadHistory shows only part of it (Claude's replay starts at the last compaction). Used to
+   * line the hub's turns up with the agent's before forking. Null when it cannot be read; then
+   * loadHistory is used, as it is for an agent without this.
+   */
+  forkPoints?(agentSessionId: string, cwd: string): Promise<ForkPoint[] | null>;
   /**
    * Folders outside the thread's directory where the agent keeps files it made for this session.
    * Images in them may be shown in the thread, like images in the thread's own directory.
@@ -444,6 +553,7 @@ export interface AgentAdapter {
 export interface LoginState {
   status: 'starting' | 'waiting' | 'submitting' | 'success' | 'error' | 'cancelled';
   url?: string;
+  input?: 'code-or-url';
   error?: 'failed' | 'expired' | 'unavailable' | 'verification';
 }
 
@@ -465,4 +575,30 @@ export function sessionEnvironment(base: Record<string, string>, context?: Recor
   };
   if (context?.CALLI_BIN_DIR) env.PATH = `${context.CALLI_BIN_DIR}${process.platform === 'win32' ? ';' : ':'}${base.PATH ?? process.env.PATH ?? ''}`;
   return env;
+}
+
+/**
+ * Names the session store an instance's conversations live in: instances of one adapter whose
+ * store-picking env matches (or sets none) share their sessions, so the local-session scan asks
+ * one of them and a session never appears under two instances. Which env picks the store is an
+ * agent difference, so it lives here with the adapters.
+ */
+export function sessionStoreKey(instance: { adapter: string; env?: Record<string, string> }): string {
+  switch (instance.adapter) {
+    case 'claude':
+      return `claude:${instance.env?.CLAUDE_CONFIG_DIR ?? ''}`;
+    case 'codex':
+      return `codex:${instance.env?.CODEX_HOME ?? ''}`;
+    case 'traex':
+      return `traex:${instance.env?.CALLI_TRAEX_HOME ?? instance.env?.CODEX_HOME ?? ''}`;
+    default:
+      return instance.adapter;
+  }
+}
+
+/** A cancelled speculative start must not leave a child waiting on its protocol handshake. */
+export function cancelSessionOnAbort(signal: AbortSignal | undefined, close: () => void): void {
+  if (!signal) return;
+  if (signal.aborted) close();
+  else signal.addEventListener('abort', close, { once: true });
 }

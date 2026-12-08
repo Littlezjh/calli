@@ -8,9 +8,10 @@ import type { AddressInfo } from 'node:net';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
 import { AttachmentStore } from '../src/attachments.js';
+import { Workdirs } from '../src/workdirs.js';
 import { AgyAdapter } from '../src/adapters/agy.js';
 import { TraexAcpAdapter } from '../src/adapters/traex.js';
-import type { AgentAdapter } from '../src/adapters/types.js';
+import type { AgentAdapter, PlanQuota } from '../src/adapters/types.js';
 import { CoordinationManager } from '../src/coordination.js';
 import { createHttpServer } from '../src/http.js';
 import { freshQuota, modelWindows } from '../src/auto-handover.js';
@@ -20,29 +21,42 @@ const wait = async (check: () => unknown, timeout = 8000) => {
   const end = Date.now() + timeout;
   while (!check()) { if (Date.now() > end) throw new Error('timed out'); await new Promise(r => setTimeout(r, 10)); }
 };
-async function setup(summaryFail = false, hidden?: string) {
+
+async function setup(hidden?: string) {
   const dir = mkdtempSync(join(tmpdir(), 'calli-auto-test-'));
   const store = new Store(dir);
   const adapters = new Map<string, AgentAdapter>();
   for (const id of ['agy', 'agy2', 'agy3']) {
     writeFileSync(join(dir, id + '.json'), JSON.stringify({ 'Gemini Models': 10, 'Claude Models': 20 }));
     adapters.set(id, new AgyAdapter([process.execPath, join(fixtures, 'fake-agy.mjs')], {
-      FAKE_HANDOVER_QUOTA: join(dir, id + '.json'), ...(summaryFail && id === 'agy' ? { FAKE_HANDOVER_SUMMARY_FAIL: '1' } : {}),
+      FAKE_HANDOVER_QUOTA: join(dir, id + '.json'),
     }));
   }
   adapters.set('offline', new AgyAdapter(['nonexistent-handover-fixture']));
-  const manager = new ThreadManager(store, adapters, [dir], new AttachmentStore(dir), () => [...adapters.keys()].map(id => ({ id, adapter: 'agy', ...(id === hidden ? { hidden: true } : {}) })));
-  Object.defineProperty(manager.autoHandover, 'delayMs', { value: 80 });
+  writeFileSync(join(dir, 'other.json'), JSON.stringify({ 'Gemini Models': 10 }));
+  adapters.set('other', new AgyAdapter([process.execPath, join(fixtures, 'fake-agy.mjs')], { FAKE_HANDOVER_QUOTA: join(dir, 'other.json') }));
+  writeFileSync(join(dir, 'bridge.json'), '{}');
+  adapters.set('bridge', new AgyAdapter([process.execPath, join(fixtures, 'fake-agy.mjs')], { FAKE_HANDOVER_QUOTA: join(dir, 'bridge.json') }));
+  const kinds: Record<string, string> = { other: 'traex' };
+  const manager = new ThreadManager(store, adapters, new Workdirs([dir], join(dir, 'dirs.json'), join(dir, 'scratch')), new AttachmentStore(dir), () => [...adapters.keys()].map(id => ({ id, adapter: kinds[id] ?? 'agy', ...(id === hidden ? { hidden: true } : {}) })));
   const team = new CoordinationManager(store, manager, join(dir, 'calli.sock'));
   const server = createHttpServer({ manager, token: 'test-token', webDir: null, version: 'test' });
   await new Promise<void>(r => server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const api = (path: string, method = 'GET', body?: unknown) => fetch(base + path, { method, headers: { Authorization: 'Bearer test-token', 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
-  const thread = await manager.createThread({ agent: 'agy', cwd: dir, model: 'gemini-pro' });
+  const thread = await manager.createThread({ agent: 'agy', cwd: dir, model: 'gemini-pro', title: '主线任务' });
   const config = (targets = [{ agent: 'agy2', model: 'gemini-pro' }]) => manager.autoHandover.configure({ enabled: true, threshold: 90, orders: { agy: targets } });
-  const done = async (id = thread.id) => wait(() => manager.threadView(id).status !== 'running' && !manager.autoHandover.held(id));
-  return { dir, store, manager, team, thread, api, config, done, adapters,
-    async close() { team.dispose(); await manager.shutdown(); await new Promise<void>(r => server.close(() => r())); store.close(); rmSync(dir, { recursive: true, force: true }); } };
+  const done = async (id = thread.id) => {
+    for (;;) {
+      await wait(() => manager.threadView(id).status !== 'running' && !manager.autoHandover.held(id));
+      await new Promise(r => setTimeout(r, 50));
+      if (manager.threadView(id).status !== 'running' && !manager.autoHandover.held(id)) return;
+    }
+  };
+  return {
+    dir, store, manager, team, thread, api, config, done, adapters,
+    async close() { team.dispose(); await manager.shutdown(); await new Promise<void>(r => server.close(() => r())); store.close(); rmSync(dir, { recursive: true, force: true }); },
+  };
 }
 
 test('quota windows require fresh data and explicit model coverage', () => {
@@ -54,8 +68,8 @@ test('quota windows require fresh data and explicit model coverage', () => {
   assert.equal(freshQuota({ ...q, checkedAt: 'unknown' }), false);
 });
 
-test('a hidden instance is never an automatic handover target', async () => {
-  const h = await setup(false, 'agy2');
+test('a hidden instance is never an automatic target', async () => {
+  const h = await setup('agy2');
   try {
     h.config([{ agent: 'agy2' }, { agent: 'agy3' }]);
     const targets = await h.manager.autoHandover.targets(h.thread.id);
@@ -70,8 +84,11 @@ test('settings API validates and persists machine config; thread overrides are s
     assert.equal((await (await h.api('/api/handover-settings')).json()).enabled, false);
     const settings = { enabled: true, threshold: 93, orders: { agy: [{ agent: 'agy2', model: 'gemini-pro' }] } };
     assert.equal((await h.api('/api/handover-settings', 'PUT', settings)).status, 200);
-    assert.deepEqual(h.store.hubSetting('handover.settings', null), settings);
-    for (const bad of [{ ...settings, threshold: 100 }, { ...settings, enabled: 'true' }, { ...settings, orders: { agy: [{ agent: 'missing' }] } }]) assert.equal((await h.api('/api/handover-settings', 'PUT', bad)).status, 400);
+    assert.deepEqual(h.store.hubSetting('handover.settings', null), { ...settings, resume: false });
+    assert.equal((await h.api('/api/handover-settings', 'PUT', { ...settings, resume: 'yes' })).status, 400);
+    for (const bad of [{ ...settings, threshold: 100 }, { ...settings, enabled: 'true' }, { ...settings, orders: { agy: [{ agent: 'missing' }] } }]) {
+      assert.equal((await h.api('/api/handover-settings', 'PUT', bad)).status, 400);
+    }
     assert.equal((await h.api(`/api/threads/${h.thread.id}/auto-handover`, 'PATCH', { enabled: 'false' })).status, 400);
     assert.equal((await h.api(`/api/threads/${h.thread.id}/auto-handover`, 'PATCH', { enabled: false })).status, 200);
     const result = await (await h.api(`/api/threads/${h.thread.id}/auto-handover`)).json();
@@ -80,128 +97,55 @@ test('settings API validates and persists machine config; thread overrides are s
   } finally { await h.close(); }
 });
 
-test('fresh near-quota -> agent summary -> countdown -> successor; queued work follows it', async () => {
+test('healthy near-quota turns are never interrupted; only plan_exhausted spawns a 0-token lightweight fork', async () => {
   const h = await setup();
   try {
-    h.config();
-    await h.manager.agentQuota('agy'); // The fresh turn must not use this 10% cached value.
+    h.config([{ agent: 'agy2', model: 'gemini-pro' }]);
     await h.manager.startTurn(h.thread.id, { text: 'quota-near' });
-    await h.manager.startTurn(h.thread.id, { text: 'queued followup', queue: true });
-    await wait(() => h.manager.autoHandover.view(h.thread.id).state === 'countdown');
-    const events = h.store.listEvents(h.thread.id, 0, -1);
-    assert.equal(events.filter(e => e.type === 'turn.started').length, 2);
-    assert.ok(events.find(e => e.type === 'turn.started' && e.data.handover));
     await h.done();
-    const next = h.manager.listThreads().find(t => t.handover?.sourceId === h.thread.id)!;
-    assert.ok(next); assert.equal(next.handover?.mode, 'continue'); await h.done(next.id);
-    assert.equal(next.agent, 'agy2'); assert.equal(next.model, 'gemini-pro');
-    const starts = h.store.listEvents(next.id, 0, -1).filter(e => e.type === 'turn.started');
-    assert.match(String(starts[0].data.text), /请写一份交接摘要/);
-    assert.equal(starts[1].data.displayText ?? starts[1].data.text, 'queued followup');
+    assert.equal(h.manager.listThreads().length, 1, 'healthy near-quota turn stays on current thread');
+    assert.equal(h.store.listEvents(h.thread.id, 0, -1).some(e => e.data.handover), false, 'no summary turn spent');
+
+    // Now actually hit plan_exhausted with a queued follow-up -> instant grouped lightweight fork!
+    await h.manager.startTurn(h.thread.id, { text: 'quota-exhausted' });
+    await h.manager.startTurn(h.thread.id, { text: 'queued followup', queue: true });
+    await h.done();
+
+    const fork = h.manager.listThreads().find(t => t.forkedFrom === h.thread.id)!;
+    assert.ok(fork, 'auto-continue created a grouped lightweight fork');
+    assert.equal(fork.agent, 'agy2');
+    assert.equal(fork.model, 'gemini-pro');
+    assert.equal(fork.forkGroup, h.thread.id);
+    assert.equal(fork.forkTag, '自动续跑');
+    assert.equal(h.manager.autoHandover.view(h.thread.id).state, 'forked');
+    assert.equal(h.manager.autoHandover.view(h.thread.id).forkedThreadId, fork.id);
+    await h.done(fork.id);
+
+    const starts = h.store.listEventsOfType(fork.id, 'turn.started');
+    assert.equal(starts.length, 2);
+    assert.match(String(starts[0].data.text), /<calli-fork-anchor>/);
+    assert.match(String(starts[0].data.text), /quota-near/);
+    assert.equal(String(starts[0].data.displayText ?? starts[0].data.text), 'quota-exhausted');
+    assert.equal(String(starts[1].data.displayText ?? starts[1].data.text), 'queued followup');
   } finally { await h.close(); }
 });
 
-test('same instance changes model in the same native conversation without a summary', async () => {
+test('exhausted fallback skips unavailable and near-quota targets and forks onto the first healthy target', async () => {
   const h = await setup();
   try {
-    h.config([{ agent: 'agy', model: 'claude-sonnet' }]);
-    await h.manager.startTurn(h.thread.id, { text: 'quota-near' }); await h.done();
-    assert.equal(h.manager.listThreads().length, 1);
-    assert.equal(h.manager.getThread(h.thread.id).model, 'claude-sonnet');
-    const session = h.manager.getThread(h.thread.id).agentSessionId;
-    assert.equal(h.store.listEvents(h.thread.id, 0, -1).filter(e => e.type === 'turn.started').length, 1);
-    assert.ok(h.store.listEvents(h.thread.id, 0, -1).find(e => e.type === 'handover.model'));
-    await h.manager.startTurn(h.thread.id, { text: 'continue' }); await h.done();
-    assert.equal(h.manager.getThread(h.thread.id).agentSessionId, session);
-    assert.match(h.store.listEvents(h.thread.id, 0, -1).filter(e => e.type === 'message.delta').map(e => e.data.text).join(''), /claude-sonnet/);
-  } finally { await h.close(); }
-});
-
-test('exhausted fallback skips unavailable and near-quota targets and forwards the failed prompt', async () => {
-  const h = await setup();
-  try {
-    h.manager.personal.putSettings({ directory: h.dir, agent: 'agy', model: 'gemini-pro' });
-    const todo = h.manager.personal.create({ text: 'Continue across quota exhaustion', owner: 'agent' }, h.thread.id);
-    h.manager.personal.writeNote(todo.id, { rev: todo.rev, text: 'Persistent continuation evidence' }, h.thread.id);
     writeFileSync(join(h.dir, 'agy2.json'), JSON.stringify({ 'Gemini Models': 95 }));
     h.config([{ agent: 'offline', model: 'gemini-pro' }, { agent: 'agy2', model: 'gemini-pro' }, { agent: 'agy3', model: 'gemini-pro' }]);
+    await h.manager.startTurn(h.thread.id, { text: '先完成前半段' }); await h.done();
     await h.manager.startTurn(h.thread.id, { text: 'quota-exhausted' }); await h.done();
-    assert.equal(h.store.listEvents(h.thread.id, 0, -1).filter(e => e.type === 'turn.started').length, 1);
-    const next = h.manager.listThreads().find(t => t.handover?.sourceId === h.thread.id)!;
-    assert.equal(h.store.todoThreadIds(todo.id)[0], next.id);
-    assert.equal(next.agent, 'agy3'); await h.done(next.id);
-    const start = h.store.listEvents(next.id, 0, -1).find(e => e.type === 'turn.started')!;
-    assert.match(String(start.data.text), /Persistent continuation evidence/);
-    assert.match(String(start.data.text), /hub 从记录整理/); assert.match(String(start.data.text), /继续未完成的这一轮\n\nquota-exhausted/);
-  } finally { await h.close(); }
-});
-
-test('cancel suppresses this quota episode, and summary failure uses the log fallback', async () => {
-  const h = await setup(true);
-  try {
-    h.config(); await h.manager.startTurn(h.thread.id, { text: 'quota-near' });
-    await wait(() => h.manager.autoHandover.view(h.thread.id).state === 'countdown');
-    await h.api(`/api/threads/${h.thread.id}/auto-handover`, 'DELETE'); await h.done();
-    assert.equal(h.manager.listThreads().length, 1);
-    await h.manager.startTurn(h.thread.id, { text: 'same episode' }); await h.done();
-    assert.equal(h.manager.listThreads().length, 1);
-    // Observed recovery rearms this model; a later near-quota episode can hand over.
-    writeFileSync(join(h.dir, 'agy.json'), JSON.stringify({ 'Gemini Models': 10 }));
-    await h.manager.startTurn(h.thread.id, { text: 'recovered' }); await h.done();
-    await h.manager.startTurn(h.thread.id, { text: 'quota-near' }); await h.done();
-    const next = h.manager.listThreads().find(t => t.handover?.sourceId === h.thread.id)!; assert.ok(next); await h.done(next.id);
-    assert.match(String(h.store.listEvents(next.id, 0, -1).find(e => e.type === 'turn.started')?.data.text), /hub 从记录整理/);
-  } finally { await h.close(); }
-});
-
-test('collaboration default, collaboration override, and conversation override are independent of global', async () => {
-  const h = await setup();
-  try {
-    await h.team.enable(h.thread.id);
-    const job = await h.team.command(h.thread.id, { op: 'spawn', name: 'worker', agent: 'agy2', model: 'gemini-pro', text: 'hello', requestId: 'spawn' }) as { to: string };
-    await h.done(job.to);
-    assert.equal(h.manager.autoHandover.view(job.to).enabled, true);
-    assert.equal(h.manager.autoHandover.view(h.thread.id).enabled, false);
-    assert.equal((await h.api(`/api/threads/${h.thread.id}/collaboration-handover`, 'PATCH', { enabled: false })).status, 200);
-    assert.equal(h.manager.autoHandover.view(job.to).enabled, false);
-    h.manager.autoHandover.setOverride(job.to, true);
-    assert.equal(h.manager.autoHandover.view(job.to).source, 'thread'); assert.equal(h.manager.autoHandover.view(job.to).enabled, true);
-    h.manager.autoHandover.setOverride(job.to, null);
-    assert.equal(h.manager.autoHandover.view(job.to).enabled, false);
-  } finally { await h.close(); }
-});
-
-test('member handover preserves its name and routes lead messages and results to its successor', async () => {
-  const h = await setup();
-  try {
-    h.manager.autoHandover.configure({ enabled: false, threshold: 90, orders: { agy: [{ agent: 'agy2', model: 'gemini-pro' }] } });
-    const root = await h.manager.createThread({ agent: 'agy3', cwd: h.dir, model: 'gemini-pro' });
-    await h.team.enable(root.id);
-    const job = await h.team.command(root.id, { op: 'spawn', name: 'worker', agent: 'agy', model: 'gemini-pro', text: 'quota-near', requestId: 'spawn' }) as { to: string };
-    const sourceId = job.to;
-    await wait(() => h.team.view(root.id)?.members[0].id !== sourceId);
-    const next = h.team.view(root.id)!.members[0]; assert.equal(next.name, 'worker'); assert.equal(next.thread?.agent, 'agy2'); await h.done(next.id);
-    await h.team.command(root.id, { op: 'send', target: 'worker', text: 'after handover', requestId: 'followup' });
-    await wait(() => h.store.listEvents(next.id, 0, -1).some(e => e.type === 'turn.started' && String(e.data.text).includes('after handover')));
-    await h.done(next.id);
-    assert.ok(h.team.view(root.id)!.messages.some(d => d.text.includes('成员 worker 已从 agy 交接给 agy2')));
-    assert.ok(h.team.view(root.id)!.messages.some(d => d.from === next.id && d.kind === 'result'));
-    assert.equal(h.team.view(root.id)!.members.length, 1);
-    assert.equal(h.manager.threadView(sourceId).coordination?.retired, true);
-    assert.equal(h.manager.threadView(next.id).coordination?.retired, undefined);
-    const detached = await h.api(`/api/threads/${sourceId}/handover-link`, 'DELETE');
-    assert.equal(detached.status, 200);
-    assert.deepEqual((await detached.json() as any).detached, [next.id]);
-    assert.equal(h.manager.threadView(sourceId).coordination, undefined, 'the old session leaves collaboration');
-    assert.equal(h.manager.threadView(next.id).coordination?.retired, undefined, 'the successor keeps the member identity');
-    assert.equal(h.team.view(root.id)!.members[0].id, next.id);
-    assert.equal(h.manager.autoHandover.view(sourceId).override, false);
-    assert.equal(h.manager.autoHandover.view(next.id).override, null);
-    await h.team.command(root.id, { op: 'send', target: 'worker', text: 'after split', requestId: 'after-split' });
-    await wait(() => h.store.listEvents(next.id, 0, -1).some(e => e.type === 'turn.started' && String(e.data.text).includes('after split')));
-    assert.ok(!h.store.listEvents(sourceId, 0, -1).some(e => e.type === 'turn.started' && String(e.data.text).includes('after split')));
-    await h.manager.startTurn(sourceId, { text: 'old session is independent' }); await h.done(sourceId);
-    assert.ok(h.store.listEvents(sourceId, 0, -1).some(e => e.type === 'turn.started' && e.data.text === 'old session is independent'));
+    assert.equal(h.store.listEventsOfType(h.thread.id, 'turn.started').length, 2, 'zero extra summary turns on source');
+    const fork = h.manager.listThreads().find(t => t.forkedFrom === h.thread.id)!;
+    assert.ok(fork);
+    assert.equal(fork.agent, 'agy3');
+    await h.done(fork.id);
+    const start = h.store.listEventsOfType(fork.id, 'turn.started')[0];
+    assert.match(String(start.data.text), /<calli-fork-anchor>/);
+    assert.match(String(start.data.text), /先完成前半段/);
+    assert.match(String(start.data.text), /quota-exhausted/);
   } finally { await h.close(); }
 });
 
@@ -212,21 +156,6 @@ test('only known plan-limit messages classify as exhaustion', () => {
   for (const msg of ['429 rate limit', 'disk quota exceeded', 'image generation quota exceeded', 'network timeout']) {
     assert.equal(agy.planExhausted(msg), false); assert.equal(trae.planExhausted(msg), false);
   }
-});
-
-test('exhausted same-instance model handover retries the failed turn before queued work', async () => {
-  const h = await setup();
-  try {
-    h.config([{ agent: 'agy', model: 'claude-sonnet' }]);
-    await h.manager.startTurn(h.thread.id, { text: 'quota-exhausted' });
-    await h.manager.startTurn(h.thread.id, { text: 'queued after exhausted', queue: true });
-    await h.done();
-    const events = h.store.listEvents(h.thread.id, 0, -1);
-    assert.equal(h.manager.getThread(h.thread.id).model, 'claude-sonnet');
-    assert.equal(h.manager.listThreads().length, 1);
-    assert.deepEqual(events.filter(e => e.type === 'turn.started').map(e => e.data.displayText ?? e.data.text), ['quota-exhausted', 'quota-exhausted', 'queued after exhausted']);
-    assert.equal(events.filter(e => e.type === 'turn.error').length, 1);
-  } finally { await h.close(); }
 });
 
 test('no successor stops queued work, and a previously exhausted source is not selected again', async () => {
@@ -243,6 +172,127 @@ test('no successor stops queued work, and a previously exhausted source is not s
   } finally { await h.close(); }
 });
 
+test('send now releases a queue paused after an exhausted-stopped or failed automatic attempt', async () => {
+  const h = await setup();
+  try {
+    h.config([]);
+    const id = h.thread.id;
+    await h.manager.startTurn(id, { text: 'quota-exhausted' });
+    const queued = await h.manager.startTurn(id, { text: 'continue', queue: true });
+    assert.ok('queued' in queued);
+    await h.done();
+    assert.equal(h.manager.autoHandover.view(id).state, 'stopped');
+    assert.equal(h.manager.autoHandover.view(id).reason, 'exhausted');
+    assert.deepEqual(h.manager.threadView(id).queued.map(m => m.text), ['continue']);
+
+    await h.manager.updateThread(id, { model: 'claude-sonnet' });
+    assert.equal((await h.api(`/api/threads/${id}/queue/${queued.id}/now`, 'POST')).status, 204);
+    await h.done();
+    assert.deepEqual(h.manager.threadView(id).queued, []);
+    assert.equal(h.manager.autoHandover.view(id).state, undefined);
+
+    const failedQueued = await h.manager.startTurn(id, { text: 'after-fail' });
+    assert.ok('turnId' in failedQueued);
+    await h.done();
+    (h.manager.autoHandover as any).notices.set(id, { state: 'failed', error: 'a turn is already running in this thread' });
+    h.manager.notifyHandover(id);
+    (h.manager as any).setQueue(id, [{ id: 'queued-after-fail', text: 'retry-me', displayText: 'retry-me', images: [], workMode: 'execute', fromUser: true }]);
+    assert.equal(h.manager.autoHandover.queuePaused(id), true);
+    assert.equal((await h.api(`/api/threads/${id}/queue/queued-after-fail/now`, 'POST')).status, 204);
+    await h.done();
+    assert.deepEqual(h.manager.threadView(id).queued, []);
+    assert.equal(h.manager.autoHandover.view(id).state, undefined);
+  } finally { await h.close(); }
+});
+
+test('the default order skips bridges and gateways, stays within product, and honors explicit orders', async () => {
+  const h = await setup();
+  try {
+    h.manager.autoHandover.configure({ enabled: true, threshold: 90, orders: {} });
+    for (const id of ['agy2', 'agy3']) writeFileSync(join(h.dir, id + '.json'), JSON.stringify({ 'Gemini Models': 95 }));
+    assert.deepEqual(await h.manager.autoHandover.targets(h.thread.id), []);
+    writeFileSync(join(h.dir, 'agy3.json'), JSON.stringify({ 'Gemini Models': 10 }));
+    assert.deepEqual((await h.manager.autoHandover.targets(h.thread.id)).map(t => t.agent), ['agy3']);
+    h.manager.autoHandover.configure({ enabled: true, threshold: 90, orders: { agy: [{ agent: 'bridge' }] } });
+    assert.deepEqual((await h.manager.autoHandover.targets(h.thread.id)).map(t => t.agent), ['bridge']);
+
+    // Cross-product explicit order works on exhaustion
+    const second = await h.manager.createThread({ agent: 'agy2', cwd: h.dir, model: 'gemini-pro' });
+    h.manager.autoHandover.configure({ enabled: true, threshold: 90, orders: { agy2: [{ agent: 'other' }] } });
+    await h.manager.startTurn(second.id, { text: 'quota-exhausted' }); await h.done(second.id);
+    const fork = h.manager.listThreads().find(t => t.forkedFrom === second.id);
+    assert.equal(fork?.agent, 'other');
+    await h.done(fork!.id);
+  } finally { await h.close(); }
+});
+
+test('stale self-reports are refreshed and unreadable quota does not disqualify a candidate', async () => {
+  const h = await setup();
+  try {
+    h.manager.autoHandover.configure({ enabled: true, threshold: 90, orders: {} });
+    writeFileSync(join(h.dir, 'agy2.json'), JSON.stringify({ 'Gemini Models': 95 }));
+    const observe = (agent: string, usedPercent: number) => (h.manager as unknown as { observeQuota(agent: string, quota: PlanQuota): void })
+      .observeQuota(agent, { checkedAt: new Date(Date.now() - 60_000).toISOString(), windows: [{ label: '7D', usedPercent }] });
+    observe('agy3', 50);
+    assert.deepEqual((await h.manager.autoHandover.targets(h.thread.id)).map(t => t.agent), ['agy3']);
+    h.adapters.get('agy3')!.fetchQuota = async () => { throw new Error('usage endpoint down'); };
+    assert.deepEqual((await h.manager.autoHandover.targets(h.thread.id)).map(t => t.agent), ['agy3']);
+    observe('agy3', 95);
+    assert.deepEqual(await h.manager.autoHandover.targets(h.thread.id), []);
+  } finally { await h.close(); }
+});
+
+test('collaboration default, collaboration override, and conversation override remain independent', async () => {
+  const h = await setup();
+  try {
+    await h.team.enable(h.thread.id);
+    const job = await h.team.command(h.thread.id, { op: 'spawn', name: 'worker', agent: 'agy2', model: 'gemini-pro', text: 'hello', requestId: 'spawn' }) as { to: string };
+    await h.done(job.to);
+    assert.equal(h.manager.autoHandover.view(job.to).enabled, true);
+    assert.equal(h.manager.autoHandover.view(h.thread.id).enabled, false);
+    assert.equal((await h.api(`/api/threads/${h.thread.id}/collaboration-handover`, 'PATCH', { enabled: false })).status, 200);
+    assert.equal(h.manager.autoHandover.view(job.to).enabled, false);
+    h.manager.autoHandover.setOverride(job.to, true);
+    assert.equal(h.manager.autoHandover.view(job.to).source, 'thread');
+    assert.equal(h.manager.autoHandover.view(job.to).enabled, true);
+    h.manager.autoHandover.setOverride(job.to, null);
+    assert.equal(h.manager.autoHandover.view(job.to).enabled, false);
+  } finally { await h.close(); }
+});
+
+test('a gateway adapter isolates failed model pools and auto-forks to a separately billed model', async () => {
+  const h = await setup();
+  try {
+    class GatewayAdapter extends AgyAdapter {
+      override models(): Promise<import('../src/adapters/types.js').ModelOption[]> {
+        return Promise.resolve([{ id: 'zcode/GLM-5.3', label: 'zcode/GLM-5.3' }, { id: 'deepseek/deepseek-flash', label: 'deepseek/deepseek-flash' }]);
+      }
+      separateModelPools(from: string, to: string): boolean {
+        const pool = (id: string) => (id.includes('/') ? id.slice(0, id.indexOf('/')) : '');
+        const a = pool(from), b = pool(to);
+        return Boolean(a && b && a !== b);
+      }
+    }
+    const gw = new GatewayAdapter([process.execPath, join(fixtures, 'fake-agy.mjs')], { FAKE_HANDOVER_QUOTA: join(h.dir, 'agy.json') });
+    h.adapters.set('agy', gw);
+    await h.manager.updateThread(h.thread.id, { model: 'zcode/GLM-5.3' });
+    h.config([{ agent: 'agy', model: 'deepseek/deepseek-flash' }]);
+    writeFileSync(join(h.dir, 'agy.json'), JSON.stringify({ 'Gemini Models': 95 }));
+    assert.deepEqual(await h.manager.autoHandover.targets(h.thread.id), [{ agent: 'agy', model: 'deepseek/deepseek-flash' }]);
+
+    await h.manager.startTurn(h.thread.id, { text: 'quota-exhausted' });
+    await h.done();
+    const fork = h.manager.listThreads().find(t => t.forkedFrom === h.thread.id)!;
+    assert.ok(fork);
+    assert.equal(fork.agent, 'agy');
+    assert.equal(fork.model, 'deepseek/deepseek-flash');
+    await h.done(fork.id);
+    const blocks = h.store.hubSetting<Array<{ agent: string; model?: string }>>('handover.blocks', []);
+    assert.ok(blocks.some(b => b.model === 'zcode/GLM-5.3'), 'the failed pool is what got blocked');
+    assert.ok(!blocks.some(b => b.model === undefined), 'the whole instance is not blocked');
+  } finally { await h.close(); }
+});
+
 test('TRAE fixture produces the real usage-limit message through its app-server', async () => {
   const adapter = new TraexAcpAdapter([process.execPath, join(fixtures, 'fake-acp.mjs')]);
   const session = await adapter.start({ cwd: tmpdir() });
@@ -253,109 +303,94 @@ test('TRAE fixture produces the real usage-limit message through its app-server'
   } finally { await session.close(); }
 });
 
-test('one exhausted instance can hand over separate member conversations without selecting it again', async () => {
+test('auto-fork migrates collaboration lead seat, workers, and grouped forks when lead hits plan exhaustion', async () => {
   const h = await setup();
   try {
-    h.config();
-    await h.manager.startTurn(h.thread.id, { text: 'quota-exhausted' }); await h.done();
-    const second = await h.manager.createThread({ agent: 'agy', model: 'gemini-pro', cwd: h.dir });
-    await h.manager.startTurn(second.id, { text: 'quota-exhausted' }); await h.done(second.id);
-    assert.equal(h.manager.listThreads().filter(t => t.handover).length, 2);
-  } finally { await h.close(); }
-});
-
-test('a lead handover preserves the collaboration root and its existing members', async () => {
-  const h = await setup();
-  try {
-    h.config(); await h.team.enable(h.thread.id);
-    const job = await h.team.command(h.thread.id, { op: 'spawn', name: 'worker', agent: 'agy3', model: 'gemini-pro', text: 'hello', requestId: 'spawn-root' }) as { to: string };
-    await h.done(job.to); await h.done();
-    await h.manager.startTurn(h.thread.id, { text: 'quota-near', queue: true });
-    await wait(() => h.manager.listThreads().some(t => t.handover?.sourceId === h.thread.id)); await h.done();
-    const next = h.manager.listThreads().find(t => t.handover?.sourceId === h.thread.id)!; await h.done(next.id);
-    assert.equal(h.team.view(job.to)?.rootId, next.id);
-    assert.equal(h.team.view(next.id)?.members[0].name, 'worker');
-    assert.equal(h.store.coordinationRecords().length, 1);
-  } finally { await h.close(); }
-});
-
-test('an unmapped pool retires the instance but cannot select another model on it', async () => {
-  const h = await setup();
-  try {
-    h.adapters.get('agy')!.fetchQuota = async () => ({ checkedAt: new Date().toISOString(), windows: [{ label: '7D', scope: 'unknown pool', usedPercent: 95 }, { label: '7D', scope: 'Claude', modelIds: ['claude-sonnet'], usedPercent: 10 }] });
-    h.config([{ agent: 'agy', model: 'claude-sonnet' }, { agent: 'agy2', model: 'gemini-pro' }]);
-    await h.manager.startTurn(h.thread.id, { text: 'finish this turn' }); await h.done();
-    const next = h.manager.listThreads().find(t => t.handover?.sourceId === h.thread.id);
-    assert.equal(next?.agent, 'agy2');
-  } finally { await h.close(); }
-});
-
-test('unknown and stale quota never trigger a proactive summary', async () => {
-  const h = await setup();
-  try {
-    h.config();
-    for (const q of [{ checkedAt: '2000-01-01', windows: [{ label: '7D', usedPercent: 99 }] }, { checkedAt: new Date().toISOString(), windows: [] }]) {
-      h.adapters.get('agy')!.fetchQuota = async () => q;
-      await h.manager.startTurn(h.thread.id, { text: 'complete with uncertain quota' }); await h.done();
-    }
-    assert.equal(h.manager.listThreads().length, 1);
-    assert.equal(h.store.listEvents(h.thread.id, 0, -1).some(e => e.data.handover), false);
-  } finally { await h.close(); }
-});
-
-test('quota checks do not interrupt a running turn awaiting approval', async () => {
-  const h = await setup();
-  let release!: () => void;
-  try {
-    h.config();
-    const adapter = h.adapters.get('agy')!;
-    adapter.start = async () => ({ agentSessionId: 'approval-session', async prompt(_input, hooks) {
-      await hooks.requestApproval({ title: 'Approve action', options: [{ optionId: 'allow', name: 'Allow', kind: 'allow_once' }], toolCall: {} });
-      return { stopReason: 'cancelled' };
-    }, async cancel() { release?.(); }, async close() {} });
-    adapter.fetchQuota = async () => ({ checkedAt: new Date().toISOString(), windows: [{ label: '7D', usedPercent: 95 }] });
-    await h.manager.startTurn(h.thread.id, { text: 'approval needed' });
-    await wait(() => h.manager.threadView(h.thread.id).waiting);
-    await new Promise(r => setTimeout(r, 150));
-    assert.equal(h.manager.listThreads().length, 1);
-    assert.equal(h.store.listEvents(h.thread.id, 0, -1).filter(e => e.type === 'turn.started').length, 1);
-    await h.manager.cancelTurn(h.thread.id); await h.done();
-    assert.equal(h.manager.listThreads().length, 1);
-  } finally { await h.close(); }
-});
-
-test('automatic selection does not broaden an approval-required conversation', async () => {
-  const h = await setup();
-  try {
-    h.config();
-    h.store.updateThread(h.thread.id, { permissionMode: 'ask' });
-    assert.deepEqual(await h.manager.autoHandover.targets(h.thread.id), []);
-  } finally { await h.close(); }
-});
-
-test('takeover: an exhausted lead hands its place, failed ask and note to the chosen agent', async () => {
-  const h = await setup();
-  try {
+    h.config([{ agent: 'agy2', model: 'gemini-pro' }]);
     await h.team.enable(h.thread.id);
-    const job = await h.team.command(h.thread.id, { op: 'spawn', name: 'worker', agent: 'agy3', model: 'gemini-pro', text: 'hello', requestId: 'spawn-take' }) as { to: string };
+    const job = await h.team.command(h.thread.id, { op: 'spawn', name: 'worker', agent: 'agy3', model: 'gemini-pro', text: 'hello', requestId: 'spawn-lead' }) as { to: string };
     await h.done(job.to); await h.done();
-    await h.manager.startTurn(h.thread.id, { text: 'quota-exhausted' }); await h.done();
-    assert.equal(h.manager.listThreads().filter(t => t.handover).length, 0, 'automatic handover is off');
-    for (const bad of [{}, { agent: 'missing' }, { agent: 'agy2', note: 7 }]) assert.equal((await h.api(`/api/threads/${h.thread.id}/takeover`, 'POST', bad)).status, 400);
-    const res = await h.api(`/api/threads/${h.thread.id}/takeover`, 'POST', { agent: 'agy2', note: '先挑三道更难的题' });
-    assert.equal(res.status, 201);
-    const next = await res.json() as { id: string; agent: string; handover: { mode: string; sourceId: string } };
-    assert.equal(next.agent, 'agy2'); assert.equal(next.handover.mode, 'continue'); assert.equal(next.handover.sourceId, h.thread.id);
-    await h.done(next.id);
-    assert.equal(h.team.view(job.to)?.rootId, next.id);
-    assert.equal(h.team.view(next.id)?.members[0].name, 'worker');
-    const text = String(h.store.listEvents(next.id, 0, -1).find(e => e.type === 'turn.started')!.data.text);
-    assert.match(text, new RegExp(`calli history ${h.thread.id}`));
-    assert.match(text, /你现在是本次协作的主控/);
-    assert.match(text, /## 继续未完成的这一轮\n\nquota-exhausted/);
-    assert.match(text, /## 用户补充\n\n先挑三道更难的题/);
-    // The brief leaves the full coordinates and the long synthesized summary to `calli`.
-    assert.doesNotMatch(text, /Session 文件地址|# 交接摘要/);
-    assert.ok(text.length < 1500, `brief handover is ${text.length} chars`);
+    const sub = await h.manager.forkThread(h.thread.id, { grouped: true, lightweight: true, forkTag: '子任务' });
+    assert.equal(sub.forkGroup, h.thread.id);
+
+    await h.manager.startTurn(h.thread.id, { text: 'quota-exhausted' });
+    await h.done();
+    const fork = h.manager.listThreads().find(t => t.forkedFrom === h.thread.id && t.id !== sub.id)!;
+    assert.ok(fork, 'lead auto-forked onto agy2');
+    assert.equal(fork.agent, 'agy2');
+    assert.equal(fork.forkGroup, null, 'collaboration lead takeover is not folded as a sub-fork');
+    await h.done(fork.id);
+
+    assert.equal(h.team.metadata(h.thread.id)?.retired, true, 'old lead retires its seat');
+    assert.equal(h.team.metadata(fork.id)?.rootId, fork.id, 'new fork leads the collaboration');
+    assert.equal(h.team.view(job.to)?.rootId, fork.id, 'existing worker now reports to the new lead');
+    assert.equal(h.manager.getThread(sub.id).forkGroup, fork.id, 'grouped sub-forks reparent under the new lead');
+  } finally { await h.close(); }
+});
+
+test('auto-fork migrates collaboration member seat and delivers result back to lead when member hits plan exhaustion', async () => {
+  const h = await setup();
+  try {
+    h.manager.autoHandover.configure({ enabled: true, threshold: 90, orders: { agy2: [{ agent: 'agy3', model: 'gemini-pro' }] } });
+    await h.team.enable(h.thread.id);
+    const job = await h.team.command(h.thread.id, { op: 'spawn', name: 'worker', agent: 'agy2', model: 'gemini-pro', text: 'quota-exhausted', requestId: 'spawn-member' }) as { to: string };
+    const originalMemberId = job.to;
+    await wait(() => h.manager.listThreads().some(t => t.forkedFrom === originalMemberId));
+    const replacement = h.manager.listThreads().find(t => t.forkedFrom === originalMemberId)!;
+    assert.equal(replacement.agent, 'agy3');
+    assert.equal(replacement.forkGroup, null, 'collaboration member takeover stays in the member roster');
+    await h.done(replacement.id);
+    await h.done(h.thread.id);
+
+    assert.equal(h.team.metadata(originalMemberId)?.retired, true, 'exhausted member retires');
+    assert.equal(h.team.metadata(replacement.id)?.rootId, h.thread.id, 'replacement joins the lead collaboration');
+    const view = h.team.view(h.thread.id)!;
+    assert.ok(view.members.some(m => m.id === replacement.id && m.name === 'worker'), 'member seat transferred to replacement');
+    assert.ok(view.messages.some(m => m.kind === 'result' && m.from === replacement.id && m.to === h.thread.id), 'replacement delivered result back to lead');
+  } finally { await h.close(); }
+});
+
+test('disabling auto-continue while target lookup is in flight parks the source without creating a fork or losing queued work', async () => {
+  const h = await setup();
+  try {
+    h.config([{ agent: 'agy2', model: 'gemini-pro' }]);
+    const origTargets = h.manager.autoHandover.targets.bind(h.manager.autoHandover);
+    let enteredResolve!: () => void;
+    let releaseResolve!: () => void;
+    const entered = new Promise<void>(r => { enteredResolve = r; });
+    const release = new Promise<void>(r => { releaseResolve = r; });
+    h.manager.autoHandover.targets = async (id: string) => {
+      enteredResolve();
+      await release;
+      return origTargets(id);
+    };
+
+    const submit = await h.api(`/api/threads/${h.thread.id}/turns`, 'POST', { text: 'quota-exhausted' });
+    assert.equal(submit.status, 202);
+    const queued = await h.api(`/api/threads/${h.thread.id}/turns`, 'POST', { text: 'queued after disable', queue: true });
+    assert.equal(queued.status, 202);
+
+    await entered;
+    const disableRes = await h.api(`/api/threads/${h.thread.id}/auto-handover`, 'PATCH', { enabled: false });
+    assert.equal(disableRes.status, 200);
+    assert.equal((await disableRes.json() as { enabled: boolean }).enabled, false);
+    assert.equal((h.store.hubSetting<Record<string, boolean>>('handover.threads', {}))[h.thread.id], false);
+
+    releaseResolve();
+    await h.done();
+
+    assert.equal(h.manager.listThreads().length, 1, 'no fallback fork thread is created after disable');
+    assert.equal(h.store.listEventsOfType(h.thread.id, 'turn.started').length, 1, 'no extra turn started on source');
+    const sourceView = await (await h.api(`/api/threads/${h.thread.id}`)).json() as {
+      status: string;
+      queued: Array<{ text: string }>;
+      autoHandover: { enabled: boolean; source: string; state?: string; forkedThreadId?: string };
+    };
+    assert.equal(sourceView.status, 'error');
+    assert.equal(sourceView.autoHandover.enabled, false);
+    assert.equal(sourceView.autoHandover.source, 'thread');
+    assert.equal(sourceView.autoHandover.state, undefined);
+    assert.equal(sourceView.autoHandover.forkedThreadId, undefined);
+    assert.deepEqual(sourceView.queued.map(q => q.text), ['queued after disable']);
   } finally { await h.close(); }
 });

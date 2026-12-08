@@ -8,9 +8,11 @@ import { sniffImageType } from './attachments.js';
 import { turnAnswer } from './coordination.js';
 import { HttpError } from './errors.js';
 import type { StoredEvent } from './events.js';
+import type { HostRegistry } from './hosts.js';
 import { turnOutcome } from './lifecycle.js';
 import type { PersonalBrowser } from './personal-browser.js';
-import type { Store } from './store.js';
+import { signalArchiveKey } from './personal.js';
+import type { SignalRecord, Store } from './store.js';
 import type { ThreadManager } from './threads.js';
 import type { ToolArtifact, ToolJob } from './tool-jobs.js';
 
@@ -39,11 +41,12 @@ export class BorrowingService {
   private readonly credentials = new Map<string, string>();
   private readonly byThread = new Map<string, string>();
   private readonly launches = new Set<Promise<void>>();
-  private readonly introduced = new Set<string>();
   private readonly unsubscribe: () => void;
   private stopped = false;
   /** The person's own browser, which agents drive directly with agent-browser. */
   browser?: PersonalBrowser;
+  /** Registered remote machines reachable over the hub's relay. */
+  hosts?: HostRegistry;
 
   constructor(
     private readonly store: Store,
@@ -64,6 +67,11 @@ export class BorrowingService {
     this.unsubscribe = manager.subscribe(e => this.onEvent(e));
   }
 
+  /** Whether the thread runs a borrowed task for another thread. */
+  owns(threadId: string): boolean { return this.byThread.has(threadId); }
+
+  forgetEnvironment(threadId: string): void { this.credentials.delete(threadId); }
+
   environment(threadId: string): Record<string, string> | undefined {
     // A provider task must not recursively borrow another provider.
     if (this.byThread.has(threadId)) return undefined;
@@ -77,13 +85,6 @@ export class BorrowingService {
     const id = this.byThread.get(threadId);
     const job = id ? this.store.toolJobs.get(id) : undefined;
     return job ? this.tool(job.tool).spec.name : undefined;
-  }
-
-  /** A single discovery hint per caller after startup; schemas and the Skill stay out of context. */
-  instructions(threadId: string, text: string): string {
-    if (this.byThread.has(threadId) || this.introduced.has(threadId)
-      || (!this.browser && ![...this.adapters.values()].some(a => a.borrowedTools?.length))) return text;
-    return `${text}\n\n<calli-tools>可按需借用其他 Agent 的能力：calli tools search 关键词。用 calli tools skill 读取使用说明。</calli-tools>`;
   }
 
   caller(key: string): string {
@@ -133,6 +134,31 @@ export class BorrowingService {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new HttpError(400, 'command must be an object');
     const input = raw as Record<string, unknown>;
     switch (input.op) {
+      case 'preview.note': return this.manager.previewNotes.read(owner, input.id, true);
+      case 'references.read': return this.manager.references.read(owner, input);
+      case 'history':
+      case 'handover':
+      case 'related':
+      case 'related.answer':
+      case 'related.say':
+      case 'related.spawn':
+      case 'related.takeover':
+      case 'related.stop':
+      case 'related.watch':
+      case 'related.finish': return this.manager.references.command(owner, input);
+      case 'signals.show': {
+        if (owner === 'operator') throw new HttpError(403, 'signals require thread-scoped credentials');
+        return this.scopedSignal(owner, signalArchiveKey(input.key));
+      }
+      case 'signals.material': {
+        if (owner === 'operator') throw new HttpError(403, 'signals require thread-scoped credentials');
+        const key = signalArchiveKey(input.key);
+        this.scopedSignal(owner, key);
+        const read = await this.manager.lark.readMaterial(key);
+        // A matter can be unlinked or the caller deleted while the bounded read is in flight.
+        this.scopedSignal(owner, key);
+        return { key, ...read };
+      }
       case 'quiet':
         if (owner === 'operator') throw new HttpError(403, 'quiet requires thread-scoped credentials');
         return this.manager.quiet(owner);
@@ -160,6 +186,27 @@ export class BorrowingService {
         return { cdp: `http://127.0.0.1:${port}`, port, agentBrowser: status.agentBrowser };
       }
       case 'browser.open': return this.requireBrowser().open(input.url);
+      case 'remote.hosts':
+        return (this.hosts?.list() ?? []).map(h => ({ id: h.id, label: h.label, status: h.status }));
+      case 'remote.exec': {
+        if (!this.hosts) throw new HttpError(503, 'remote machines are not configured on this hub');
+        const machine = typeof input.machine === 'string' ? input.machine.trim() : '';
+        if (!machine || !this.hosts.list().some(h => h.id === machine)) {
+          throw new HttpError(404, `unknown machine; available: ${JSON.stringify(this.hosts.list().map(h => h.id))}`);
+        }
+        if (typeof input.command !== 'string' || !input.command.trim()) throw new HttpError(400, 'command is required');
+        if (input.input !== undefined && typeof input.input !== 'string') throw new HttpError(400, 'input must be a string');
+        let timeoutMs = 60_000;
+        if (input.timeoutMs !== undefined) {
+          const rawTimeout = Number(input.timeoutMs);
+          if (!Number.isFinite(rawTimeout) || rawTimeout < 1_000 || rawTimeout > 300_000) {
+            throw new HttpError(400, 'timeoutMs must be between 1000 and 300000');
+          }
+          timeoutMs = Math.round(rawTimeout);
+        }
+        const result = await this.hosts.exec(machine, input.command, { input: input.input, timeoutMs });
+        return { machine, code: result.code, stdout: result.stdout.toString('base64'), stderr: result.stderr };
+      }
       case 'jobs.get': return this.view(this.owned(owner, input.id));
       case 'jobs.cancel': {
         const job = this.owned(owner, input.id);
@@ -171,6 +218,19 @@ export class BorrowingService {
       }
       default: throw new HttpError(400, 'unknown tools command');
     }
+  }
+
+  /** Tools credentials grant one delivered/associated record, never private-archive access. */
+  private scopedSignal(owner: string, key: string): SignalRecord {
+    if (owner === 'operator') throw new HttpError(403, 'signals require thread-scoped credentials');
+    const record = this.store.getSignal(key);
+    if (!this.store.getThread(owner) || !record || record.disposition.outcome === 'filtered') throw new HttpError(404, 'signal not found');
+    const disposition = record.disposition;
+    const delivered = disposition.deliveries?.some(delivery => delivery.threadId === owner)
+      || (disposition.outcome === 'delivered' && (disposition.threadId === owner || disposition.threadIds?.includes(owner)));
+    const associated = disposition.matterIds?.some(id => this.store.getTodo(id) && this.store.todoThreadIds(id).includes(owner));
+    if (!delivered && !associated) throw new HttpError(404, 'signal not found');
+    return this.manager.lark.signal(key);
   }
 
   private owned(owner: string, id: unknown): ToolJob {
@@ -234,7 +294,6 @@ export class BorrowingService {
   }
 
   private onEvent(event: StoredEvent): void {
-    if (event.type === 'turn.started' && typeof event.data.text === 'string' && /<(?:calli|limi)-tools>/.test(event.data.text)) this.introduced.add(event.threadId);
     const id = this.byThread.get(event.threadId);
     const job = id ? this.store.toolJobs.get(id) : undefined;
     if (!job || !active(job) || event.data.imported || event.data.fromTerminal) return;
@@ -264,7 +323,9 @@ export class BorrowingService {
       const artifacts: ToolArtifact[] = [];
       for (const path of collected.images ?? []) {
         try {
-          const { real } = this.manager.resolveInThread(job.threadId!, path, new HttpError(404, 'artifact outside task workspace'));
+          // Task scope: a borrowed tool's artifact counts only from the task's own folders, not
+          // from the file browser's wider choice of where a person may read.
+          const { real } = this.manager.resolveInThread(job.threadId!, path, new HttpError(404, 'artifact outside task workspace'), 'task');
           const image = this.manager.getThreadImage(job.threadId!, real);
           if (image.mimeType === 'image/svg+xml') continue;
           const bytes = readFileSync(image.path);

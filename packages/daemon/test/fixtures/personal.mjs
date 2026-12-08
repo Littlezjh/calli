@@ -1,14 +1,191 @@
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, mkdirSync, writeFileSync, unlinkSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
+let router = false;
 /** A portable coding agent needs only shell execution, its scoped env and the prompt. */
 export function personalFixture(text) {
-  const command = text.split('\n')[0];
+  const context = text.match(/^<calli-context>\n([\s\S]*?)\n<\/calli-context>\n\n/);
+  const command = text.slice(context?.[0].length ?? 0).split('\n')[0];
+  if (text.includes('<calli-personal-router>')) router = true;
+  if (command.startsWith('fixture-progress ')) return `已处理。\n${command.slice('fixture-progress '.length)}`;
+  if (command.startsWith('dispatch-worker-')) {
+    if (!text.includes('不推远端、不给别人发消息、不删除、不付款')) throw new Error('missing dispatch boundary');
+    if (command === 'dispatch-worker-review') return '结果已整理，等你检查。\n[进度] 待验收：请检查测试结果';
+    if (command === 'dispatch-worker-answer') return '请选择 A 还是 B？\n[进度] 需要你：请选择 A 还是 B？';
+    return '已查清第一部分，下一轮继续。\n[进度] 进行中：继续核对';
+  }
+  if (router && command === 'router-fixture-fail' && existsSync('.calli/router-retry-ready')) return JSON.stringify({ intro: text.includes('<calli-personal-router>'), profile: text.includes('<calli-personal-profile>') });
+  if (router && ['router-fixture-slow', 'router-fixture-fail'].includes(command)) return null;
+  if (command === '由 Calli 发起的推进分流。') {
+    if (text.includes('advance-invalid')) return 'not JSON';
+    if (text.includes('advance-done')) return JSON.stringify({ phase: 'done', line: '测试和实现已做好' });
+    if (text.includes('advance-user')) return JSON.stringify({ phase: 'blocked', on: 'user', line: '等你选方案', question: { text: '请选择 A 还是 B？', options: ['A', 'B'] } });
+    if (text.includes('advance-external')) return JSON.stringify({ phase: 'blocked', on: 'external', line: '等 CI', wait: { what: 'CI 结束', then: '检查结果', checkMinutes: 10 } });
+    return JSON.stringify({ phase: 'unsure', line: '' });
+  }
+  if (command === '由 Calli 发起的事前核对。') {
+    // Cites the session titled "precheck-evidence" when the matter asks for a done or doing verdict.
+    const data = JSON.parse(text.slice(text.lastIndexOf('\n{') + 1));
+    const evidence = data.sessions.find(session => session.title === 'precheck-evidence');
+    if (data.matter.includes('precheck-bogus')) return JSON.stringify({ state: 'done', evidence: '编造的证据', source: 'session:missing' });
+    for (const state of ['done', 'doing']) if (data.matter.includes(`precheck-${state}`) && evidence) return JSON.stringify({ state, evidence: `会话 ${evidence.title} 已处理`, source: `session:${evidence.id}` });
+    return JSON.stringify({ state: 'todo', evidence: '' });
+  }
+  if (command === '由 Calli 发起的深度主动调查。') {
+    const mode = process.env.FAKE_INVESTIGATE_MODE;
+    if (mode === 'invalid') return '无法按 JSON 输出';
+    if (mode === 'quiet') return JSON.stringify({ worthy: false, matterId: '', headline: '已核实完成', attribution: '外部表格与群消息均已更新，无需打扰。' });
+    const payloadStart = text.lastIndexOf('\n{');
+    const payload = payloadStart >= 0 ? JSON.parse(text.slice(payloadStart + 1).split('\n')[0]) : {};
+    const matterId = payload.matterId || payload.targets?.[0]?.id || '';
+    const artifactsDir = payload.artifactsDir;
+    let artifactPath;
+    if (artifactsDir && !artifactsDir.startsWith('/') && !artifactsDir.includes('..')) {
+      mkdirSync(artifactsDir, { recursive: true });
+      writeFileSync(join(artifactsDir, 'draft-reply.md'), '# 建议回复草稿\n\n已确认负责范围，计划本周五前完成迁移。\n');
+      artifactPath = `${artifactsDir}/draft-reply.md`;
+    }
+    const firstUrl = payload.signals?.[0]?.links?.[0] || payload.targets?.[0]?.source?.url || 'https://example.invalid/sheet/migration';
+    return '```json\n' + JSON.stringify({
+      worthy: true,
+      matterId,
+      headline: 'ModelHub 迁移表三列仍空，需拍板路线',
+      attribution: '核查了全量表与迁移群最新消息：你名下三列仍为空，且群里刚提出两个替代方案，截止 11/30。',
+      evidence: [
+        { label: '迁移全量表', fact: '你作为 PoC 的行中迁移意向、原因和工单链接均为空', url: firstUrl },
+        { label: '迁移沟通群', fact: '群内出现迁方舟与切 ds4.1 两个未读选项' },
+      ],
+      gaps: ['未接入邮件正文，财务 BP 附件详情未核对'],
+      canDo: {
+        user: ['拍板迁方舟还是申请延期切 ds4.1'],
+        agent: ['按你的决定起草群回复并派 coding agent 查调用代码'],
+      },
+      options: [
+        {
+          id: 'opt-1',
+          label: '按原计划迁方舟',
+          action: '填报迁移意向并让 coding agent 定位直连 ModelHub 的调用点',
+          tradeoff: '需在 11/30 前完成上线验证',
+          dispatch: { task: '定位仓库中直连 ModelHub 的调用代码并给出切方舟 EP 的改动方案' },
+        },
+        {
+          id: 'opt-2',
+          label: '申请延期切 ds4.1',
+          action: '先起草延期申请与一周灰度实验说明',
+          tradeoff: '需要一周观察期且期间不能拉闸',
+        },
+      ],
+      recommendedId: 'opt-1',
+      recommendReason: '距离 11/30 仅剩几天，原计划迁方舟风险最低且无需审批延期。',
+      prepared: {
+        label: '已起草群回复文案',
+        ...(artifactPath ? { artifactPath } : {}),
+        preview: '收到，这条线先按原计划迁方舟，今天先核对调用点并补全表格。',
+      },
+    }) + '\n```';
+  }
+  const proactive = ['由 Calli 发起的提前准备。', '由 Calli 发起的沙盒动手。'].includes(command);
+  const explore = command === '由 Calli 发起的一键配置探索。';
   const clarification = process.env.FAKE_PERSONAL_DELEGATE_CLARIFY === '1' && command.startsWith('这是一件新交给你的事，不是交接');
   const review = process.env.FAKE_PERSONAL_REVIEW && (command === '由 Calli 发起的私人事项盘点。' || command.startsWith('开始 '));
-  if (!review && !clarification && !['personal-ui', 'personal-start', 'personal-notify', 'personal-quiet', 'personal-wish', '由 Calli 发起的事项跟进。', '由 Calli 发起的近期总结。', '# 交接信息'].includes(command)) return null;
-  if (command === '# 交接信息' && !text.includes('## 关联事项与接续说明')) return null;
+  const forkContinue = command === '接着上面的事情继续做' && text.includes('<calli-todo>');
+  if (!router && !review && !clarification && !proactive && !explore && !forkContinue && !['personal-ui', 'personal-start', 'personal-notify', 'personal-quiet', 'personal-wish', '由 Calli 发起的事项跟进。', '由 Calli 发起的近期总结。', '# 交接信息', '# 接手'].includes(command)) return null;
+  // A handover first turn, in the old coordinate format or the clean brief, carrying open todos.
+  if ((command === '# 交接信息' || command === '# 接手') && !text.includes('## 关联事项与接续说明')) return null;
+  if (explore) {
+    // The onboarding explore's one judgement. 'hold' never settles, so a cancellation can be observed.
+    const mode = process.env.FAKE_PI_EXPLORE_MODE;
+    if (mode === 'hold') return '__hold__';
+    if (mode === 'error') return '__explore_error__';
+    if (mode === 'invalid') return '抱歉，我没能按格式回答。';
+    return process.env.FAKE_PI_EXPLORE_REPLY ?? JSON.stringify({ peopleRoles: [], why: {}, profileDraft: '' });
+  }
   const cli = (args, input = '') => JSON.parse(execFileSync(process.execPath, [join(process.env.CALLI_BIN_DIR, 'calli'), ...args], { input, encoding: 'utf8' }));
+  if (proactive) {
+    const id = text.match(/^ID：(.+)$/m)?.[1];
+    if (!id) throw new Error('missing proactive matter id');
+    if (process.env.FAKE_PROACTIVE_MODE === 'error') throw new Error('fixture proactive failed');
+    if (process.env.FAKE_PROACTIVE_MODE === 'quiet') return '没有值得准备的材料。';
+    if (command === '由 Calli 发起的提前准备。') {
+      for (const instruction of ['只写材料目录下的文件', '不发消息', '不改外部仓库', '已备好', '不要自行 git 提交']) {
+        if (!text.includes(instruction)) throw new Error(`missing preparation instruction: ${instruction}`);
+      }
+      const dir = text.match(/^材料目录：(.+)$/m)?.[1];
+      if (!dir || dir.startsWith('/') || dir.includes('..')) throw new Error('invalid artifact path');
+      mkdirSync(dir, { recursive: true });
+      const plan = text.includes('本轮是笼统事项拆解');
+      writeFileSync(join(dir, plan ? 'plan.md' : 'outline.md'), plan ? '# 拆解与第一步方案\n\n1. 读取现状\n2. 确认方案\n3. 实现验证\n' : '# 会前提纲\n\n先核对目标，再列决策。\n');
+      const todo = cli(['todo', 'show', id]);
+      cli(['todo', 'update', id, '--rev', String(todo.rev), '--note-file', '-'], `${todo.note.text}\n${plan ? '已备好 拆解与第一步方案' : '已备好会前提纲。'}`);
+      return plan ? '已备好 拆解与第一步方案。' : '已备好会前提纲，列出目标和待决策问题。';
+    }
+    for (const instruction of [`Calli-Proactive: ${id}`, '跑该仓库测试', '不动主工作区', '不推送远端']) {
+      if (!text.includes(instruction)) throw new Error(`missing sandbox instruction: ${instruction}`);
+    }
+    writeFileSync('proactive-fixture.txt', 'sandbox change\n');
+    const git = args => execFileSync('git', args, { encoding: 'utf8' });
+    git(['add', '--', 'proactive-fixture.txt']);
+    git(['-c', 'user.name=Calli', '-c', 'user.email=calli@localhost', '-c', 'commit.gpgsign=false', 'commit', '-qm', `Prepare fixture\n\nCalli-Proactive: ${id}`]);
+    return '## 改动摘要\n补好沙盒示例。\n## 测试结果\nfixture check: passed';
+  }
+  if (router) {
+    if (command.startsWith('router-fixture-markdown ')) return JSON.parse(command.slice('router-fixture-markdown '.length));
+    if (process.env.FAKE_PERSONAL_BOARD_LINKS === '1' && text.includes('#/thread/')) return [...text.matchAll(/\[[^\]]+\]\(#\/thread\/[^)]+\)/g)].map(match => match[0]).join('\n');
+    if (command === '<calli-worker-report>') { const report = JSON.parse(text.split('\n').find(line => line.startsWith('{"matterId"'))); if (report.stage !== 'progress' && !report.notified && !report.pushed) cli(['notify', '--text-file', '-'], `「${report.title}」要你看一下`); return `「${report.title}」要你看一下`; }
+    if (command === 'router-fixture-context') return JSON.stringify({ context: context?.[1] ?? null });
+    if (command.startsWith('router-fixture-plan')) return JSON.stringify(cli(['plan', '--range', command.split(' ')[1] || 'day']));
+    if (command.startsWith('router-fixture-say ')) {
+      const input = JSON.parse(command.slice('router-fixture-say '.length));
+      return JSON.stringify(cli(['threads', 'say', input.id, '--text-file', '-'], input.text));
+    }
+    if (command.startsWith('router-fixture-dispatch ')) {
+      const input = JSON.parse(command.slice('router-fixture-dispatch '.length));
+      const flags = ['dispatch', '--agent', input.agent, '--cwd', input.cwd, '--task-file', '-'];
+      for (const key of ['matter', 'title', 'model']) if (input[key]) flags.push(`--${key}`, input[key]);
+      if (input.now) flags.push('--now');
+      return JSON.stringify(cli(flags, input.task));
+    }
+    if (command === 'router-fixture-inspect') return JSON.stringify({ intro: text.includes('<calli-personal-router>'), profile: text.includes('<calli-personal-profile>') });
+    if (command === '把早报改到八点半') {
+      if (!text.includes('只有人在当前对话里开口要求，才能改')) throw new Error('missing settings permission rule');
+      if (!text.includes('不主动建议改设置')) throw new Error('missing settings restraint rule');
+      const reply = cli(['settings', 'set', 'brief.morning', '08:30']);
+      if (reply.changed !== 'brief.morning') throw new Error('unexpected settings reply');
+      return `已把早报改到 ${reply.settings.morning}。`;
+    }
+    if (command === '看看现在关注了谁') {
+      const list = cli(['settings']);
+      return `当前关注：${list.lark.people.map(person => person.name).join('、') || '无'}。`;
+    }
+    if (command === '<calli-lark-signals>') {
+      const signals = text.split('\n').filter(line => line.startsWith('{"summary":')).map(line => JSON.parse(line));
+      // Let fake-pi's normal failure protocol run until the retry fixture is released.
+      if (signals.some(signal => signal.source.ref === 'router-fixture-fail') && !existsSync('.calli/router-retry-ready')) return null;
+      let count = 0;
+      for (const signal of signals) {
+        if (cli(['todo']).some(todo => todo.source?.ref === signal.source.ref)) continue;
+        mkdirSync('.calli', { recursive: true });
+        const file = join('.calli', 'fixture-source.json');
+        writeFileSync(file, JSON.stringify(signal.source));
+        try {
+          const roleReason = signal.senderRole === 'boss' ? '老板提的' : signal.senderRole === 'pm' ? 'PM 提的' : null;
+          const importance = roleReason || signal.source.type === 'lark-task' ? 'high' : 'normal';
+          const todo = cli(['todo', 'add', '--owner', 'me', '--lane', 'you', '--importance', importance, '--source-file', file,
+            ...(signal.dueAt ? ['--due', signal.dueAt] : []), ...(signal.urgentUntil ? ['--urgent-until', signal.urgentUntil] : []), '--text-file', '-'], signal.summary);
+          cli(['todo', 'update', todo.id, '--rev', String(todo.rev), '--note-file', '-'], `## 下一步\n请确认是否跟踪。\n## 轻重理由\n${roleReason ?? signal.reason ?? '分给你的任务，需要你确认。'}`);
+          count++;
+        } finally { unlinkSync(file); }
+      }
+      return `发现 ${count} 件与你有关的事，已放进新发现，等你决定。`;
+    }
+    if (command === 'router-fixture-long') return '鱼'.repeat(350);
+    if (command.startsWith('记一件事：')) {
+      const name = command.slice('记一件事：'.length).trim();
+      cli(['todo', 'add', '--owner', 'me', '--lane', 'you', '--text-file', '-'], name);
+      return `已记下「${name}」，在新发现里点「跟踪」就能放上桌面。`;
+    }
+    return `收到「${command}」。要开始时告诉我，我再交给 agent。`;
+  }
   if (review) {
     if (command.startsWith('开始 ')) return JSON.stringify(cli(['todo', 'delegate', command.slice('开始 '.length)]));
     if (process.env.FAKE_PERSONAL_REVIEW === 'quiet') { cli(['quiet']); return 'Nothing needs attention.'; }

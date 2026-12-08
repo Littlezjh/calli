@@ -1,29 +1,38 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { attachedReferences, recoverNoteReferences, replaceAutomaticReference, sameReferencedMessage, referencePreview, mergeReferences, withReferences, type ContextReference, type ReferenceAction } from '../context-references';
+import { parseReferenceDraft } from '../reference-drafts';
+import { ReferenceChips, ReferencePicker, type ReferenceSource } from './ContextReferences';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type CSSProperties, type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react';
 import { flushSync } from 'react-dom';
 import { ApiError, MAX_QUEUED, type AgentMention, type ModelQueue, type OutgoingImage, type QueuedMessage, type SlashCommand } from '../api';
-import { commandDraft, searchCommands, slashQuery, type HubAction, type MenuRow } from '../commands';
+import { commandArgHint, commandDraft, searchCommands, slashQuery, type HubAction, type MenuRow } from '../commands';
 import { useIsNarrow, useIsTouch } from '../hooks';
-import { readDrafts, writeDraft, type Sending } from '../drafts';
+import { DRAFTS_KEY, hasDraftContent, readDrafts, storedDraftKeys, writeDraft, type Sending } from '../drafts';
+import { isOptimisticThreadId } from '../optimistic';
 import { sizeLabel } from '../files';
 import { mentionAt } from '../mentions';
-import { takeoverMention } from '../handover';
 import { MAX_IMAGES, prepareImage, restoreImage, type PreparedImage } from '../images';
-import { withNotes, type Note } from '../timeline';
+import { channelRows, noteImageKey, noteImageLabel, withNotes, type Note, type NoteSource } from '../timeline';
+import { pastedQuote } from '../clipboard';
+import { usePendingReferences, useReferencePaste } from '../reference-input';
 import { Popover } from './Popover';
-import { ComposerMenu, type GoalAction, type GoalCapability, type WritingMode } from './ComposerMenu';
+import { ComposerMenu, goalMenuActions, type GoalAction, type GoalCapability, type WritingMode } from './ComposerMenu';
 import { GoalCard } from './GoalCard';
 import { Lightbox } from './Lightbox';
+import { NoteImageThumb, type NoteImageLoaders } from './NoteImageThumb';
 import { VideoPreview } from './VideoPreview';
-import { isVideo, MAX_VIDEOS, prepareVideo, VIDEO_ACCEPT, type PreparedVideo } from '../videos';
+import { isPlayable, isSupportedVideo, MAX_UPLOADS, MAX_VIDEOS, prepareFile, prepareVideo, type PreparedVideo } from '../videos';
 import {
   IconArchive,
+  IconAgents,
   AgentMark,
   IconClose,
   IconCheck,
   IconChevron,
+  IconComputer,
   IconCopy,
   IconCube,
   IconEdit,
+  IconFolder,
   IconFork,
   IconHand,
   IconHelp,
@@ -32,9 +41,11 @@ import {
   IconList,
   IconPaperclip,
   IconPen,
+  IconFile,
   IconPlay,
   IconPin,
   IconPlus,
+  IconRefresh,
   IconSend,
   IconSearch,
   IconShield,
@@ -53,6 +64,7 @@ export interface DraftNote extends Note {
 /** What is left unsent in a box: the words, noted passages and pictures. */
 interface Draft {
   mentions?: AgentMention[];
+  references?: ContextReference[];
   text: string;
   notes: DraftNote[];
   images: PreparedImage[];
@@ -64,7 +76,7 @@ interface Draft {
 }
 
 /** A box's content as the one text it is sent as: the notes, numbered, then the words. */
-const asMessage = (text: string, notes: Note[]) => (notes.length ? withNotes(notes, text) : text.trim());
+const asMessage = (text: string, notes: Note[], references: ContextReference[] = []) => withNotes(notes, withReferences(attachedReferences(references, notes), text));
 
 /** How long a send may take before the button says it is still going. */
 const SLOW_SEND_MS = 400;
@@ -72,10 +84,22 @@ const SLOW_SEND_MS = 400;
 const SEND_TAP_SLOP = 12;
 /** Mobile browsers may deliver the compatibility click after pointerup; keep it from sending twice. */
 const SEND_CLICK_SUPPRESS_MS = 500;
+/** Safety timeout if a mobile IME commits silently on blur without firing compositionend. */
+const IME_FALLBACK_MS = 120;
+const SUPPORTS_FIELD_SIZING = typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content');
 
 /** Safari may report composition as ended on the Enter keydown that still belongs to the IME. */
 export const isImeComposing = (event: Pick<KeyboardEvent<HTMLElement>, 'nativeEvent'>): boolean =>
   event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
+
+/**
+ * While the thread's own agent is out of plan, bringing one other local instance in with @ hands it
+ * the thread instead of asking the stranded agent to send it work.
+ */
+export function takeoverMention(mentions: AgentMention[], exhausted: boolean, current?: string): AgentMention | null {
+  const [only] = mentions;
+  return exhausted && mentions.length === 1 && only.kind === 'agent' && !only.host && only.id !== current ? only : null;
+}
 
 let noteSeq = 0;
 const noteId = () => `note-${Date.now()}-${++noteSeq}`;
@@ -86,6 +110,10 @@ const noteId = () => `note-${Date.now()}-${++noteSeq}`;
  * kept on the device and outlast a reload; pictures only last as long as the page.
  */
 const drafts = new Map<string, Draft>();
+const draftListeners = new Set<() => void>();
+/** Live presence reported by mounted composers so the list updates before the storage debounce. */
+const liveDrafts = new Map<symbol, { key: string; present: boolean }>();
+let cachedDraftKeys: ReadonlySet<string> | null = null;
 
 const storage = (): Storage | null => {
   try {
@@ -95,40 +123,136 @@ const storage = (): Storage | null => {
   }
 };
 
+function computeDraftKeys(): ReadonlySet<string> {
+  const keys = new Set<string>();
+  const store = storage();
+  if (store) {
+    for (const key of storedDraftKeys(store)) keys.add(key);
+  }
+  for (const [key, draft] of drafts) {
+    if (hasDraftContent(draft)) keys.add(key);
+  }
+  const liveByKey = new Map<string, boolean>();
+  for (const { key, present } of liveDrafts.values()) {
+    liveByKey.set(key, (liveByKey.get(key) ?? false) || present);
+  }
+  for (const [key, present] of liveByKey) {
+    if (present) keys.add(key);
+    else keys.delete(key);
+  }
+  return keys;
+}
+
+function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const item of a) if (!b.has(item)) return false;
+  return true;
+}
+
+function notifyDraftKeys(): void {
+  const next = computeDraftKeys();
+  if (cachedDraftKeys && setsEqual(cachedDraftKeys, next)) return;
+  cachedDraftKeys = next;
+  for (const listener of draftListeners) listener();
+}
+
+function getDraftKeysSnapshot(): ReadonlySet<string> {
+  if (!cachedDraftKeys) cachedDraftKeys = computeDraftKeys();
+  return cachedDraftKeys;
+}
+
+/** Reactive set of composer draft keys that currently hold unsent content. */
+export function useDraftKeys(): ReadonlySet<string> {
+  return useSyncExternalStore(
+    (listener) => {
+      draftListeners.add(listener);
+      const onStorage = (event: StorageEvent) => {
+        if (event.key === null || event.key === DRAFTS_KEY) notifyDraftKeys();
+      };
+      if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+        window.addEventListener('storage', onStorage);
+      }
+      return () => {
+        draftListeners.delete(listener);
+        if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+          window.removeEventListener('storage', onStorage);
+        }
+      };
+    },
+    getDraftKeysSnapshot,
+    getDraftKeysSnapshot,
+  );
+}
+
 function loadDraft(key: string): Draft | undefined {
   const inMemory = drafts.get(key);
   if (inMemory) return inMemory;
   const store = storage();
   const stored = store ? readDrafts(store)[key] : undefined;
-  return stored && { text: stored.text, mentions: stored.mentions, notes: stored.notes.map((n) => ({ ...n, id: noteId() })), images: [], sending: stored.sending };
+  if (!stored) return undefined;
+  const recovered = recoverNoteReferences(stored.notes, stored.references ?? []);
+  return { text: stored.text, references: recovered.references, mentions: stored.mentions, notes: recovered.notes.map(n => ({ ...n, id: noteId() })), images: [], sending: stored.sending };
 }
 
 function keepDraft(key: string, draft: Draft | null): void {
-  if (draft && (draft.text.trim() || draft.notes.length || draft.images.length || draft.videos?.length || draft.mentions?.length)) drafts.set(key, draft);
+  if (hasDraftContent(draft) && draft) drafts.set(key, draft);
   else drafts.delete(key);
   const store = storage();
   if (store) writeDraft(store, key, draft);
+  notifyDraftKeys();
+}
+
+/** Restore metadata as visible attachments, including permissions owned by a quoted note. */
+function messageDraft(text: string): Pick<Draft, 'text' | 'notes' | 'references'> {
+  const draft = parseReferenceDraft(text);
+  return { ...draft, notes: draft.notes.map(note => ({ ...note, id: noteId() })) };
 }
 
 /** Seeds a newly created thread before the composer opens it, including an immediate durable copy. */
 export function prefillComposerDraft(key: string, text: string): void {
-  keepDraft(key, { text, notes: [], images: [], focus: true });
+  keepDraft(key, { ...messageDraft(text), images: [], focus: true });
+}
+
+/** Workspace navigation replaces only its own visible source, before a composer can mount or reload. */
+export function replaceAutomaticComposerReference(key: string, source: ContextReference | null): void {
+  const saved = loadDraft(key) ?? { text: '', notes: [], images: [] };
+  keepDraft(key, { ...saved, references: replaceAutomaticReference(saved.references ?? [], source) });
 }
 
 /** How long typing pauses before the draft is written down. */
 const SAVE_DELAY_MS = 400;
 
 interface Props {
+  referenceSource?: ReferenceSource;
+  reference?: ReferenceAction | null;
+  onReferenceConsumed?: (id?: string) => void;
   /**
    * Whose draft the box holds: a thread's id, or one key for the new thread being started. Without
    * one the box keeps nothing once it is gone, as for a side chat, which is new each time.
    */
   draftKey?: string;
+  /** Reusing a new-thread key for a different source invalidates old clipboard and picker work. */
+  draftGeneration?: number;
   running: boolean;
   disabled?: boolean;
+  /** Disables submission without blocking typing (e.g. while draft model preferences are loading). */
+  sendDisabled?: boolean;
+  /** Allows sending with an empty text box (e.g. handoff continuation without an extra note). */
+  allowEmptySend?: boolean;
+  /** Custom accessible label and tooltip for the send button. */
+  sendLabel?: (hasContent: boolean) => string;
+  /** Clicking '+' opens the attachment picker directly instead of the command palette. */
+  directAttach?: boolean;
+  /** Focus the textarea on mount on pointer devices so typing or Cmd+V paste works right away. */
+  autoFocus?: boolean;
+  /** Called on Escape when no popup or menu inside the composer consumed it. */
+  onEscape?: () => void;
+  /** Extra class name on the outer `.composer` wrapper. */
+  className?: string;
   placeholder: string;
   mentionOptions?: AgentMention[];
-  collaboration?: (select: (mention: AgentMention) => void, selected: AgentMention[]) => ReactNode;
+  collaboration?: (select: (mention: AgentMention) => void, selected: AgentMention[], anchorRef: RefObject<HTMLButtonElement>, openSignal: number) => ReactNode;
+  collaborationActive?: boolean;
   mentionDirectories?: string[];
   /** Browse another machine's folders for an instance there; `choose` sets that one's folder. */
   onBrowseMentionDir?: (mention: AgentMention, choose: (cwd: string) => void) => void;
@@ -136,7 +260,7 @@ interface Props {
   mentionExtra?: (mention: AgentMention) => ReactNode;
   /** The mark of the agent behind a choice, for the @ list. */
   mentionIcon?: (mention: AgentMention) => string | undefined;
-  onSend: (text: string, images: PreparedImage[], mentions?: AgentMention[], videos?: PreparedVideo[]) => Promise<void> | void;
+  onSend: (text: string, images: PreparedImage[], mentions?: AgentMention[], videos?: PreparedVideo[], references?: string[]) => Promise<void> | void;
   onStop: () => void;
   /** Strip above the text area: which agent and which directory. */
   header: ReactNode;
@@ -144,13 +268,16 @@ interface Props {
   planMode?: { active: boolean; disabled: boolean; onChange: (active: boolean) => void };
   /** Writing mode, offered next to plan mode. */
   writingMode?: WritingMode;
-  /** A band above the input, such as writing mode's stages. */
-  banner?: ReactNode;
+  /**
+   * A band above the input, such as writing mode's stages. As a function it is handed `take`, which
+   * empties the box and returns what was written, for a control that carries the draft elsewhere.
+   */
+  banner?: ReactNode | ((take: () => string) => ReactNode);
   /**
    * The thread's agent (`current`, shown as `from`) is out of plan: one instance brought in with @
    * takes the thread over through `go`, with what was written as its note, instead of being sent work.
    */
-  takeover?: { from: string; current: string; go: (agent: string, note: string) => Promise<void> };
+  takeover?: { from: string; current: string; go: (agent: string, note: string, references: string[]) => Promise<void> };
   /** Controls at the left of the bottom bar, after the add menu. */
   left: ReactNode;
   /** Controls at the right of the bottom bar, before the send button. */
@@ -163,6 +290,8 @@ interface Props {
   goal?: GoalCapability;
   /** The thread's native goal right now, when the agent's state can be followed live. */
   goalState?: import('../api').GoalView | null;
+  /** Topic supervision entry in the '+' menu (invoke only: pre-fills a supervision prompt). */
+  supervise?: { hasBranches: boolean };
   /** Things the hub does itself, offered in the same menu. */
   actions: HubAction[];
   /** Agent commands left out because a hub action replaces them. */
@@ -171,6 +300,8 @@ interface Props {
   /** Why pictures cannot be attached right now, or null when they can. */
   attachBlocked: string | null;
   attachmentsBlocked?: string;
+  /** New team tasks accept pictures but cannot upload other files before a thread exists. */
+  uploadsBlocked?: string;
   /** Something worth knowing about how attached pictures will be read, shown on the attach button. */
   attachNote?: string | null;
   onError: (message: string) => void;
@@ -180,7 +311,8 @@ interface Props {
   modelQueue?: ModelQueue | null;
   onRemoveQueued: (id: string) => void;
   /** Takes a waiting message out of the queue and returns it, to be edited in the box. */
-  onEditQueued: (id: string) => Promise<{ text: string; images: OutgoingImage[]; videos?: PreparedVideo[]; mentions?: AgentMention[] }>;
+  /** Videos and files may come later than the text: restoring them can mean downloading them again. */
+  onEditQueued: (id: string) => Promise<{ text: string; images: OutgoingImage[]; videos?: PreparedVideo[] | Promise<PreparedVideo[]>; mentions?: AgentMention[] }>;
   /** Interrupt the running turn and send this waiting message next. */
   onSendQueuedNow: (id: string) => void;
   /** Text to put back in the box, such as messages that were waiting when the user pressed stop. */
@@ -191,6 +323,13 @@ interface Props {
   onNoteConsumed?: (id: string) => void;
   /** Told which notes are in the box, so their passages can stay highlighted in the conversation. */
   onNotesChange?: (notes: DraftNote[]) => void;
+  /** Loaders for previewing quoted image thumbnails inside `.notes`. */
+  noteImages?: NoteImageLoaders;
+  /**
+   * Where a pasted quote came from, as the agent of this box can read it: another thread on this hub.
+   * Without it a pasted quote goes along as text only.
+   */
+  quoteSource?: (threadId: string, turnId: string) => NoteSource | undefined;
   /** The thread's latest message from the user, as it was sent; null when there is none or it is not known yet. */
   lastSent?: { turnId: string; text: string } | null;
 }
@@ -213,8 +352,16 @@ type Selectable = Exclude<MenuRow, { type: 'heading' }>;
 
 export function Composer({
   draftKey,
+  draftGeneration = 0,
   running,
   disabled,
+  sendDisabled,
+  allowEmptySend = false,
+  sendLabel,
+  directAttach = false,
+  autoFocus = false,
+  onEscape,
+  className,
   placeholder,
   onSend,
   onStop,
@@ -230,14 +377,16 @@ export function Composer({
   commands,
   goal,
   goalState,
+  supervise,
   actions,
   hiddenCommands,
   onAction,
   attachBlocked,
   attachmentsBlocked,
+  uploadsBlocked,
   attachNote,
   onError,
-  queued,
+  queued: queuedProp,
   modelQueue = null,
   onRemoveQueued,
   onEditQueued,
@@ -246,16 +395,25 @@ export function Composer({
   note,
   onNoteConsumed,
   onNotesChange,
+  noteImages,
+  quoteSource,
   lastSent = null,
   mentionOptions = [],
   collaboration,
+  collaborationActive,
   mentionDirectories = [],
   onBrowseMentionDir,
   mentionIcon,
   mentionExtra,
+  referenceSource,
+  reference,
+  onReferenceConsumed,
 }: Props) {
   const narrow = useIsNarrow();
   const [text, setText] = useState('');
+  const [references, setReferences] = useState<ContextReference[]>([]);
+  const [referenceSignal, setReferenceSignal] = useState(0);
+  const [referenceQuery, setReferenceQuery] = useState('');
   const [mentions, setMentions] = useState<AgentMention[]>([]);
   const [mentionActive, setMentionActive] = useState(0);
   const [mentionDismissed, setMentionDismissed] = useState(false);
@@ -267,16 +425,27 @@ export function Composer({
   const [slow, setSlow] = useState(false);
   const [images, setImages] = useState<PreparedImage[]>([]);
   const [videos, setVideos] = useState<PreparedVideo[]>([]);
+  // Waiting messages being taken back into the box, hidden before the thread list catches up.
+  const [taking, setTaking] = useState<string[]>([]);
+  const queued = useMemo(() => taking.length ? queuedProp.filter(q => !taking.includes(q.id)) : queuedProp, [queuedProp, taking]);
+  useEffect(() => {
+    setTaking(current => current.length && current.some(id => !queuedProp.some(q => q.id === id)) ? current.filter(id => queuedProp.some(q => q.id === id)) : current);
+  }, [queuedProp]);
   const [videoPreview, setVideoPreview] = useState<PreparedVideo | null>(null);
   const [preparing, setPreparing] = useState(0);
   const [dragOver, setDragOver] = useState(false);
   const [active, setActive] = useState(0);
   const [dismissed, setDismissed] = useState(false);
   const [addOpen, setAddOpen] = useState(false);
+  const [collaborationSignal, setCollaborationSignal] = useState(0);
   const [addQuery, setAddQuery] = useState('');
   const [catalog, setCatalog] = useState<'all' | 'actions' | 'skills'>('all');
   /** A picture being looked at full size before it goes out. */
   const [preview, setPreview] = useState<PreparedImage | null>(null);
+  /** A quoted image thumbnail opened full size from `.notes`. */
+  const [notePreview, setNotePreview] = useState<{ noteId: string; url: string; name: string } | null>(null);
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
+  const [editingComment, setEditingComment] = useState('');
   const ref = useRef<HTMLTextAreaElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
@@ -285,8 +454,35 @@ export function Composer({
   const addRef = useRef<HTMLButtonElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const isTouch = useIsTouch();
+  const scope = JSON.stringify([draftKey, draftGeneration]);
+  const scopeRef = useRef(scope); scopeRef.current = scope;
+  const loadedScope = useRef(scope);
+  const inFlight = useRef<Sending | null>(null);
+  const unsettled = inFlight.current !== null && sameReferencedMessage(asMessage(text, notes, references), inFlight.current.text);
+  const draftRef = useRef<Draft>({ text, notes, references, images, videos });
+  // A navigation renders before its layout cleanup. Keep the departing draft, not the arriving key's stale state.
+  if (loadedScope.current === scope) draftRef.current = { text, notes, references, images, videos, mentions, ...(unsettled ? { sending: inFlight.current! } : {}) };
+  const sendingRef = useRef(false);
+  const keyRef = useRef(draftKey);
+  keyRef.current = draftKey;
+  const updateDraft = (change: Partial<Draft>, durable = true) => {
+    const next = { ...draftRef.current, ...change };
+    if (next.sending && !sameReferencedMessage(asMessage(next.text, next.notes, next.references), next.sending.text)) delete next.sending;
+    draftRef.current = next;
+    if (change.text !== undefined) setText(change.text);
+    if (change.references !== undefined) setReferences(change.references);
+    if (change.notes !== undefined) setNotes(change.notes);
+    if (change.mentions !== undefined) setMentions(change.mentions);
+    if (change.images !== undefined) setImages(change.images);
+    if (change.videos !== undefined) setVideos(change.videos);
+    if (keyRef.current !== undefined) {
+      if (durable) keepDraft(keyRef.current, next);
+      else drafts.set(keyRef.current, next);
+    }
+  };
 
-  useEffect(() => { setAddOpen(false); }, [draftKey, narrow]);
+  useEffect(() => { setAddOpen(false); }, [draftKey, draftGeneration, narrow]);
+  useEffect(() => { setCollaborationSignal(0); }, [draftKey]);
   useEffect(() => {
     if (!addOpen) return;
     const outside = (event: PointerEvent) => {
@@ -314,7 +510,7 @@ export function Composer({
     setMenuBusy(true);
     try {
       // Menu controls are independent of the unsent draft and its attachments.
-      await onSend(command, []);
+      await onSend(command, [], undefined, undefined, []);
     } catch (error) {
       onError(error instanceof Error ? error.message : String(error));
     } finally { setMenuBusy(false); }
@@ -335,6 +531,24 @@ export function Composer({
     void runMenuCommand(action === 'show' ? '/goal' : `/goal ${action}`);
   };
 
+  // Invoking topic supervision from '+' pre-fills a concise prompt (just like setting a goal)
+  // so the user can send right away or add a schedule / focus; stopping lives on the dock bar.
+  const chooseSupervise = () => {
+    const prefill = supervise?.hasBranches ? t('supervise.prefillWithBranches') : t('supervise.prefillFresh');
+    setText(current => {
+      const trimmed = current.trim();
+      if (!trimmed || slashQuery(current) !== null) return prefill;
+      if (trimmed.includes(prefill)) return current;
+      return `${prefill}：${trimmed}`;
+    });
+    requestAnimationFrame(() => {
+      const el = ref.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(el.value.length, el.value.length);
+    });
+  };
+
   const rows = useMemo(() => {
     const query = addOpen ? addQuery : slashQuery(text);
     if (query === null) return [];
@@ -342,14 +556,18 @@ export function Composer({
       const entries = commands.filter(c => catalog === 'skills' ? c.kind !== 'command' : c.kind !== 'skill' && c.kind !== 'prompt');
       return searchCommands(query, catalog === 'actions' ? actions.filter(a => !['help', 'skills'].includes(a.id)) : [], entries, [...hiddenCommands, ...(goal ? ['goal'] : [])]);
     }
-    const additions: HubAction[] = [{ id: 'composer:attach', label: t('composerMenu.attach'), hint: '', keywords: ['attach', 'image', 'video', '附件'] }];
+    const additions: HubAction[] = [{ id: 'composer:attach', label: t('composerMenu.attach'), hint: '', keywords: ['attach', 'image', 'video', 'file', '附件', '文件'] }];
+    if (referenceSource) additions.push({ id: 'composer:reference', label: t('references.add'), hint: '', keywords: ['reference', '引用', '目录', '会话'] });
+    if (collaboration) additions.push({ id: 'composer:collaboration', label: t('app.collab'), hint: '', keywords: ['collaboration', 'agents', '协作'] });
     if (planMode) additions.push({ id: 'composer:plan', label: t('composerMenu.planMode'), hint: planMode.disabled ? t('composer.planAfterTurn') : planMode.active ? t('composer.planActive') : t('composerMenu.planOn'), keywords: ['plan', '计划'], disabled: planMode.disabled });
     if (writingMode) additions.push({ id: 'composer:writing', label: t('writing.mode'), hint: writingMode.active ? t('writing.off') : t('writing.modeHint'), keywords: ['writing', 'write', '写作', '文章'], disabled: writingMode.disabled });
-    // One entry for every agent, like the phone menu: starting a goal fills the box; what the
-    // card cannot show is typed by hand.
     if (goal) {
-      const blocked = running ? t('composerMenu.afterTurn') : planMode?.active ? t('composerMenu.planFirst') : '';
-      additions.push({ id: 'composer:goal:set', label: t('goal.set'), hint: blocked || t('composer.goalSetHint'), keywords: ['目标', 'target'], disabled: !!blocked });
+      for (const { action, blocked } of goalMenuActions(goal, running, !!planMode?.active)) {
+        additions.push({ id: `composer:goal:${action}`, label: t(`goal.${action}`), hint: blocked || t('composer.goalSetHint'), keywords: ['goal', '目标', 'target'], disabled: !!blocked });
+      }
+    }
+    if (supervise) {
+      additions.push({ id: 'composer:supervise', label: t('supervise.menuLabel'), hint: t('supervise.menuHint'), keywords: ['supervise', 'watch', 'loop', 'takeover', '督办', '督促', '接手', '子分支'] });
     }
     const group = (label: string, entries: HubAction[]): MenuRow[] => searchCommands(query, entries, []).map(row => row.type === 'heading' ? { ...row, label } : row);
     // Both desktop entry points share one catalog, ordering and filtering behavior.
@@ -357,14 +575,70 @@ export function Composer({
       ...(!narrow ? group(t('composer.add'), additions) : []),
       ...searchCommands(query, actions, commands, hiddenCommands),
     ];
-  }, [addOpen, addQuery, catalog, text, narrow, actions, commands, hiddenCommands, planMode, writingMode, goal, running]);
+  }, [addOpen, addQuery, catalog, text, narrow, actions, commands, hiddenCommands, planMode, writingMode, goal, supervise, running, collaboration, referenceSource]);
   const selectable = useMemo(() => rows.filter((r): r is Selectable => r.type !== 'heading' && !(r.type === 'action' && r.action.disabled)), [rows]);
   const menuOpen = addOpen || (rows.length > 0 && !dismissed);
 
   const readSelection = (el: HTMLTextAreaElement) => setSelection({ text: el.value, start: el.selectionStart, end: el.selectionEnd });
   const mentionMatch = mentionAt(text, selection.text === text ? selection.start : text.length, selection.text === text ? selection.end : text.length);
   const mentionRows = mentionOptions.filter(m => !mentions.some(v => v.id === m.id && v.kind === m.kind) && (!mentionMatch?.query || `${m.label} ${m.id}`.toLowerCase().includes(mentionMatch.query.toLowerCase())));
-  const mentionOpen = Boolean(mentionMatch && mentionRows.length && !mentionDismissed && !addOpen);
+  const mentionOpen = !referenceSource && Boolean(mentionMatch && mentionRows.length && !mentionDismissed && !addOpen);
+  const openReferences = (query = '') => { setReferenceQuery(query); setReferenceSignal(value => value + 1); setMentionDismissed(true); };
+  const referenceMention = useRef<{ scope: string; prefix: string } | null>(null);
+  useEffect(() => {
+    const previous = referenceMention.current;
+    if (previous && (previous.scope !== scope || !text.startsWith(previous.prefix))) referenceMention.current = null;
+    if (!referenceSource || !mentionMatch || addOpen || text !== draftRef.current.text) return;
+    const prefix = text.slice(0, mentionMatch.start + 1);
+    // Closing a picker dismisses this @ even if focus/caret events or a parent refresh arrive later.
+    if (referenceMention.current?.prefix === prefix) return;
+    referenceMention.current = { scope, prefix };
+    openReferences(mentionMatch.query);
+  }, [referenceSource, text, scope, mentionMatch?.start, mentionMatch?.query, addOpen]);
+  const pickerPending = useRef(false);
+  const [pickingReference, setPickingReference] = useState(false);
+  const setPickerPending = (value: boolean) => { pickerPending.current = value; setPickingReference(value); };
+  const referencePaste = useReferencePaste(referenceSource?.api, scope, {
+    text,
+    readText: () => draftRef.current.text,
+    changeText: value => updateDraft({ text: value }),
+    attach: (reference, pointer, value) => {
+      const current = draftRef.current;
+      const addedNote: DraftNote | null = pointer.quote !== undefined && reference.turnId && reference.sourceId
+        ? { id: noteId(), quote: pointer.quote, comment: '', reference, source: { threadId: reference.sourceId, turnId: reference.turnId, elsewhere: true } }
+        : null;
+      const nextReferences = addedNote ? current.references ?? [] : mergeReferences(current.references ?? [], [reference]);
+      const nextNotes = addedNote ? [...current.notes, addedNote] : current.notes;
+      if (attachedReferences(nextReferences, nextNotes).length > 12) { onError(t('references.limit', 12)); return; }
+      updateDraft({ text: value, references: nextReferences, notes: nextNotes });
+    },
+    onError,
+  });
+  usePendingReferences(referenceSource?.api, scope, attachedReferences(references, notes), (id, resolved) => {
+    const current = draftRef.current;
+    const replace = (value: ContextReference) => value.id === id ? { ...resolved, ...(value.automatic ? { automatic: true } : {}) } : value;
+    updateDraft({ references: (current.references ?? []).map(replace), notes: current.notes.map(note => note.reference?.id === id ? { ...note, reference: replace(note.reference) } : note) });
+  }, onError, () => attachedReferences(draftRef.current.references ?? [], draftRef.current.notes));
+  const referencePending = () => referencePaste.isPending() || pickerPending.current || attachedReferences(draftRef.current.references ?? [], draftRef.current.notes).some(value => value.pending);
+  useLayoutEffect(() => {
+    setReferenceSignal(0); setReferenceQuery(''); setPickerPending(false);
+    setEditingNoteId(null); setNotePreview(null);
+    referenceMention.current = null;
+  }, [scope]);
+  const chooseReference = (reference: ContextReference) => {
+    const current = draftRef.current;
+    const next = mergeReferences(current.references ?? [], [reference]);
+    if (attachedReferences(next, current.notes).length > 12) { onError(t('references.limit', 12)); return; }
+    updateDraft({ references: next, ...(mentionMatch ? { text: current.text.slice(0, mentionMatch.start) + current.text.slice(mentionMatch.end) } : {}) });
+    setMentionDismissed(true);
+    ref.current?.focus();
+  };
+  const restoreMessage = (value: string) => {
+    referencePaste.invalidate();
+    const restored = messageDraft(value);
+    const current = draftRef.current;
+    updateDraft({ references: mergeReferences(restored.references ?? [], current.references ?? []), notes: [...restored.notes, ...current.notes], text: [restored.text, current.text].filter(s => s.trim()).join('\n\n') });
+  };
   const taskRefs = useRef<Array<HTMLTextAreaElement | null>>([]);
   const mentionListRef = useRef<HTMLDivElement>(null);
   const chooseMention = (mention: AgentMention, replaceQuery = true) => {
@@ -394,16 +668,32 @@ export function Composer({
   }, [text]);
   useEffect(() => { setActive(0); }, [addQuery, addOpen]);
 
-  // A passage noted out of a message joins the others. Keyed on the nonce: the same passage can be noted twice.
+  // A passage or image noted out of a message joins the others. Keyed on the nonce: the same passage can be noted twice.
   useEffect(() => {
     if (!note) return;
     const { nonce: _nonce, ...added } = note;
-    setNotes((prev) => prev.some((existing) => existing.id === added.id) ? prev : [...prev, added]);
+    const current = draftRef.current;
+    const dupImage = added.image && !added.comment.trim()
+      && current.notes.some((existing) => existing.image && !existing.comment.trim() && noteImageKey(existing.image) === noteImageKey(added.image!));
+    if (attachedReferences(current.references ?? [], [...current.notes, added]).length > 12) onError(t('references.limit', 12));
+    else if (!dupImage && !current.notes.some(existing => existing.id === added.id)) updateDraft({ notes: [...current.notes, added] });
     onNoteConsumed?.(added.id);
     ref.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [note?.nonce]);
   useEffect(() => onNotesChange?.(notes), [notes, onNotesChange]);
+  useEffect(() => {
+    if (!reference) return;
+    const current = draftRef.current;
+    const next = reference.replaceAutomatic ? replaceAutomaticReference(current.references ?? [], reference.value)
+      : mergeReferences(current.references ?? [], reference.value ? [reference.value] : []);
+    if (attachedReferences(next, current.notes).length > 12) onError(t('references.limit', 12));
+    else updateDraft({ references: next });
+    onReferenceConsumed?.(reference.value?.id);
+    ref.current?.focus();
+    // Delivery is keyed to one action, like a picked note.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reference?.nonce]);
 
   useEffect(() => {
     if (!revealSelection.current) return;
@@ -416,7 +706,7 @@ export function Composer({
   useEffect(() => {
     if (!restore) return;
     if (restore.mentions?.length) setMentions(current => [...restore.mentions!, ...current]);
-    setText((current) => [restore.text, current].filter((s) => s.trim()).join('\n\n'));
+    restoreMessage(restore.text);
     ref.current?.focus();
     // Keyed on the nonce: the same text can be handed back twice.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -426,56 +716,105 @@ export function Composer({
   // thread. The pictures' object URLs go with the draft; they are released once it is sent.
   // A send this page never saw succeed: the page was reloaded meanwhile, or the answer got lost on
   // the way back. The box stays marked for as long as it still holds exactly what was sent.
-  const inFlight = useRef<Sending | null>(null);
-  const unsettled = inFlight.current !== null && asMessage(text, notes) === inFlight.current.text;
-  const draftRef = useRef<Draft>({ text, notes, images, videos });
-  draftRef.current = { text, notes, images, videos, mentions, ...(unsettled ? { sending: inFlight.current! } : {}) };
-  const sendingRef = useRef(false);
   const previousDraftKey = useRef(draftKey);
+  const sendOwner = useRef<{ scope: string } | null>(null);
   useLayoutEffect(() => {
-    if (draftKey === undefined) return;
     const previous = previousDraftKey.current;
     previousDraftKey.current = draftKey;
-    // Creating a thread changes its draft key before uploads finish. Keep that first message
-    // in the new thread so an interrupted upload still has an editable, retryable draft.
-    const firstMessage = sendingRef.current && (previous === 'new' || previous?.endsWith(':new'));
-    const saved = loadDraft(draftKey) ?? (firstMessage ? draftRef.current : undefined);
+    // Creating a thread changes its draft key before uploads finish. Keep any follow-up typed
+    // during creation across `'new' -> 'optimistic:...' -> realId` (including remote `host:<id>:` keys).
+    const firstMessage = previous !== draftKey && sendingRef.current
+      && (/(?:^|:)new(?::team:.*)?$/.test(previous ?? '') || /(?:^|:)optimistic:/.test(previous ?? ''));
+    const saved = draftKey === undefined ? undefined : loadDraft(draftKey) ?? (firstMessage ? draftRef.current : undefined);
+    const next: Draft = saved ?? { text: '', notes: [], references: [], mentions: [], images: [], videos: [] };
+    loadedScope.current = scope;
+    draftRef.current = next;
+    if (firstMessage && sendOwner.current) sendOwner.current.scope = scope;
     inFlight.current = saved?.sending ?? null;
-    setText(saved?.text ?? '');
-    setMentions(saved?.mentions ?? []);
-    setNotes(saved?.notes ?? []);
-    setImages(saved?.images ?? []);
-    setVideos(saved?.videos ?? []);
+    setText(next.text);
+    setReferences(next.references ?? []);
+    setMentions(next.mentions ?? []);
+    setNotes(next.notes);
+    setImages(next.images);
+    setVideos(next.videos ?? []);
     setVideoPreview(null);
     if (saved?.focus) {
       saved.focus = false;
       ref.current?.focus();
     }
     return () => {
-      const draft = draftRef.current;
-      // A message on its way out is not a draft: sending a new thread's first message opens the
-      // thread mid-send, and the text must not stay behind in the next new thread.
-      keepDraft(draftKey, sendingRef.current ? null : draft);
+      if (draftKey === undefined) return;
+      // A same-key navigation already replaced the automatic source in memory and storage.
+      // Saving the departing generation here would resurrect its removed source.
+      if (keyRef.current === draftKey && scopeRef.current !== scope) return;
+      // Keep the durable `sending` marker intact until the in-flight request settles.
+      if (sendingRef.current && sendOwner.current?.scope === scope) return;
+      keepDraft(draftKey, draftRef.current);
     };
-  }, [draftKey]);
+  }, [draftKey, draftGeneration]);
+
+  const takeDraft = (): string => {
+    if (sendingRef.current) return '';
+    const current = draftRef.current;
+    const message = asMessage(current.text, current.notes, current.references);
+    referencePaste.invalidate();
+    setReferenceSignal(0);
+    // The box may be gone before it renders again; its last word on the draft must be the empty one.
+    updateDraft({ text: '', notes: [], references: [] });
+    return message;
+  };
+
+  const draftSlot = useRef<symbol | null>(null);
+  if (draftSlot.current === null) draftSlot.current = Symbol('composer-draft');
+  const hasDraftBox = hasDraftContent({ text, notes, images, videos, mentions, references });
+  useEffect(() => {
+    const slot = draftSlot.current!;
+    if (draftKey === undefined) {
+      if (liveDrafts.delete(slot)) notifyDraftKeys();
+      return;
+    }
+    const previous = liveDrafts.get(slot);
+    if (previous?.key !== draftKey || previous.present !== hasDraftBox) {
+      liveDrafts.set(slot, { key: draftKey, present: hasDraftBox });
+      notifyDraftKeys();
+    }
+    return () => {
+      if (liveDrafts.delete(slot)) notifyDraftKeys();
+    };
+  }, [draftKey, hasDraftBox]);
 
   // Written down shortly after typing pauses, so a reload keeps it. The timer reads the box as it
   // is when it fires, so a switch to another thread in between saves under the right one.
-  const keyRef = useRef(draftKey);
-  keyRef.current = draftKey;
   useEffect(() => {
     if (draftKey === undefined) return;
     const timer = setTimeout(() => {
       if (keyRef.current !== undefined && !sendingRef.current) keepDraft(keyRef.current, draftRef.current);
     }, SAVE_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [draftKey, text, notes, mentions]);
+  }, [draftKey, text, notes, references, mentions]);
+  useEffect(() => {
+    if (draftKey === undefined) return;
+    const flush = () => {
+      if (keyRef.current !== undefined && !sendingRef.current) keepDraft(keyRef.current, draftRef.current);
+    };
+    const flushWhenHidden = () => {
+      if (document.visibilityState === 'hidden') flush();
+    };
+    window.addEventListener('pagehide', flush);
+    window.addEventListener('beforeunload', flush);
+    document.addEventListener('visibilitychange', flushWhenHidden);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      window.removeEventListener('beforeunload', flush);
+      document.removeEventListener('visibilitychange', flushWhenHidden);
+    };
+  }, [draftKey]);
   // Whether that message arrived is for the thread to say. Once a new turn of the user's carries
   // this very text, it is no draft: left in the box it would look unsent, and be sent a second time.
   useEffect(() => {
     const mark = inFlight.current;
     if (!unsettled || !mark || !lastSent) return;
-    if (lastSent.turnId === mark.after || lastSent.text.trim() !== mark.text.trim()) return;
+    if (lastSent.turnId === mark.after || !sameReferencedMessage(lastSent.text, mark.text)) return;
     inFlight.current = null;
     draftRef.current.images.forEach((img) => URL.revokeObjectURL(img.previewUrl));
     draftRef.current.videos?.forEach(video => URL.revokeObjectURL(video.previewUrl));
@@ -483,6 +822,7 @@ export function Composer({
     setImages([]);
     setText('');
     setNotes([]);
+    setReferences([]);
     setMentions([]);
     if (draftKey !== undefined) keepDraft(draftKey, null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -501,17 +841,26 @@ export function Composer({
 
   const addFiles = async (files: File[]) => {
     if (attachmentsBlocked) return onError(attachmentsBlocked);
-    const pickedVideos = files.filter(isVideo);
-    if (pickedVideos.length) {
-      const room = MAX_VIDEOS - videos.length;
-      if (pickedVideos.length > room) onError(t('composer.maxVideos', MAX_VIDEOS));
+    // Pictures go to the model as pictures, videos can be previewed here; anything else is a plain file.
+    const pictures = files.filter((f) => f.type.startsWith('image/'));
+    const uploads = files.filter((f) => !f.type.startsWith('image/'));
+    if (uploads.length && uploadsBlocked) onError(uploadsBlocked);
+    if (uploads.length && !uploadsBlocked) {
+      let room = MAX_UPLOADS - videos.length;
+      let videoRoom = MAX_VIDEOS - videos.filter(isPlayable).length;
       const ready: PreparedVideo[] = [];
-      for (const file of pickedVideos.slice(0, Math.max(0, room))) {
-        try { ready.push(prepareVideo(file)); } catch (error) { onError(error instanceof Error ? error.message : t('composer.videoFailed')); }
+      for (const file of uploads) {
+        const video = isSupportedVideo(file);
+        if (room <= 0) { onError(t('composer.maxUploads', MAX_UPLOADS)); break; }
+        if (video && videoRoom <= 0) { onError(t('composer.maxVideos', MAX_VIDEOS)); continue; }
+        try {
+          ready.push(video ? prepareVideo(file) : prepareFile(file));
+          room -= 1;
+          if (video) videoRoom -= 1;
+        } catch (error) { onError(error instanceof Error ? error.message : t(video ? 'composer.videoFailed' : 'composer.fileFailed')); }
       }
       setVideos(current => [...current, ...ready]);
     }
-    const pictures = files.filter((f) => f.type.startsWith('image/'));
     if (pictures.length === 0) return;
     if (attachBlocked) return onError(attachBlocked);
     const room = MAX_IMAGES - images.length - preparing;
@@ -532,24 +881,30 @@ export function Composer({
 
   // A waiting message goes back in the box, in front of anything typed, pictures included.
   const editQueued = async (id: string) => {
+    // The row goes at once; waiting for the thread list to say so left it standing beside its own text.
+    setTaking(current => [...current, id]);
     try {
       const taken = await onEditQueued(id);
       if (taken.mentions?.length) setMentions(current => [...taken.mentions!, ...current]);
-      setText((current) => [taken.text, current].filter((s) => s.trim()).join('\n\n'));
+      restoreMessage(taken.text);
       const room = MAX_IMAGES - images.length - preparing;
       if (taken.images.length > room) onError(t('composer.maxImagesNotRestored', MAX_IMAGES));
-      const videoRoom = Math.max(0, MAX_VIDEOS - videos.length);
-      const returnedVideos = taken.videos ?? [];
-      if (returnedVideos.length > videoRoom) onError(t('composer.maxVideos', MAX_VIDEOS));
-      returnedVideos.slice(videoRoom).forEach(video => URL.revokeObjectURL(video.previewUrl));
-      setVideos(current => [...returnedVideos.slice(0, videoRoom), ...current]);
       const back = taken.images.slice(0, Math.max(0, room)).map(restoreImage);
       if (back.length) setImages((prev) => [...back, ...prev]);
       ref.current?.focus();
+      const returnedVideos = await (taken.videos ?? []);
+      // What is in the box by now, not when the edit began: these may arrive a while later.
+      const videoRoom = Math.max(0, MAX_UPLOADS - (draftRef.current.videos?.length ?? 0));
+      if (returnedVideos.length > videoRoom) onError(t('composer.maxUploads', MAX_UPLOADS));
+      returnedVideos.slice(videoRoom).forEach(video => URL.revokeObjectURL(video.previewUrl));
+      setVideos(current => [...returnedVideos.slice(0, videoRoom), ...current]);
     } catch (e) {
       // The turn ahead of it may have ended in the meantime, taking the message out with it.
       if (e instanceof ApiError && e.status === 404) onError(t('composer.alreadySent'));
-      else onError(e instanceof Error ? e.message : t('composer.takeBackFailed'));
+      else {
+        setTaking(current => current.filter(other => other !== id));
+        onError(e instanceof Error ? e.message : t('composer.takeBackFailed'));
+      }
     }
   };
 
@@ -576,9 +931,12 @@ export function Composer({
       if (!addOpen) setText('');
       const id = row.action.id;
       if (id === 'composer:attach') fileRef.current?.click();
+      else if (id === 'composer:reference') openReferences();
+      else if (id === 'composer:collaboration') setCollaborationSignal(value => value + 1);
       else if (id === 'composer:plan') planMode?.onChange(!planMode.active);
       else if (id === 'composer:writing') writingMode?.onChange(!writingMode.active);
       else if (id.startsWith('composer:goal:')) chooseGoal(id.slice('composer:goal:'.length) as GoalAction);
+      else if (id === 'composer:supervise') chooseSupervise();
       else onAction(id);
     } else {
       setText(current => addOpen ? commandDraft(row.command.name, current, commands) : `/${row.command.name} `);
@@ -609,7 +967,7 @@ export function Composer({
   const [takeoverOff, setTakeoverOff] = useState(false);
   useEffect(() => { if (!mentions.length) setTakeoverOff(false); }, [mentions.length]);
   const taker = takeover && !takeoverOff ? takeoverMention(mentions, true, takeover.current) : null;
-  const hasContent = !!taker || text.trim() !== '' || images.length > 0 || videos.length > 0 || notes.length > 0 || mentions.some((m) => m.task?.trim());
+  const hasContent = !!taker || text.trim() !== '' || images.length > 0 || videos.length > 0 || notes.length > 0 || references.length > 0 || mentions.some((m) => m.task?.trim());
   // On a phone, a box with nothing being written gives up the room: one line, back to two the
   // moment it is touched. Anything in it, waiting in it, or focus keeps the whole box; so does a
   // new thread's strip of agent and directory, which is the choice being made.
@@ -640,6 +998,12 @@ export function Composer({
   // the button, and the menu it opened, away. The box stays whole until a tap lands outside it.
   // The press ends with the click, or shortly after the finger lifts.
   const boxRef = useRef<HTMLDivElement>(null);
+  // A portaled picker still belongs to its trigger, including during touch focus changes.
+  const ownsTarget = (target: EventTarget | null) => {
+    if (target instanceof Node && boxRef.current?.contains(target)) return true;
+    const panel = target instanceof Element ? target.closest('.pop-panel[id]') : null;
+    return Boolean(panel && [...(boxRef.current?.querySelectorAll('[aria-controls]') ?? [])].some(button => button.getAttribute('aria-controls') === panel.id));
+  };
   const boxPress = useRef<number | null>(null);
   const endBoxPress = () => {
     if (boxPress.current === null) return;
@@ -650,9 +1014,9 @@ export function Composer({
     const down = (e: PointerEvent) => {
       pressing.current = true;
       // With the focus left on the page (see above) there is no blur to fold on; a tap elsewhere is.
-      if (e.target instanceof Node && !boxRef.current?.contains(e.target)) {
+      if (e.target instanceof Node && !ownsTarget(e.target)) {
         endBoxPress();
-        if (!boxRef.current?.contains(document.activeElement)) leave();
+        if (!ownsTarget(document.activeElement)) leave();
       }
     };
     const up = () => {
@@ -673,22 +1037,57 @@ export function Composer({
     };
   }, []);
   const collapsed = !voiceControls && narrow && !header && !hasContent && queued.length === 0 && !modelQueue && preparing === 0 && !focused;
+
+  // The picked command's arguments, greyed after the text in the box's own font and padding.
+  const argHint = commandArgHint(text, commands);
+  const [ghostStyle, setGhostStyle] = useState<CSSProperties | null>(null);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!argHint || !el) { setGhostStyle(null); return; }
+    const s = getComputedStyle(el);
+    setGhostStyle({
+      top: el.offsetTop, left: el.offsetLeft, width: el.offsetWidth,
+      padding: s.padding, font: s.font, letterSpacing: s.letterSpacing, lineHeight: s.lineHeight,
+    });
+  }, [argHint, collapsed]);
+  // Fallback auto-resize for browsers without CSS `field-sizing: content` (older iOS Safari, Firefox).
+  useLayoutEffect(() => {
+    if (SUPPORTS_FIELD_SIZING) return;
+    const el = ref.current;
+    if (!el) return;
+    if (collapsed || !text) { el.style.height = ''; return; }
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 200)}px`;
+  }, [text, collapsed]);
   const goalControl = text.trim() === '/goal' ? 'show' : text.trim() === '/goal pause' ? 'pause' : text.trim() === '/goal clear' ? 'clear' : null;
-  const immediate = !!goalControl && !!goal?.controls.includes(goalControl) && !images.length && !videos.length && !notes.length && !mentions.length;
+  const immediate = !!goalControl && !!goal?.controls.includes(goalControl) && !images.length && !videos.length && !notes.length && !references.length && !mentions.length;
   const queueFull = running && !immediate && queued.length >= MAX_QUEUED;
-  const canSend = hasContent && !busy && !menuBusy && !disabled && preparing === 0 && !queueFull;
+  const resolvingReference = referencePaste.pending > 0 || pickingReference || attachedReferences(references, notes).some(value => value.pending);
+  const canSend = (hasContent || allowEmptySend) && !busy && !menuBusy && !disabled && !sendDisabled && preparing === 0 && !queueFull && !resolvingReference;
+  useEffect(() => {
+    if (autoFocus && !isTouch) ref.current?.focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoFocus, draftKey]);
   const sendPress = useRef<{ pointerId: number; x: number; y: number; moved: boolean } | null>(null);
   const suppressSendClick = useRef(false);
   const sendClickReset = useRef<number | null>(null);
   const composing = useRef(false);
   const pendingImeSend = useRef(false);
   const imeSendTask = useRef<number | null>(null);
+  const imeFallbackTask = useRef<number | null>(null);
+  // Touch ghost-click suppression tracks the physical tap gesture, so it must survive optimistic
+  // `'new' -> 'optimistic:...'` draftKey transitions; only clear on unmount (or the next pointerdown).
   useEffect(() => () => {
     if (sendClickReset.current !== null) window.clearTimeout(sendClickReset.current);
-    if (imeSendTask.current !== null) window.clearTimeout(imeSendTask.current);
-    sendClickReset.current = imeSendTask.current = null;
+    sendClickReset.current = null;
     sendPress.current = null;
-    suppressSendClick.current = composing.current = pendingImeSend.current = false;
+    suppressSendClick.current = false;
+  }, []);
+  useEffect(() => () => {
+    if (imeSendTask.current !== null) window.clearTimeout(imeSendTask.current);
+    if (imeFallbackTask.current !== null) window.clearTimeout(imeFallbackTask.current);
+    imeSendTask.current = imeFallbackTask.current = null;
+    composing.current = pendingImeSend.current = false;
   }, [draftKey]);
   const modelQueueNotice = modelQueue
     ? {
@@ -697,69 +1096,131 @@ export function Composer({
       }
     : null;
 
+  const flushPendingImeSend = () => {
+    if (!pendingImeSend.current || !ref.current) return;
+    pendingImeSend.current = false;
+    composing.current = false;
+    const committedText = ref.current.value;
+    flushSync(() => updateDraft({ text: committedText }));
+    void submitRef.current();
+  };
+
   const submit = async () => {
+    if (referencePending()) { onError(t('references.pending')); return; }
     if (!canSend || sendingRef.current || pendingImeSend.current) return;
     if (composing.current) {
-      // Keep this tap: blur asks the native IME to commit, and compositionend resumes the send.
+      // Keep this tap: blur asks the native IME to commit, and compositionend (or a short fallback
+      // if the keyboard commits silently on blur) resumes the send without deadlocking the button.
       pendingImeSend.current = true;
+      if (imeFallbackTask.current !== null) window.clearTimeout(imeFallbackTask.current);
+      imeFallbackTask.current = window.setTimeout(() => {
+        imeFallbackTask.current = null;
+        flushPendingImeSend();
+      }, IME_FALLBACK_MS);
       ref.current?.blur();
       return;
     }
     if (attachmentsBlocked && (images.length || videos.length)) return onError(attachmentsBlocked);
+    if (uploadsBlocked && videos.length) return onError(uploadsBlocked);
     if (images.length && attachBlocked) return onError(attachBlocked);
     if (taker && (images.length || videos.length)) return onError(t('composer.takeoverAttachments'));
+    const sent: Draft = {
+      text: draftRef.current.text,
+      notes: [...draftRef.current.notes],
+      references: [...(draftRef.current.references ?? [])],
+      mentions: [...(draftRef.current.mentions ?? [])],
+      images: [...draftRef.current.images],
+      videos: [...(draftRef.current.videos ?? [])],
+    };
+    const attached = attachedReferences(sent.references ?? [], sent.notes).map(value => value.id);
+    if (attached.length > 12) return onError(t('references.limit', 12));
+    referencePaste.invalidate();
+    setReferenceSignal(0);
+    const owner = { scope };
+    sendOwner.current = owner;
     setBusy(true);
     sendingRef.current = true;
-    const message = asMessage(text, notes);
+    const message = asMessage(sent.text, sent.notes, sent.references);
     const mark: Sending = { text: message, after: lastSent?.turnId ?? null };
     const sentFrom = draftKey;
-    // On the device the draft now says it is on its way. Should the page be reloaded before the
-    // send comes back, it is neither lost nor taken for something still to send.
-    if (sentFrom !== undefined) keepDraft(sentFrom, { text, notes, images, videos, mentions, sending: mark });
+    // Persist the in-flight marker so a mid-send reload still recovers an undelivered draft,
+    // while immediately clearing the visible box so follow-up typing never sticks to sent text.
+    const store = storage();
+    if (sentFrom !== undefined && store) writeDraft(store, sentFrom, { ...sent, sending: mark });
+    inFlight.current = null;
+    const emptyDraft: Draft = { text: '', notes: [], references: [], mentions: [], images: [], videos: [] };
+    draftRef.current = emptyDraft;
+    if (sentFrom !== undefined) drafts.delete(sentFrom);
+    setText('');
+    setNotes([]);
+    setReferences([]);
+    setMentions([]);
+    setImages([]);
+    setVideos([]);
+    setVideoPreview(null);
+    notifyDraftKeys();
     const slowTimer = setTimeout(() => setSlow(true), SLOW_SEND_MS);
     try {
-      if (taker) await takeover!.go(taker.id, [message, taker.task?.trim()].filter(Boolean).join('\n\n'));
-      else await onSend(message, images, mentions, videos);
-      setMentions([]);
-      // Forget the sent draft at once, but retain words committed while its request was pending.
-      const remainingText = draftRef.current.text === text ? '' : draftRef.current.text;
-      if (sentFrom !== undefined) keepDraft(sentFrom, null);
-      if (remainingText && keyRef.current !== undefined) keepDraft(keyRef.current, { text: remainingText, notes: [], images: [] });
-      inFlight.current = null;
-      setNotes([]);
-      images.forEach((img) => URL.revokeObjectURL(img.previewUrl));
-      videos.forEach(video => URL.revokeObjectURL(video.previewUrl));
-      setVideos([]);
-      setImages([]);
-      setText(current => current === text ? '' : current);
+      if (taker) await takeover!.go(taker.id, [message, taker.task?.trim()].filter(Boolean).join('\n\n'), attached);
+      else await onSend(message, sent.images, sent.mentions, sent.videos, attached);
+      if (owner.scope === scopeRef.current) {
+        if (sentFrom !== undefined && sentFrom !== keyRef.current) keepDraft(sentFrom, null);
+        if (keyRef.current !== undefined) keepDraft(keyRef.current, draftRef.current);
+      } else if (sentFrom !== undefined) {
+        keepDraft(sentFrom, null);
+      }
+      sent.images.forEach(image => URL.revokeObjectURL(image.previewUrl));
+      sent.videos?.forEach(video => URL.revokeObjectURL(video.previewUrl));
     } catch {
-      // The caller shows the error; keep the draft and the pictures so nothing is lost. The mark
-      // stays too: a send can fail on this side (the page being reloaded, the answer lost on a bad
-      // line) after the daemon took the message, and then the thread will show it.
-      inFlight.current = mark;
+      // Restore the unsent draft cleanly, preserving anything the user started typing meanwhile.
+      const current = owner.scope === scopeRef.current ? draftRef.current : emptyDraft;
+      const restored: Draft = {
+        text: [sent.text, current.text].filter(s => s.trim()).join('\n\n'),
+        notes: [...sent.notes, ...current.notes],
+        references: mergeReferences(sent.references ?? [], current.references ?? []),
+        mentions: [...(sent.mentions ?? []), ...(current.mentions ?? [])],
+        images: [...sent.images, ...current.images],
+        videos: [...(sent.videos ?? []), ...(current.videos ?? [])],
+        sending: mark,
+      };
+      if (keyRef.current !== undefined && keyRef.current !== sentFrom && isOptimisticThreadId(keyRef.current)) {
+        drafts.delete(keyRef.current);
+      }
+      if (owner.scope === scopeRef.current) {
+        inFlight.current = mark;
+        updateDraft(restored, false);
+      }
+      if (sentFrom !== undefined) keepDraft(sentFrom, restored);
     } finally {
       clearTimeout(slowTimer);
+      if (sendOwner.current === owner) sendOwner.current = null;
       setSlow(false);
       sendingRef.current = false;
       setBusy(false);
-      ref.current?.focus();
+      if (!isTouch) {
+        ref.current?.focus();
+      } else if (!hasDraftContent(draftRef.current)) {
+        ref.current?.blur();
+        setFocused(false);
+      }
     }
   };
   const submitRef = useRef(submit);
   submitRef.current = submit;
   const compositionEnd = () => {
     composing.current = false;
+    if (imeFallbackTask.current !== null) {
+      window.clearTimeout(imeFallbackTask.current);
+      imeFallbackTask.current = null;
+    }
     if (!pendingImeSend.current) return;
     if (imeSendTask.current !== null) window.clearTimeout(imeSendTask.current);
     // Some IMEs emit their final input after compositionend. Read the committed DOM value and
     // latest submit in the next task; compositionend, rather than elapsed time, permits sending.
     imeSendTask.current = window.setTimeout(() => {
       imeSendTask.current = null;
-      if (composing.current || !pendingImeSend.current || !ref.current) return;
-      pendingImeSend.current = false;
-      const committedText = ref.current.value;
-      flushSync(() => setText(committedText));
-      void submitRef.current();
+      if (composing.current || !pendingImeSend.current) return;
+      flushPendingImeSend();
     }, 0);
   };
   const endSendPress = (button: HTMLButtonElement, pointerId: number) => {
@@ -771,9 +1232,6 @@ export function Composer({
     }, SEND_CLICK_SUPPRESS_MS);
   };
   const sendPointerDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
-    if (sendClickReset.current !== null) window.clearTimeout(sendClickReset.current);
-    sendClickReset.current = null;
-    suppressSendClick.current = false;
     if (e.pointerType === 'mouse' || !canSend) return;
     // On phones, letting the button take focus can make the keyboard close and swallow the click.
     e.preventDefault();
@@ -791,8 +1249,11 @@ export function Composer({
     if (!press || press.pointerId !== e.pointerId) return;
     e.preventDefault();
     const target = document.elementFromPoint(e.clientX, e.clientY);
+    const rect = e.currentTarget.getBoundingClientRect();
+    const nearButton = e.clientX >= rect.left - SEND_TAP_SLOP && e.clientX <= rect.right + SEND_TAP_SLOP
+      && e.clientY >= rect.top - SEND_TAP_SLOP && e.clientY <= rect.bottom + SEND_TAP_SLOP;
     endSendPress(e.currentTarget, e.pointerId);
-    if (!press.moved && target && e.currentTarget.contains(target)) void submit();
+    if (!press.moved && ((target && e.currentTarget.contains(target)) || nearButton)) void submit();
   };
   const sendPointerCancel = (e: ReactPointerEvent<HTMLButtonElement>) => {
     if (sendPress.current?.pointerId === e.pointerId) {
@@ -834,6 +1295,11 @@ export function Composer({
       if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); chooseMention(mentionRows[mentionActive] ?? mentionRows[0]); return; }
     }
     if (menuKeyDown(e)) return;
+    if (e.key === 'Escape' && onEscape && !isImeComposing(e)) {
+      e.preventDefault();
+      onEscape();
+      return;
+    }
     // Desktop: Enter sends, Shift+Enter inserts a newline. Touch keyboards get the send button instead.
     const fine = typeof window !== 'undefined' && window.matchMedia?.('(pointer: fine)').matches;
     if (fine && e.key === 'Enter' && !e.shiftKey && !isImeComposing(e)) {
@@ -844,10 +1310,18 @@ export function Composer({
 
   const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     const files = [...e.clipboardData.files];
-    if (files.some((f) => f.type.startsWith('image/') || isVideo(f))) {
+    if (files.length) {
       e.preventDefault();
       void addFiles(files);
+      return;
     }
+    if (referencePaste.paste(e)) return;
+    // Old copied passages remain notes, but their text alone never creates permission.
+    const quote = pastedQuote(e.clipboardData.getData('text/plain'));
+    if (!quote) return;
+    e.preventDefault();
+    const source = quote.threadId && quote.turnId ? quoteSource?.(quote.threadId, quote.turnId) : undefined;
+    updateDraft({ notes: [...draftRef.current.notes, { id: noteId(), quote: quote.text, comment: '', ...(source ? { source } : {}) }] });
   };
 
   const hasFiles = (e: DragEvent) => [...e.dataTransfer.types].includes('Files');
@@ -859,7 +1333,7 @@ export function Composer({
   };
 
   return (
-    <div className={`composer${voiceControls ? ' voice-composer' : ''}`}>
+    <div className={`composer${voiceControls ? ' voice-composer' : ''}${className ? ` ${className}` : ''}`}>
       <div className="composer-anchor">
         {menuOpen && (
           <div className={`command-menu${addOpen && catalog !== 'all' ? ' catalog-menu' : ''}`} ref={paletteRef}>
@@ -879,7 +1353,7 @@ export function Composer({
               const plan = isAction && row.action.id === 'composer:plan';
               const writing = isAction && row.action.id === 'composer:writing';
               const checked = plan ? planMode?.active : writing ? writingMode?.active : undefined;
-              const Icon = isAction ? row.action.id === 'composer:attach' ? IconPaperclip : plan ? IconList : writing ? IconPen : row.action.id.startsWith('composer:goal:') ? IconTarget : (ACTION_ICONS[row.action.id] ?? IconSlash) : row.command.kind === 'skill' ? IconSparkle : IconSlash;
+              const Icon = isAction ? row.action.id === 'composer:attach' ? IconPaperclip : row.action.id === 'composer:collaboration' ? IconAgents : plan ? IconList : writing ? IconPen : row.action.id.startsWith('composer:goal:') ? IconTarget : row.action.id === 'composer:supervise' ? IconRefresh : (ACTION_ICONS[row.action.id] ?? IconSlash) : row.command.kind === 'skill' ? IconSparkle : IconSlash;
               return (
                 <button
                   key={isAction ? `a-${row.action.id}` : `c-${row.command.name}`}
@@ -922,7 +1396,7 @@ export function Composer({
           </div>
         )}
 
-        {banner}
+        {typeof banner === 'function' ? banner(takeDraft) : banner}
         {taker && <div className="takeover-note" role="status">
           <IconHand size={14} />
           <span>{t('composer.takeover', takeover!.from, taker.label)}</span>
@@ -932,13 +1406,28 @@ export function Composer({
         <div
           ref={boxRef}
           className={`composer-box${dragOver ? ' drag-over' : ''}${collapsed ? ' collapsed' : ''}`}
+          onPointerMove={(e) => {
+            if (e.pointerType !== 'mouse') return;
+            const r = e.currentTarget.getBoundingClientRect();
+            e.currentTarget.style.setProperty('--lg-mx', `${e.clientX - r.left}px`);
+            e.currentTarget.style.setProperty('--lg-my', `${e.clientY - r.top}px`);
+          }}
           onPointerDownCapture={(e) => {
+            if (sendClickReset.current !== null) window.clearTimeout(sendClickReset.current);
+            sendClickReset.current = null;
+            suppressSendClick.current = false;
             if (e.pointerType === 'mouse') return;
             if (boxPress.current !== null) window.clearTimeout(boxPress.current);
             boxPress.current = window.setTimeout(endBoxPress, 1500);
           }}
-          onClickCapture={() => {
+          onClickCapture={(e) => {
             if (boxPress.current !== null) window.setTimeout(endBoxPress, 0);
+            // Queuing on pointerup unmounts the send button before the browser's compatibility
+            // click arrives, sliding adjacent bar controls under the finger.
+            if (e.detail !== 0 && suppressSendClick.current) {
+              e.preventDefault();
+              e.stopPropagation();
+            }
           }}
           onFocus={() => {
             leaving.current?.();
@@ -948,7 +1437,7 @@ export function Composer({
           onBlur={(e) => {
             // A tap on a button in the box moves the focus to it; the box stays whole so the
             // change of shape cannot pull the button out from under the finger.
-            if (!e.currentTarget.contains(e.relatedTarget) && boxPress.current === null) leave();
+            if (!ownsTarget(e.relatedTarget) && boxPress.current === null) leave();
           }}
           onDragOver={(e) => {
             if (!hasFiles(e)) return;
@@ -959,7 +1448,15 @@ export function Composer({
             if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragOver(false);
           }}
           onDrop={onDrop}
+          onPaste={(e) => {
+            if (e.defaultPrevented) return;
+            const files = [...e.clipboardData.files];
+            if (!files.length) return;
+            e.preventDefault();
+            void addFiles(files);
+          }}
         >
+          <span className="composer-sheen" aria-hidden="true" />
           {header && <div className="composer-context">{header}</div>}
 
           {modelQueueNotice && (
@@ -977,10 +1474,11 @@ export function Composer({
                 <div key={q.id} className="queue-entry">
                 <div className="queue-item">
                   <span className={`queue-badge${q.error ? ' failed' : ''}`}>{t(q.error ? 'composer.notSent' : 'composer.queue')}</span>
-                  <span className="queue-text" title={q.text}>
-                    {q.text || (q.targets?.length ? t('app.collab') : q.videos ? t('videos.video') : t('images.image'))}
+                  <span className={`queue-text${q.channel?.parts ? ' parts' : ''}`} title={referencePreview(q.text)}>
+                    {q.channel?.parts ? channelRows(q.channel, q.text).map((row, index) => <span key={index} className={row.kind === 'note' ? 'muted' : undefined}>{index > 0 && ' · '}{row.text}</span>) : referencePreview(q.text) || (q.targets?.length ? t('app.collab') : q.files ? t('uploads.file') : q.videos ? t('videos.video') : t('images.image'))}
                     {q.images > 0 && q.text && <span className="muted"> · {t('composer.images', q.images)}</span>}
                     {!!q.videos && <span className="muted"> · {t('composer.videos', q.videos!)}</span>}
+                    {!!q.files && <span className="muted"> · {t('composer.files', q.files!)}</span>}
                   </span>
                   {!!q.targets?.length && <span className="queue-targets" title={t('composer.queueTargets', q.targets.join(', '))} aria-label={t('composer.queueTargets', q.targets.join(', '))}><span className="queue-target-names">@{q.targets.join(', ')}</span><span className="queue-target-count">{t('composer.queueTargetCount', q.targets.length)}</span></span>}
                   <button type="button" className="queue-now" title={t(q.error ? 'common.retry' : 'composer.sendNowHint')} onClick={() => onSendQueuedNow(q.id)}>
@@ -1018,9 +1516,13 @@ export function Composer({
                 </div>
               ))}
               {videos.map(video => <div key={video.id} className="attachment video-attachment">
-                <button type="button" className="video-card" aria-label={t('composer.previewVideo', video.name)} onClick={() => setVideoPreview(video)}>
-                  <IconPlay size={20} /><span><span className="video-name">{video.name}</span><span className="video-size">{t('videos.video')} · {sizeLabel(video.file.size)}</span></span>
-                </button>
+                {isPlayable(video)
+                  ? <button type="button" className="video-card" aria-label={t('composer.previewVideo', video.name)} onClick={() => setVideoPreview(video)}>
+                    <IconPlay size={20} /><span><span className="video-name">{video.name}</span><span className="video-size">{t('videos.video')} · {sizeLabel(video.file.size)}</span></span>
+                  </button>
+                  : <div className="video-card file-card" title={video.name}>
+                    <IconFile size={20} /><span><span className="video-name">{video.name}</span><span className="video-size">{sizeLabel(video.file.size)}</span></span>
+                  </div>}
                 <button type="button" className="attachment-remove" aria-label={t('composer.remove', video.name)} onClick={() => { URL.revokeObjectURL(video.previewUrl); setVideos(current => current.filter(v => v.id !== video.id)); }}><IconClose size={12} /></button>
               </div>)}
               {Array.from({ length: preparing }, (_, i) => (
@@ -1029,29 +1531,96 @@ export function Composer({
             </div>
           )}
 
+          <ReferenceChips references={references} onRemove={id => updateDraft({ references: (draftRef.current.references ?? []).filter(value => value.id !== id) })} />
           {notes.length > 0 && (
             <div className="notes" aria-label={t('composer.notes', notes.length)}>
-              {notes.map((n, i) => (
-                <div key={n.id} className="note-strip">
+              {notes.map((n, i) => {
+                const imgLabel = n.image ? noteImageLabel(n.image, t('composer.quotedImage')) : '';
+                const imgFile = n.image?.kind === 'file' ? n.image.path : n.image?.kind === 'url' ? n.image.url : n.file;
+                const editing = editingNoteId === n.id;
+                const commitComment = () => {
+                  const trimmed = editingComment.trim();
+                  setEditingNoteId(null);
+                  if (trimmed === n.comment) return;
+                  updateDraft({ notes: draftRef.current.notes.map((value) => (value.id === n.id ? { ...value, comment: trimmed } : value)) });
+                };
+                return (
+                <div key={n.id} className={`note-strip${n.image ? ' has-thumb' : ''}`}>
                   <span className="note-num">{i + 1}</span>
+                  {n.image && (
+                    <NoteImageThumb
+                      image={n.image}
+                      loadFile={noteImages?.loadFile}
+                      loadImage={noteImages?.loadImage}
+                      onOpen={(url, name) => setNotePreview({ noteId: n.id, url, name })}
+                    />
+                  )}
                   <span className="note-body">
-                    {n.file && <span className="note-file" title={n.file}>{n.file}</span>}
-                    <span className="note-quote" title={n.quote}>
-                      {n.quote}
+                    {imgFile && <span className="note-file" title={imgFile}>{imgFile}</span>}
+                    <span className="note-quote" title={n.quote || imgLabel}>
+                      {n.quote || imgLabel}
                     </span>
-                    {n.comment && <span className="note-comment">{n.comment}</span>}
+                    {editing ? (
+                      <input
+                        autoFocus
+                        type="text"
+                        className="note-edit-input"
+                        value={editingComment}
+                        placeholder={t('composer.noteCommentPlaceholder')}
+                        aria-label={t('composer.editNoteComment')}
+                        onChange={(e) => setEditingComment(e.target.value)}
+                        onBlur={commitComment}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !isImeComposing(e)) {
+                            e.preventDefault();
+                            commitComment();
+                            ref.current?.focus();
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setEditingNoteId(null);
+                            ref.current?.focus();
+                          }
+                        }}
+                      />
+                    ) : (
+                      n.comment && <span className="note-comment">{n.comment}</span>
+                    )}
                   </span>
+                  {n.image && (
+                    <button
+                      type="button"
+                      className="note-edit-btn"
+                      aria-label={t('composer.editNoteComment')}
+                      title={t('composer.editNoteComment')}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        if (editing) {
+                          commitComment();
+                        } else {
+                          setEditingNoteId(n.id);
+                          setEditingComment(n.comment);
+                        }
+                      }}
+                    >
+                      <IconEdit size={13} />
+                    </button>
+                  )}
                   <button
                     type="button"
                     className="quote-remove"
                     aria-label={t('composer.removeNote', i + 1)}
                     title={t('composer.removeNoteTitle')}
-                    onClick={() => setNotes((prev) => prev.filter((x) => x.id !== n.id))}
+                    onClick={() => {
+                      if (editingNoteId === n.id) setEditingNoteId(null);
+                      if (notePreview?.noteId === n.id) setNotePreview(null);
+                      updateDraft({ notes: draftRef.current.notes.filter(value => value.id !== n.id) });
+                    }}
                   >
                     <IconClose size={13} />
                   </button>
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
@@ -1074,7 +1643,7 @@ export function Composer({
             rows={1}
             value={text}
             placeholder={dragOver ? t('composer.drop') : collapsed && running ? t('composer.appendOne') : placeholder}
-            onChange={(e) => { setText(e.target.value); readSelection(e.target); }}
+            onChange={(e) => { updateDraft({ text: e.target.value }, false); readSelection(e.target); }}
             onCompositionStart={() => { composing.current = true; }}
             onCompositionEnd={compositionEnd}
             onSelect={(e) => readSelection(e.currentTarget)}
@@ -1085,22 +1654,31 @@ export function Composer({
             aria-expanded={menuOpen || mentionOpen}
             aria-autocomplete="list"
           />
+          {argHint && ghostStyle && <div className="composer-ghost" aria-hidden="true" style={ghostStyle}>
+            <span className="composer-ghost-typed">{text}</span>{text.endsWith(' ') ? '' : ' '}{argHint}
+          </div>}
 
           {/* One line per agent brought in: what is written there is for that one alone. */}
           {mentions.length > 0 && (
             <div className="coord-rows">
               {mentions.map((m, i) => (
                 <div className="coord-row" key={`${m.kind}:${m.id}:${i}`}>
-                  {m.kind === 'member' ? (
-                    <span className="coord-row-name">@{m.label}</span>
-                  ) : (
-                    <Popover label={t('composer.memberDir')} triggerClassName="coord-row-name" triggerTitle={t('composer.pickDir')} trigger={<span>@{m.label}{m.cwd ? ` · ${m.cwd.split('/').pop()}` : m.host ? ` · ${t('composer.pickDir')}` : ''}</span>}>
+                  <span className="coord-row-name" title={m.label}>@{m.name ?? m.label}</span>
+                  {m.kind === 'agent' && (
+                    <Popover label={t('composer.memberDir')} triggerClassName={`coord-row-where${m.cwd ? ' set' : ''}`} triggerTitle={m.cwd ?? t('composer.pickDir')} triggerLabel={t('composer.pickDir')}
+                      trigger={<>
+                        {m.machine ? <IconComputer size={14} /> : <IconFolder size={14} />}
+                        {m.machine && <span className="coord-row-machine">{m.machine}</span>}
+                        {(m.cwd || m.machine) && <span className="coord-row-dir">{m.cwd ? m.cwd.split('/').pop() : t('composer.pickDirShort')}</span>}
+                      </>}>
                       {close => <>
                         {(m.directories ?? mentionDirectories).map(dir => <button className="pop-item compact" role="menuitemradio" aria-checked={m.cwd === dir} key={dir} onClick={() => { setMentions(prev => prev.map(v => v === m ? { ...v, cwd: dir } : v)); close(); }}>{dir}</button>)}
                         {m.host && onBrowseMentionDir && <button className="pop-item compact" onClick={() => { close(); onBrowseMentionDir(m, cwd => setMentions(prev => prev.map(v => v.kind === m.kind && v.id === m.id ? { ...v, cwd } : v))); }}>{t('composer.browseDir')}</button>}
                       </>}
                     </Popover>
                   )}
+                  <span className="coord-row-tools">{m.kind === 'agent' && mentionExtra?.(m)}</span>
+                  <button type="button" className="icon-btn coord-row-close" aria-label={t('composer.remove', m.label)} onClick={() => setMentions(prev => prev.filter(v => v !== m))}><IconClose size={13} /></button>
                   <textarea
                     ref={(el) => { taskRefs.current[i] = el; }}
                     rows={1}
@@ -1114,8 +1692,6 @@ export function Composer({
                       if (e.key === 'Enter' && !e.shiftKey && !isImeComposing(e)) { e.preventDefault(); ref.current?.focus(); }
                     }}
                   />
-                  {m.kind === 'agent' && mentionExtra?.(m)}
-                  <button type="button" className="icon-btn" aria-label={t('composer.remove', m.label)} onClick={() => setMentions(prev => prev.filter(v => v !== m))}><IconClose size={13} /></button>
                 </div>
               ))}
             </div>
@@ -1125,7 +1701,7 @@ export function Composer({
             <input
               ref={fileRef}
               type="file"
-              accept={`image/*,${VIDEO_ACCEPT}`}
+              accept={uploadsBlocked ? 'image/*' : undefined}
               multiple
               hidden
               onChange={(e) => {
@@ -1133,9 +1709,22 @@ export function Composer({
                 e.target.value = ''; // so picking the same file again fires a change
               }}
             />
-            {narrow ? <Popover
+            {directAttach ? (
+              <button
+                ref={addRef}
+                type="button"
+                className="tool-btn icon-only composer-add"
+                aria-label={t('actions.forkAddImage')}
+                title={attachBlocked ? t('composer.attachBlocked', attachBlocked) : attachNote ?? t('actions.forkAddImage')}
+                disabled={disabled || menuBusy || busy || Boolean(attachmentsBlocked) || (Boolean(uploadsBlocked) && Boolean(attachBlocked))}
+                onClick={() => fileRef.current?.click()}
+              >
+                <IconPlus size={20} />
+              </button>
+            ) : narrow ? <Popover
+              triggerRef={addRef}
               label={t('composer.addAndMode')}
-              triggerClassName="tool-btn icon-only composer-add"
+              triggerClassName={`tool-btn icon-only composer-add${collaborationActive ? ' on' : ''}`}
               triggerLabel={t('composer.addAndMode')}
               triggerTitle={t('composer.addAndModeHint')}
               panelClassName="composer-add-menu"
@@ -1143,13 +1732,22 @@ export function Composer({
               disabled={disabled || menuBusy || busy}
             >
               {close => <ComposerMenu close={close} commands={commands} planMode={planMode} writingMode={writingMode} goal={goal} running={running}
+                collaboration={collaboration ? { active: !!collaborationActive, open: () => setCollaborationSignal(value => value + 1) } : undefined}
                 attachDisabled={Boolean(attachmentsBlocked)}
                 attachTitle={attachBlocked ? t('composer.attachBlocked', attachBlocked) : attachNote ?? t('composer.attachHint')}
-                onAttach={() => fileRef.current?.click()} onGoal={chooseGoal} onBrowse={browse} />}
-            </Popover> : <button ref={addRef} type="button" className="tool-btn icon-only composer-add"
+                onReference={referenceSource ? () => openReferences() : undefined}
+                onAttach={() => fileRef.current?.click()} onGoal={chooseGoal} onSupervise={supervise ? chooseSupervise : undefined} onBrowse={browse} />}
+            </Popover> : <button ref={addRef} type="button" className={`tool-btn icon-only composer-add${collaborationActive ? ' on' : ''}`}
               aria-label={t('composer.addAndMode')} aria-haspopup="listbox" aria-expanded={addOpen} title={t('composer.addActionsSkills')} disabled={disabled || menuBusy || busy}
               onClick={() => { setCatalog('all'); setAddQuery(''); setAddOpen(!addOpen); setDismissed(true); }}><IconPlus size={20} /></button>}
-            {/* Plan mode is a pill of its own: what is on shows, and × takes it off. */}
+            {referenceSource && <Popover key={scope} label={t('references.add')} triggerLabel={t('references.add')} triggerClassName="tool-btn icon-only"
+              trigger={<span aria-hidden="true">@</span>} openSignal={referenceSignal} panelClassName="context-picker-panel" disabled={disabled || busy}>
+              {close => <ReferencePicker source={referenceSource} scope={scope} initialQuery={referenceQuery} agents={mentionOptions.filter(m => !mentions.some(v => v.id === m.id && v.kind === m.kind))}
+                onPending={value => { if (scopeRef.current === scope) setPickerPending(value); }}
+                onAgent={agent => { close(); chooseMention(agent); }} onPick={reference => { if (scopeRef.current !== scope) return; close(); chooseReference(reference); }} />}
+            </Popover>}
+            {!collapsed && left}
+            {/* Only active modes take space; their compact marks can turn them off. */}
             {planMode?.active && (
               <button
                 type="button"
@@ -1163,37 +1761,27 @@ export function Composer({
                 <IconClose size={13} />
               </button>
             )}
-            {!collapsed && <>
-              {collaboration?.(mention => chooseMention(mention, false), mentions)}
-              {left}
-            </>}
             <div className="spacer" />
             {!collapsed && right}
             {composerActions}
-            {running && (
+            {running && !slow && (
               <button className="send-btn stop" onClick={onStop} aria-label={t('composer.stop')} title={t('composer.stopTurn')}>
                 <IconStop size={16} />
               </button>
             )}
-            {/* While a turn runs the send button appears only once there is something to queue. */}
-            {(voiceControls ? hasContent : !running || hasContent) && (
+            {/* While a turn runs the send button appears on the right once there is something to queue;
+                the composer's click-capture guard suppresses any ghost click sliding onto stop after send unmounts. */}
+            {(voiceControls ? hasContent || slow : !running || hasContent || slow) && (
               <button
                 className={`send-btn${slow ? ' sending' : ''}`}
                 onPointerDown={sendPointerDown}
                 onPointerMove={sendPointerMove}
                 onPointerUp={sendPointerUp}
                 onPointerCancel={sendPointerCancel}
-                onClick={(e) => {
-                  // Keyboard and assistive activation have no pointer click count.
-                  if (e.detail !== 0 && suppressSendClick.current) {
-                    e.preventDefault();
-                    return;
-                  }
-                  void submit();
-                }}
+                onClick={() => { void submit(); }}
                 disabled={!canSend}
-                aria-label={slow ? t('composer.sending') : taker ? t('composer.takeoverSend', taker.label) : running && !immediate ? t('composer.queueSend') : t('common.send')}
-                title={slow ? t('composer.sendingEllipsis') : taker ? t('composer.takeoverSend', taker.label) : queueFull ? t('composer.queueMax', MAX_QUEUED) : running ? immediate ? t('composer.goalNow') : t('composer.afterTurn') : undefined}
+                aria-label={slow ? t('composer.sending') : taker ? t('composer.takeoverSend', taker.label) : running && !immediate ? t('composer.queueSend') : sendLabel ? sendLabel(hasContent) : t('common.send')}
+                title={slow ? t('composer.sendingEllipsis') : taker ? t('composer.takeoverSend', taker.label) : queueFull ? t('composer.queueMax', MAX_QUEUED) : running ? immediate ? t('composer.goalNow') : t('composer.afterTurn') : sendLabel?.(hasContent)}
               >
                 {slow ? <span className="send-spinner" aria-hidden="true" /> : <IconSend size={16} />}
               </button>
@@ -1202,8 +1790,10 @@ export function Composer({
         </div>
       </div>
       {voiceControls}
+      {collaboration?.(mention => chooseMention(mention, false), mentions, addRef, collaborationSignal)}
       {videoPreview && <VideoPreview url={videoPreview.previewUrl} name={videoPreview.name} onClose={() => setVideoPreview(null)} />}
       {preview && <Lightbox url={preview.previewUrl} name={preview.name} onClose={() => setPreview(null)} />}
+      {notePreview && <Lightbox url={notePreview.url} name={notePreview.name} onClose={() => setNotePreview(null)} />}
     </div>
   );
 }

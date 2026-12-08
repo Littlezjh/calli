@@ -1,7 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { channelRows, turnChannel } from '../src/timeline.js';
 import {
   buildTimeline,
+  errorSummary,
+  stepCommand,
   compactionLabel,
   coordinationNote,
   deliveredPreview,
@@ -11,12 +14,13 @@ import {
   runSummary,
   splitThinking,
   splitUserQuote,
-  thinkingPreview,
   stepDurationLabel,
+  stepFile,
   stepStatusLabel,
   stepTitle,
   toMarkdown,
   turnPreviews,
+  workHasFollowingOutput,
   workSections,
   withQuote,
   withNotes,
@@ -81,6 +85,28 @@ test('terminal-only and repeated compactions survive replay with turn-scoped ide
   assert.equal(compactionLabel(entry), '上下文已压缩');
 });
 
+test('the context panel data: usage readings and the latest request sample', () => {
+  const events = [
+    ev('usage.updated', { used: 1000, size: 200000 }),
+    // Turn samples summarize a whole turn and never pose as one request.
+    ev('usage.sample', { scope: 'turn', input: 900, output: 100 }),
+    ev('usage.sample', { scope: 'request', input: 500, cacheRead: 400, cacheWrite: 60, output: 40, reasoning: 10, model: 'fixture-model' }),
+    // A sample without a single valid number carries nothing and is ignored.
+    ev('usage.sample', { scope: 'update', input: 'junk', output: -5 }),
+    ev('context.compaction', { id: 'c1', status: 'completed', automatic: true }),
+    // An explicit unknown reading invalidates the measurement, e.g. after compaction.
+    ev('usage.updated', { used: null, size: 200000 }),
+  ];
+  const first = buildTimeline(events);
+  assert.equal(first.usage, null);
+  assert.deepEqual(first.lastSample, { scope: 'request', model: 'fixture-model', input: 500, cacheRead: 400, cacheWrite: 60, output: 40, reasoning: 10 });
+
+  // A later update sample takes over as the latest request reading.
+  const later = buildTimeline([...events, ev('usage.sample', { scope: 'update', output: 7 })]);
+  assert.deepEqual(later.lastSample, { scope: 'update', output: 7 });
+  assert.equal(later.usage, null);
+});
+
 test('collaboration turns expose their source and hide runtime instructions', () => {
   const tl = buildTimeline([ev('turn.started', { text: 'internal instructions', displayText: '来自 审查成员 的结果\n\n状态：本轮已返回，仍需验收\n完成', coordination: { from: 'reviewer' } })]);
   const item = tl.items[0];
@@ -97,6 +123,7 @@ test('a delivered message is split into who sent it, how it went and its text', 
   assert.deepEqual(coordinationNote('来自 w 的结果\n\n无法启动任务：x'), { note: { from: 'w', kind: 'result', failed: false }, text: '无法启动任务：x' });
   assert.deepEqual(coordinationNote('something else'), { note: { from: '', kind: 'result', failed: false }, text: 'something else' });
   assert.equal(deliveredPreview('## 结论\n\n- **没有**问题\n| a | b |\n|---|---|\n1. `x` 要改'), '结论 没有问题 x 要改');
+  assert.equal(deliveredPreview('已在 [api.test.ts:3426](/tmp/x/api.test.ts#L3426) 补上 ![图](a.png)'), '已在 api.test.ts:3426 补上 图');
 });
 
 test('user text and streamed assistant text are grouped per turn', () => {
@@ -152,6 +179,54 @@ test('tool.update changes status without creating a new step', () => {
   assert.equal(tl.running, true);
 });
 
+test('a command that surfaced as "Terminal" takes its name and input from the update that names it', () => {
+  seq = 0;
+  const tl = buildTimeline([
+    ev('turn.started', { text: 'x' }),
+    ev('tool.start', { id: 's', title: 'Terminal', kind: 'execute', input: {} }),
+    ev('tool.update', { id: 's', title: 'npm test', kind: 'execute', input: { command: 'npm test', description: 'Run tests' } }),
+    ev('tool.end', { id: 's', status: 'completed', output: '2 passing' }),
+  ]);
+  const work = tl.items[1];
+  const step = work.kind === 'work' ? work.steps[0] : undefined;
+  assert.equal(step && stepTitle(step), '运行了 npm test');
+  assert.equal(step && stepCommand(step), 'npm test');
+  assert.equal(step?.output, '2 passing');
+  assert.equal(stepCommand({ kind: 'read', input: { command: 'x' } }), null, 'only a command run has a command line');
+  assert.equal(stepCommand({ kind: 'execute', input: {} }), null);
+});
+
+test('a row offers the one file its call read or wrote, and nothing for several, none or another kind of call', () => {
+  const diffs = [{ path: '/work/a.ts', oldText: null, newText: 'x', added: 1, removed: 0 }];
+  assert.equal(stepFile({ kind: 'read', input: { file_path: '/work/a.ts', offset: 12 }, diffs: [] }), '/work/a.ts');
+  assert.equal(stepFile({ kind: 'edit', input: { path: 'src/a.ts' }, diffs: [{ ...diffs[0]!, path: 'src/a.ts' }] }), 'src/a.ts');
+  assert.equal(stepFile({ kind: 'edit', diffs }), '/work/a.ts', 'a change shown as its diff names its file where the input is a list');
+  assert.equal(stepFile({ kind: 'edit', input: { changes: [{ path: '/work/a.ts' }, { path: '/work/b.ts' }] }, diffs: [...diffs, { ...diffs[0]!, path: '/work/b.ts' }] }), null);
+  assert.equal(stepFile({ kind: 'create', input: { revisedPrompt: 'a cat' }, diffs: [] }), null, 'a generated picture is no file on disk');
+  assert.equal(stepFile({ kind: 'search', input: { path: '/work', pattern: 'goalId' }, diffs: [] }), null);
+  assert.equal(stepFile({ kind: 'execute', input: { command: 'cat a.ts', cwd: '/work' }, diffs: [] }), null);
+  assert.equal(stepFile({ kind: 'read', diffs: [] }), null);
+});
+
+test('a finished call read back from the history, which keeps a title and no input, still offers its file', () => {
+  const change = (path: string) => ({ path, added: 1, removed: 0, detail: { turnId: 't1', id: 9, version: 10 } });
+  assert.equal(stepFile({ kind: 'read', title: 'packages/web/src/App.tsx', diffs: [] }), 'packages/web/src/App.tsx');
+  assert.equal(stepFile({ kind: 'edit', title: '/work/a.ts', files: [change('/work/a.ts')], diffs: [] }), '/work/a.ts');
+  assert.equal(stepFile({ kind: 'edit', title: '/work/a.ts, /work/b.ts 等 2 个文件', files: [change('/work/a.ts'), change('/work/b.ts')], diffs: [] }), null, 'a change to several files offers none of them');
+  assert.equal(stepFile({ kind: 'edit', title: 'Edit notes.md', diffs: [] }), null, 'a title that says more than the path is not followed');
+  assert.equal(stepFile({ kind: 'read', title: 'ls src', input: { path: 'src' }, diffs: [] }), null, 'a listed folder is no file to open');
+  assert.equal(stepFile({ kind: 'create', title: '图片', diffs: [] }), null);
+  assert.equal(stepFile({ kind: 'read', title: 'src/Makefile', diffs: [] }), 'src/Makefile');
+  seq = 0;
+  const tl = buildTimeline([
+    ev('turn.started', { text: 'look' }),
+    ev('history.tool.start', { id: 'h1', kind: 'read', title: 'packages/web/src/App.tsx', status: 'completed' }),
+    ev('turn.done', { stopReason: 'end_turn' }),
+  ]);
+  const work = tl.items.find((item) => item.kind === 'work');
+  assert.equal(work?.kind === 'work' && stepFile(work.steps[0]!), 'packages/web/src/App.tsx', 'the row the history builds offers the file its title names');
+});
+
 test('approval is shown and its decision is attached when resolved', () => {
   seq = 0;
   const tl = buildTimeline([
@@ -169,6 +244,35 @@ test('turn.error adds an error item and clears running', () => {
   const tl = buildTimeline([ev('turn.started', { text: 'x' }), ev('turn.error', { message: 'boom' })]);
   assert.equal(tl.running, false);
   assert.equal(tl.items.at(-1)?.kind, 'error');
+});
+
+test('provider errors get short truthful summaries without losing their original details', () => {
+  const examples: [string, RegExp][] = [
+    ['API error (attempt 2): UNAVAILABLE (code 503): No capacity available for model gemini-3.8-flash-high on the server', /服务繁忙.*503/],
+    ['529 {"error":{"type":"overloaded_error","message":"Overloaded"}}', /服务繁忙.*529/],
+    ['Error code: 429 - {"error":{"code":"insufficient_quota"}}', /额度用尽.*429/],
+    ['HTTP 429: rate_limit_exceeded', /请求受限.*429/],
+    ['401 Incorrect API key provided', /认证\/访问.*401/],
+    ['HTTP 403 Forbidden', /认证\/访问.*403/],
+    ['maximum context length exceeded', /上下文超限/],
+    ['Error code: 500 Internal Server Error', /服务异常.*500/],
+    ['fetch failed: ECONNRESET', /连接异常/],
+    ['Could not read /tmp/503/output.txt', /^本轮出错$/],
+    ['disk quota exceeded', /^本轮出错$/],
+    ['unknown failure with a long diagnostic', /^本轮出错$/],
+  ];
+  for (const [message, expected] of examples) {
+    const { items } = buildTimeline([ev('turn.started'), ev('turn.error', { message })]);
+    const item = items.at(-1);
+    assert.ok(item?.kind === 'error');
+    assert.match(item.summary!, expected);
+    assert.equal(item.detail, message);
+    assert.equal(item.message, message);
+    assert.equal(item.planExhausted, undefined, 'presentation never changes eligibility for a handover');
+  }
+  assert.match(errorSummary({ code: 'permission_refused', message: '503' }), /操作未获批准/);
+  assert.match(errorSummary({ code: 'interrupted' }), /重启中断/);
+  assert.equal(errorSummary({ code: 'plan_exhausted', message: 'HTTP 429' }), '额度用尽');
 });
 
 test('lastSeq tracks the highest seq seen so the stream can resume', () => {
@@ -386,7 +490,7 @@ test('a turn refused for lack of permission explains the way out; other errors a
   assert.equal(errors[1], 'quota exceeded');
 });
 
-import { imagePathsIn, usageSummary } from '../src/timeline.js';
+import { imagePathsIn, imagePlaces, usageSummary } from '../src/timeline.js';
 
 test('a plan is one item per turn, updated in place, and does not open a work group', () => {
   seq = 0;
@@ -436,6 +540,13 @@ test('unknown context clears the previous reading and a later measurement restor
   assert.deepEqual(buildTimeline(events).usage, { used: 12000, size: 258400 });
 });
 
+test('imagePlaces says where each picture is first named, in reading order', () => {
+  const text = 'First ![a](out/a.png) then:\n\n- see /work/b.jpg\n- and [again](out/a.png)';
+  assert.deepEqual(imagePlaces(text), [{ path: 'out/a.png', at: text.indexOf('![a]') }, { path: '/work/b.jpg', at: text.indexOf('/work/b.jpg') }]);
+  // A link cut out of the text does not make the word after it stand alone.
+  assert.deepEqual(imagePathsIn('word[x](a.png)b.png'), ['a.png']);
+});
+
 test('imagePathsIn finds local image files in an answer and leaves web addresses alone', () => {
   assert.deepEqual(imagePathsIn('Saved to /work/app/out/chart.png and also `docs/logo.webp`.'), ['/work/app/out/chart.png', 'docs/logo.webp']);
   assert.deepEqual(imagePathsIn('![the chart](out/chart.png "Chart")\n\n![remote](https://example.com/a.png)'), ['out/chart.png']);
@@ -445,7 +556,7 @@ test('imagePathsIn finds local image files in an answer and leaves web addresses
   assert.deepEqual(imagePathsIn('https://example.com/pic.png and http://x.test/a/b.jpg'), [], 'part of a URL is not a path');
   assert.deepEqual(imagePathsIn('edit main.ts and style.css, then run npm test'), []);
   assert.deepEqual(imagePathsIn('a.png a.png A.PNG'), ['a.png', 'A.PNG'], 'each file once');
-  assert.equal(imagePathsIn(Array.from({ length: 20 }, (_, i) => `shot-${i}.png`).join(' ')).length, 6, 'no more than six');
+  assert.equal(imagePathsIn(Array.from({ length: 20 }, (_, i) => `shot-${i}.png`).join(' ')).length, 16, 'no more than sixteen');
   assert.deepEqual(imagePathsIn(''), []);
   assert.deepEqual(imagePathsIn('[截图](</tmp/report/截图 (1).png>)'), ['/tmp/report/截图 (1).png']);
   assert.deepEqual(imagePathsIn('[截图](/tmp/report/a%20b.png) [missing.png](https://example.com/a.png)'), ['/tmp/report/a b.png']);
@@ -519,8 +630,12 @@ test('stepTitle puts a verb first and stepStatusLabel shows the state', () => {
   assert.equal(stepStatusLabel({ ...base, kind: 'execute', status: 'completed', startedAt: '2026-10-10T00:00:00.000Z', endedAt: '2026-10-10T00:00:00.900Z' }), '0.9 秒');
   assert.equal(stepStatusLabel({ ...base, kind: 'read', status: 'in_progress' }), '运行中');
   assert.equal(stepStatusLabel({ ...base, kind: 'other', status: 'failed' }), '已结束');
+  assert.equal(stepStatusLabel({ ...base, kind: 'other', status: 'unknown' }), '已结束');
+  assert.equal(stepStatusLabel({ ...base, kind: 'other', status: 'interrupted' }), '已结束');
   assert.equal(stepStatusLabel({ ...base, kind: 'execute', status: 'failed', startedAt: '2026-10-10T00:00:00.000Z', endedAt: '2026-10-10T00:00:00.900Z' }), '0.9 秒');
   assert.equal(stepTitle({ ...base, kind: 'other', status: 'completed' }), 'npm test');
+  // Claude's bridge titles the plan-exit call with this fixed string; the thread speaks its own language.
+  assert.equal(stepTitle({ ...base, kind: 'other', status: 'completed', title: 'Exited Plan Mode' }), '已退出计划模式');
   // A command is named by what it runs; the directory it steps into first says nothing in one line.
   assert.equal(stepTitle({ ...base, kind: 'execute', status: 'completed', title: 'cd /srv/app && git status --short' }), '运行了 git status --short');
   assert.equal(stepTitle({ ...base, kind: 'execute', status: 'completed', title: 'cd "/srv/my app"; ls' }), '运行了 ls');
@@ -638,16 +753,6 @@ test('a turn that says something and ends on a tool call still has an answer: it
   const [, work, answer] = tl.items;
   assert.deepEqual(work.kind === 'work' && work.entries.map((e) => e.kind), ['step']);
   assert.equal(answer.kind === 'assistant' && answer.text, '我来写文件。');
-});
-
-test('thinkingPreview shows where a long thought has got to, not where it began', () => {
-  assert.equal(thinkingPreview([]), '');
-  assert.equal(thinkingPreview(['first.', 'short last.']), 'short last.');
-  const long = `${'start of a long plan '.repeat(20)}and this is the end of it.`;
-  const preview = thinkingPreview(['earlier', long]);
-  assert.ok(preview.startsWith('…') && preview.endsWith('and this is the end of it.'));
-  assert.ok(preview.length < 160);
-  assert.ok(thinkingPreview(['思'.repeat(300)]).length <= 141, 'text without spaces is cut as it is');
 });
 
 test('a tool that finishes after text began still updates the row it started in', () => {
@@ -818,26 +923,38 @@ test('withNotes numbers each passage, with its comment when there is one, and sp
     notes: [{ quote: '写不清楚', comment: '删', file: 'writing/思考是人类的事情.md' }],
     body: '好了',
   });
+  // A passage from an earlier conversation of the chain says where the agent can read it; it comes back too.
+  const source = { threadId: '8241c21f-6958-4f20-8a3b-3cf7d4aa4599', turnId: '9a00ee69-200a-4202-a7ff-90e706016fbb' };
+  const fromEarlier = withNotes([{ quote: '拒收后仍推送', comment: '这个还在吗？', source }], '');
+  assert.equal(fromEarlier, `[注释 1]\n来源：交接前的会话，原文和上下文用 calli history ${source.threadId} --turn ${source.turnId} 读\n> 拒收后仍推送\n评论：这个还在吗？`);
+  assert.deepEqual(splitNotes(fromEarlier), { notes: [{ quote: '拒收后仍推送', comment: '这个还在吗？', source }], body: '' });
   // Anything else is left as it is, including the older single quote.
   assert.deepEqual(splitNotes('> quoted\n\nwhy?'), { notes: [], body: '> quoted\n\nwhy?' });
   assert.deepEqual(splitNotes('see [注释 1] above'), { notes: [], body: 'see [注释 1] above' });
 });
 
-test('a stopped turn says so, keeps what was said, and offers nothing to copy or fork from', () => {
+test('a stopped turn says so, keeps already-streamed text in place, and offers no completed-turn actions', () => {
   seq = 0;
   const tl = buildTimeline([
     // Stopped at once: only the line.
     ev('turn.started', { text: '你好' }, 't1', '2026-10-10T00:00:00.000Z'),
     ev('turn.done', { stopReason: 'cancelled' }, 't1', '2026-10-10T00:00:00.400Z'),
-    // Stopped mid-answer: the words so far are process output, not a final answer.
+    // Stopped mid-answer with no work: stopped marker sits above the partial answer kept in place.
     ev('turn.started', { text: 'hhh' }, 't2', '2026-10-10T00:00:01.000Z'),
     ev('message.delta', { text: '半句' }, 't2', '2026-10-10T00:00:02.000Z'),
     ev('turn.done', { stopReason: 'cancelled' }, 't2', '2026-10-10T00:00:04.000Z'),
-    // Stopped while working: the work block says it and keeps the latest process note.
+    // Stopped after work + trailing text (e.g. a schedule timer with a report already printed):
+    // work stays stopped and trailing text stays visible in the main conversation below it.
     ev('turn.started', { text: 'run' }, 't3', '2026-10-10T00:00:05.000Z'),
     ev('tool.start', { id: 'a', title: 'ls', kind: 'execute', status: 'in_progress' }, 't3', '2026-10-10T00:00:06.000Z'),
     ev('message.delta', { text: '还在处理' }, 't3', '2026-10-10T00:00:06.500Z'),
+    ev('tool.end', { id: 'a', status: 'completed' }, 't3', '2026-10-10T00:00:06.900Z'),
     ev('turn.done', { stopReason: 'cancelled' }, 't3', '2026-10-10T00:00:07.000Z'),
+    // Stopped mid-work after an earlier intermediate note: the earlier note stays inside work in order.
+    ev('turn.started', { text: 'mid' }, 't3b', '2026-10-10T00:00:07.100Z'),
+    ev('message.delta', { text: '过程备注' }, 't3b', '2026-10-10T00:00:07.200Z'),
+    ev('tool.start', { id: 'b', title: 'wait', kind: 'execute', status: 'in_progress' }, 't3b', '2026-10-10T00:00:07.300Z'),
+    ev('turn.done', { stopReason: 'cancelled' }, 't3b', '2026-10-10T00:00:07.500Z'),
     // A turn that finished as usual still gets its row.
     ev('turn.started', { text: 'again' }, 't4', '2026-10-10T00:00:08.000Z'),
     ev('message.delta', { text: 'answer' }, 't4', '2026-10-10T00:00:09.000Z'),
@@ -845,15 +962,18 @@ test('a stopped turn says so, keeps what was said, and offers nothing to copy or
   ]);
   assert.deepEqual(
     tl.items.map((i) => i.kind),
-    ['user', 'stopped', 'user', 'work', 'user', 'work', 'user', 'assistant', 'actions'],
+    ['user', 'stopped', 'user', 'stopped', 'assistant', 'user', 'work', 'assistant', 'user', 'work', 'user', 'assistant', 'actions'],
   );
-  const noteOnly = tl.items[3];
-  assert.equal(noteOnly.kind === 'work' && noteOnly.stopped, true);
-  assert.ok(noteOnly.kind === 'work' && noteOnly.entries.some(e => e.kind === 'note' && e.text === '半句'));
-  const work = tl.items[5];
-  assert.equal(work.kind === 'work' && work.stopped, true);
-  assert.ok(work.kind === 'work' && work.entries.some(e => e.kind === 'note' && e.text === '还在处理'));
-  assert.ok(!tl.items.some(i => i.kind === 'assistant' && (i.text === '半句' || i.text === '还在处理')));
+  const partial = tl.items[4];
+  assert.equal(partial.kind === 'assistant' && partial.text, '半句');
+  assert.equal(partial.kind === 'assistant' && partial.done, true);
+  const workWithTrailing = tl.items[6];
+  const trailingAnswer = tl.items[7];
+  assert.equal(workWithTrailing.kind === 'work' && workWithTrailing.stopped, true);
+  assert.equal(trailingAnswer.kind === 'assistant' && trailingAnswer.text, '还在处理');
+  const midWork = tl.items[9];
+  assert.equal(midWork.kind === 'work' && midWork.stopped, true);
+  assert.ok(midWork.kind === 'work' && midWork.entries.some(e => e.kind === 'note' && e.text === '过程备注'));
   assert.equal(tl.items.filter((i) => i.kind === 'actions').length, 1);
 });
 
@@ -886,6 +1006,26 @@ test('native questions replay answers and cease waiting after cancellation or da
   assert.ok(old && old.kind === 'input');
   assert.deepEqual(old.answer, { cancelled: true, ended: true });
   assert.equal(interrupted.awaitingApproval, false);
+});
+
+test('a plan gate full access answered itself arrives recorded, never waiting', () => {
+  const tl = buildTimeline([
+    ev('turn.started', { text: '先出方案', workMode: 'plan' }),
+    ev('input.request', {
+      inputId: 'p1', title: '计划已准备好', kind: 'plan',
+      auto: { answers: { approval: ['exit-plan-bypass'] } },
+      plan: '## 实施计划\n\n1. 阅读代码',
+      questions: [{ id: 'approval', question: '是否按此计划开始执行？', options: [{ value: 'exit-plan-bypass', label: '开始执行' }] }],
+    }),
+    ev('turn.done', {}),
+  ]);
+  assert.equal(tl.awaitingApproval, false, 'nobody is asked, so the thread is not waiting');
+  const item = tl.items.find(it => it.kind === 'input');
+  assert.ok(item && item.kind === 'input');
+  assert.equal(item.auto, true);
+  assert.ok(item.answer && 'answers' in item.answer);
+  assert.deepEqual(item.answer.answers, { approval: ['exit-plan-bypass'] });
+  assert.equal(item.plan, '## 实施计划\n\n1. 阅读代码');
 });
 
 test('work after a question, plan or approval lands below the card, and tools started above still get their result', () => {
@@ -1023,4 +1163,111 @@ test('agent notices preserve their text and confirmation link marker without cha
   assert.equal(notices.length, 2);
   assert.deepEqual(notices.map(item => [item.text, item.confirmation]), [['The draft is ready.', false], ['待你确认：Review report', true]]);
   assert.equal(timeline.running, false);
+});
+
+test('a quota-resume marker divides the timeline where the daemon continued the thread by itself', () => {
+  const timeline = buildTimeline([
+    ev('turn.started', { text: 'keep working' }),
+    ev('turn.error', { message: 'You have exhausted your quota on this model.', code: 'plan_exhausted' }),
+    ev('handover.resume', { resetsAt: '2026-10-12T09:00:00.000Z' }, null),
+    ev('turn.started', { text: 'keep working' }, 't2'),
+    ev('message.delta', { text: 'resumed' }, 't2'),
+    ev('turn.done', {}, 't2'),
+  ]);
+  const marker = timeline.items.find(item => item.kind === 'quota-resume');
+  assert.ok(marker?.kind === 'quota-resume');
+  assert.equal(marker.resetsAt, '2026-10-12T09:00:00.000Z');
+  assert.ok(!marker.turnId);
+  assert.ok(timeline.items.some(item => item.kind === 'error' && item.planExhausted === true));
+});
+
+test('a transient failure the daemon retried gets its own divider, attempt counted', () => {
+  const timeline = buildTimeline([
+    ev('turn.started', { text: 'keep working' }),
+    ev('turn.error', { message: 'API error (attempt 2): UNAVAILABLE (code 503): No capacity available for model gemini-3.8-flash-high on the server' }),
+    ev('turn.retry', { attempt: 1, max: 3 }, null),
+    ev('turn.started', { text: 'keep working' }, 't2'),
+    ev('message.delta', { text: 'resumed' }, 't2'),
+    ev('turn.done', {}, 't2'),
+  ]);
+  const marker = timeline.items.find(item => item.kind === 'turn-retry');
+  assert.ok(marker?.kind === 'turn-retry');
+  assert.equal(marker.attempt, 1);
+  assert.equal(marker.max, 3);
+  assert.ok(!marker.turnId);
+  // A capacity failure is a plain error box, not the plan-exhausted system line.
+  const error = timeline.items.find(item => item.kind === 'error');
+  assert.ok(error?.kind === 'error' && !error.planExhausted);
+});
+
+test('a turn a channel started is marked by its source, never by its words', () => {
+  const user = (data: Record<string, any>) => buildTimeline([ev('turn.started', data)]).items.find(i => i.kind === 'user') as any;
+  assert.deepEqual(user({ text: 'raw', displayText: '飞书 · 3 条新信号', channel: { kind: 'lark', count: 3 } }).channel, { kind: 'lark', count: 3 });
+  assert.equal(user({ text: '飞书 · 3 条新信号' }).channel, undefined);
+  const prep = user({ text: 'raw', displayText: '会前准备 · 2 场会议', channel: { kind: 'mixed', count: 2, parts: [{ kind: 'meeting-prep', count: 2 }, { kind: 'person', text: '顺便看下周报' }] } }).channel;
+  assert.deepEqual(channelRows(prep, 'raw'), [{ kind: 'note', text: '会前准备 · 2 场会议' }, { kind: 'person', text: '顺便看下周报' }], 'a meeting-prep part is a quiet line, not dropped');
+  assert.equal(user({ text: 'x', channel: { count: 2 } }).channel, undefined);
+});
+
+test('a mixed batch keeps its parts in order: a person\'s words stay words, the rest are quiet lines', () => {
+  const parts = [{ kind: 'lark', count: 2 }, { kind: 'person', text: '先记下周三的会' }, { kind: 'worker', count: 1 }, { kind: 'person', text: '买票' }];
+  const channel = turnChannel({ kind: 'mixed', count: 5, parts })!;
+  assert.deepEqual(channel.parts, parts);
+  assert.deepEqual(channelRows(channel, 'joined'), [
+    { kind: 'note', text: '飞书 · 2 条新信号' }, { kind: 'person', text: '先记下周三的会' }, { kind: 'note', text: '工作 · 1 条进展' }, { kind: 'person', text: '买票' },
+  ]);
+});
+
+test('single channels are one quiet line, and a batch that cannot say what it holds stays a message', () => {
+  assert.deepEqual(channelRows(turnChannel({ kind: 'worker', count: 3 })!, 'x'), [{ kind: 'note', text: '工作 · 3 条进展' }]);
+  assert.deepEqual(channelRows(turnChannel({ kind: 'future', count: 1 })!, 'as sent'), [{ kind: 'note', text: 'as sent' }]);
+  assert.equal(turnChannel({ kind: 'mixed', count: 2 }), null);
+  assert.equal(turnChannel({ kind: 'mixed', count: 2, parts: [{ kind: 'nonsense' }] }), null);
+  assert.deepEqual(turnChannel({ kind: 'mixed', count: 2, parts: [{ kind: 'nonsense' }, { kind: 'person', text: '话' }] })!.parts, [{ kind: 'person', text: '话' }]);
+});
+
+test("an agent program's own warning is a quiet line, not part of the answer", () => {
+  const timeline = buildTimeline([
+    ev('turn.started', { text: 'continue' }),
+    ev('agent.warning', { level: 'warning', text: 'Model "x" is restricted by your organization\'s settings.' }),
+    ev('message.delta', { text: 'answer' }),
+    ev('turn.done', {}),
+  ]);
+  const warning = timeline.items.find(item => item.kind === 'agent-warning');
+  assert.ok(warning?.kind === 'agent-warning' && warning.warning);
+  const answer = timeline.items.find(item => item.kind === 'assistant');
+  assert.ok(answer?.kind === 'assistant' && answer.text === 'answer');
+});
+
+test('workHasFollowingOutput stops labelling an earlier thought as Thinking once text follows in the same turn', () => {
+  const thinking = buildTimeline([
+    ev('turn.started', { text: 'go' }),
+    ev('tool.start', { id: 'c1', kind: 'execute', title: 'npm test', status: 'in_progress' }),
+    ev('reasoning.delta', { text: 'Drafting update' }),
+  ]).items;
+  const w1 = thinking.findIndex(i => i.kind === 'work');
+  assert.equal(workHasFollowingOutput(thinking, w1, 't1'), false, 'no output after thought yet');
+
+  // Agent streams an answer while the background tool finishes; the earlier thought is no longer live.
+  const answered = buildTimeline([
+    ev('turn.started', { text: 'go' }),
+    ev('tool.start', { id: 'c1', kind: 'execute', title: 'npm test', status: 'in_progress' }),
+    ev('reasoning.delta', { text: 'Drafting update' }),
+    ev('message.delta', { text: 'Tests are running.' }),
+    ev('tool.end', { id: 'c1', status: 'completed' }),
+  ]).items;
+  const w2 = answered.findIndex(i => i.kind === 'work');
+  assert.equal(workHasFollowingOutput(answered, w2, 't1'), true, 'streamed answer follows the work block');
+
+  // Once a new thought arrives, the previous answer folds into work as a note and the new thought is live again.
+  const resumed = buildTimeline([
+    ev('turn.started', { text: 'go' }),
+    ev('tool.start', { id: 'c1', kind: 'execute', title: 'npm test', status: 'in_progress' }),
+    ev('reasoning.delta', { text: 'Drafting update' }),
+    ev('message.delta', { text: 'Tests are running.' }),
+    ev('tool.end', { id: 'c1', status: 'completed' }),
+    ev('reasoning.delta', { text: 'Checking test failure' }),
+  ]).items;
+  const w3 = resumed.findIndex(i => i.kind === 'work');
+  assert.equal(workHasFollowingOutput(resumed, w3, 't1'), false, 'new thought is active again');
 });

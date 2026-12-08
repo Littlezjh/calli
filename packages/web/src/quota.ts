@@ -1,5 +1,8 @@
-import type { PlanQuota, QuotaWindow } from './api';
+import type { PlanQuota, QuotaBalance, QuotaWindow } from './api';
 import { formatDate, t } from './i18n';
+
+// A legacy wire value, independent of the interface language.
+const LEGACY_ACCOUNT_QUOTA_SCOPE = '全部模型';
 
 /** Colour class for a bar: calm under half, warning past it, danger when nearly full. */
 export function quotaLevel(usedPercent: number): 'ok' | 'warn' | 'danger' {
@@ -55,11 +58,29 @@ export function periodName(label: string): string {
 export function quotaGroups(windows: QuotaWindow[]): Array<{ scope?: string; windows: QuotaWindow[] }> {
   const groups: Array<{ scope?: string; windows: QuotaWindow[] }> = [];
   for (const w of windows) {
-    const group = groups.find((g) => g.scope === w.scope);
+    // Keep readings from older servers and caches in the same account-wide pool.
+    const scope = w.scope === LEGACY_ACCOUNT_QUOTA_SCOPE ? undefined : w.scope;
+    const group = groups.find((g) => g.scope === scope);
     if (group) group.windows.push(w);
-    else groups.push({ scope: w.scope, windows: [w] });
+    else groups.push({ scope, windows: [w] });
   }
   return groups.sort((a, b) => Number(a.scope !== undefined) - Number(b.scope !== undefined));
+}
+
+/** Keep short and weekly readings side by side, without inventing a value for a missing window. */
+export function quotaSlots(windows: QuotaWindow[]): Array<{ label: string; window?: QuotaWindow }> {
+  const labels = [...new Set(windows.map(window => window.label))].sort((a, b) => periodLength(a) - periodLength(b));
+  const periods = labels.includes('5H') || labels.includes('7D') ? ['5H', '7D', ...labels.filter(label => label !== '5H' && label !== '7D')] : labels;
+  return periods.flatMap(label => {
+    const matches = windows.filter(window => window.label === label);
+    return matches.length ? matches.map(window => ({ label, window })) : [{ label }];
+  });
+}
+
+/** Whether a reported balance has run out: its number is zero or below. Unparsable is not empty. */
+export function balanceEmpty(balance: QuotaBalance): boolean {
+  const value = /-?\d[\d,]*(?:\.\d+)?/.exec(balance.amount)?.[0];
+  return value !== undefined && Number(value.replace(/,/g, '')) <= 0;
 }
 
 /** When a window resets, as short as a table cell allows: "14:40" today, "10/12" later. */

@@ -1,4 +1,6 @@
 import type { PushService } from './push.js';
+import type { FeishuChat } from './feishu-chat.js';
+import { DEFAULT_RULES } from './autotitle.js';
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { createReadStream, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
@@ -9,22 +11,29 @@ import type { ApprovalDecision } from './adapters/types.js';
 import type { AgentRegistry } from './agents.js';
 import type { StoredEvent } from './events.js';
 import type { HistoryEvent } from './history.js';
+import type { LocalSessions } from './local-sessions.js';
+import type { MachineUsageMeter } from './machine-usage.js';
 import { refuse, type Desktop } from './desktop.js';
 import { HttpError } from './errors.js';
 import type { ExtensionHost } from './extension-host.js';
 import type { HostRegistry } from './hosts.js';
-import { checkGrant, cookieValue, LEGACY_PREVIEW_COOKIE, makeGrant, PREVIEW_COOKIE, readPreviewFile } from './preview.js';
+import { PREVIEW_PICKER } from './preview-picker.js';
+import { checkGrant, cookieValues, LEGACY_PREVIEW_COOKIE, makeGrant, PREVIEW_COOKIE, readPreviewFile } from './preview.js';
 import type { Scheduler } from './scheduler.js';
 import type { TerminalEvent, TerminalManager } from './terminals.js';
 import type { ThreadManager } from './threads.js';
 import { isWithinWorkdirs } from './workdirs.js';
 import { listProjectDirectories } from './project-directories.js';
-import { MAX_VIDEO_BYTES } from './videos.js';
+import { MAX_FILE_BYTES, MAX_VIDEO_BYTES } from './videos.js';
 import type { VoiceService } from './voice-service.js';
 import { sendToolArtifact } from './borrowing-server.js';
+import { PetService } from './pets.js';
+import { todoStages } from './todo-stage.js';
+import { teamMessage } from './teams.js';
 
 export interface HttpDeps {
   push?: PushService;
+  feishu?: FeishuChat;
   manager: ThreadManager;
   /** Agent instances beyond the built-in ones. Optional so simple setups and tests need none. */
   registry?: AgentRegistry;
@@ -38,11 +47,19 @@ export interface HttpDeps {
   scheduler?: Scheduler;
   /** Calli extensions on this machine. Optional so tests can run without them. */
   extensions?: ExtensionHost;
+  /** The built-in 自动取名 extension's daemon side, when it ships. */
+  autotitle?: import('./autotitle.js').AutoTitle;
+  /** This machine's agent sessions that are not threads here. Optional so tests need none. */
+  localSessions?: LocalSessions;
+  /** This machine's token usage, metered off the agents' transcripts. */
+  machineUsage?: MachineUsageMeter;
   /** Host-owned native voice; absent on deployments that do not provide it. */
   voice?: VoiceService;
+  /** The desk's companion and its downloaded frames. Defaults to the one under the Calli home directory. */
+  pets?: PetService;
   /**
    * Requests need no token: the server listens on a socket only this user can open, and a hub
-   * reaches it over SSH. Such a server shows this machine only, never the machines added to it.
+   * reaches it through the local relay client. Such a server shows this machine only, never the machines added to it.
    */
   trusted?: boolean;
   token: string;
@@ -71,7 +88,10 @@ const GLOBAL_EVENT_TYPES = new Set([
   'input.request',
   'input.resolved',
   'todo.updated',
+  'handover.updated',
   'agent.modelsChanged',
+  // An account's plan usage moved: what the agent said while answering, or a probe.
+  'quota.updated',
   // Not a thread event: written by the extension host's own subscription below, like schedules.changed.
   'extensions.changed',
 ]);
@@ -85,6 +105,9 @@ const MIME: Record<string, string> = {
   '.png': 'image/png',
   '.ico': 'image/x-icon',
   '.webmanifest': 'application/manifest+json',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
 };
 
 /** Constant-time check of a bearer token. Hashing first makes the length comparison safe. */
@@ -268,20 +291,25 @@ function serveDownload(
 }
 
 export function createHttpServer(deps: HttpDeps): Server {
-  const { manager, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version } = deps;
+  const { manager, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
+  const pets = deps.pets ?? new PetService();
 
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     const path = url.pathname;
     const method = req.method ?? 'GET';
 
+    if (path.startsWith('/pets/') && (method === 'GET' || method === 'HEAD') && pets.serve(path, res)) return;
     if (!path.startsWith('/api/')) {
       if (webDir && (method === 'GET' || method === 'HEAD')) return serveStatic(res, webDir, path);
       res.writeHead(404).end();
       return;
     }
 
+    if (path === '/api/preview-bridge.js' && method === 'GET') { res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }); res.end(PREVIEW_PICKER); return; }
     if (path === '/api/health') return sendJson(res, 200, { ok: true, version });
+    // A machine that connects out to this hub, with its own join token rather than the hub's.
+    if (path.startsWith('/api/relay/') && hosts && !trusted) return hosts.relay.handle(req, res, path);
 
     const auth = req.headers.authorization ?? '';
     const bearer = auth.startsWith('Bearer ') ? auth.slice(7) : undefined;
@@ -303,9 +331,117 @@ export function createHttpServer(deps: HttpDeps): Server {
       return { threads, schedules, teams, handoverOrders };
     };
 
+    if (path === '/api/general-settings') {
+      if (method === 'GET') return sendJson(res, 200, manager.generalSettings());
+      if (method === 'PUT') return sendJson(res, 200, manager.saveGeneralSettings(await readJson(req)));
+    }
+    if (path === '/api/draft-model-preferences') {
+      if (method === 'GET') return sendJson(res, 200, await manager.draftModelPreferences());
+      if (method === 'PUT') return sendJson(res, 200, await manager.saveDraftModelPreferences(await readJson(req)));
+      if (method === 'PATCH') return sendJson(res, 200, await manager.patchDraftModelPreference(await readJson(req)));
+    }
+    if (path === '/api/personal/plan' && method === 'GET') return sendJson(res, 200, await manager.personal.plan.get(url.searchParams.get('range') ?? 'day'));
+    // POST /api/personal/agent: switch her agent in place; a conversation under way is handed over.
+    if (path === '/api/personal/agent' && method === 'POST') return sendJson(res, 200, await manager.personal.switchAgent(await readJson(req)));
     if (path === '/api/personal/settings') {
       if (method === 'GET') return sendJson(res, 200, await manager.personal.settingsView());
       if (method === 'PUT') { manager.personal.putSettings(await readJson(req)); return sendJson(res, 200, await manager.personal.settingsView()); }
+    }
+    if (path === '/api/personal/superagent/settings') {
+      if (method === 'GET') return sendJson(res, 200, manager.personal.supervision.settings());
+      if (method === 'PUT') return sendJson(res, 200, manager.personal.supervision.saveSettings(await readJson(req)));
+    }
+    if (path === '/api/personal/superagent/triage' && method === 'GET') {
+      const limitParam = url.searchParams.get('limit');
+      return sendJson(res, 200, manager.personal.ledger.triage({
+        ...(limitParam ? { limit: Number(limitParam) } : {}),
+      }));
+    }
+    if (parts[1] === 'personal' && parts[2] === 'superagent' && parts[3] === 'triage' && parts[4] && parts[5] === 'shelve' && parts.length === 6 && method === 'POST') {
+      return sendJson(res, 200, manager.personal.ledger.shelveTriage(decodeURIComponent(parts[4])));
+    }
+    if (path === '/api/personal/ledger' && method === 'GET') {
+      const limitParam = url.searchParams.get('limit');
+      return sendJson(res, 200, manager.personal.ledger.snapshot({
+        ...(url.searchParams.get('includeDoneSince') ? { includeDoneSince: url.searchParams.get('includeDoneSince')! } : {}),
+        ...(url.searchParams.get('cursor') ? { cursor: url.searchParams.get('cursor')! } : {}),
+        ...(limitParam ? { limit: Number(limitParam) } : {}),
+      }));
+    }
+    if (path === '/api/personal/superagent/grants' && method === 'GET') {
+      return sendJson(res, 200, { grants: manager.personal.supervision.listGrants() });
+    }
+    if (parts[1] === 'personal' && parts[2] === 'superagent' && parts[3] === 'grants' && parts[4] && parts.length === 5 && method === 'DELETE') {
+      return sendJson(res, 200, manager.personal.supervision.revoke(parts[4]));
+    }
+    if (path === '/api/personal/thread-open' && method === 'POST') {
+      return sendJson(res, 201, manager.personal.ledger.recordThreadOpen(await readJson(req)));
+    }
+    if (path === '/api/personal/metrics/thread-opens' && method === 'GET') {
+      const days = Number(url.searchParams.get('days') ?? 14);
+      return sendJson(res, 200, manager.personal.ledger.threadOpenMetrics(Number.isFinite(days) ? days : 14));
+    }
+    if (path === '/api/personal/proactive' && method === 'GET') {
+      const proactive = manager.personal.proactive;
+      return sendJson(res, 200, url.searchParams.get('summary') === 'true'
+        ? { settings: proactive.settings(), counts: proactive.counts(), asking: proactive.asking() }
+        : { settings: proactive.settings(), runs: proactive.runs(url.searchParams.get('matterId') ?? undefined) });
+    }
+    if (path === '/api/personal/proactive/settings' && method === 'PUT') return sendJson(res, 200, await manager.personal.proactive.save(await readJson(req)));
+    if (parts[1] === 'personal' && parts[2] === 'proactive' && parts[3] === 'runs' && parts[4] && parts.length === 6) {
+      if (parts[5] === 'diff' && method === 'GET') return sendJson(res, 200, await manager.personal.proactive.diff(parts[4]));
+      if (['merge', 'discard', 'revert'].includes(parts[5]) && method === 'POST') return sendJson(res, 200, await manager.personal.proactive.act(parts[4], parts[5] as 'merge' | 'discard' | 'revert'));
+      if (parts[5] === 'start' && method === 'POST') return sendJson(res, 200, await manager.personal.proactive.startDispatch(parts[4]));
+      if (parts[5] === 'answer' && method === 'POST') return sendJson(res, 200, await manager.personal.proactive.answer(parts[4], (await readJson(req))?.answer));
+      if (parts[5] === 'close-matter' && method === 'POST') return sendJson(res, 200, manager.personal.proactive.closeMatter(parts[4]));
+      if (parts[5] === 'dismiss' && method === 'POST') return sendJson(res, 200, manager.personal.proactive.dismiss(parts[4]));
+      if (parts[5] === 'allow-repo' && method === 'POST') return sendJson(res, 200, await manager.personal.proactive.allowRepo(parts[4]));
+      // Marking an observation as "this one is fine": a record of the person's judgement, never a start.
+      if (parts[5] === 'approve' && method === 'POST') return sendJson(res, 200, manager.personal.proactive.approve(parts[4]));
+    }
+    if (path === '/api/personal/brief' && method === 'GET') return sendJson(res, 200, manager.briefs.preview(url.searchParams.get('kind')));
+    if (path === '/api/personal/brief/last' && method === 'GET') return sendJson(res, 200, manager.briefs.last(url.searchParams.get('kind')));
+    if (path === '/api/personal/brief/settings') {
+      if (method === 'GET') return sendJson(res, 200, manager.briefs.settings());
+      if (method === 'PUT') return sendJson(res, 200, manager.briefs.save(await readJson(req)));
+    }
+    if (path === '/api/personal/channels/lark') {
+      if (method === 'GET') return sendJson(res, 200, manager.lark.settings());
+      if (method === 'PUT') return sendJson(res, 200, manager.lark.save(await readJson(req)));
+    }
+    if (path === '/api/personal/channels/lark/status' && method === 'GET') return sendJson(res, 200, await manager.lark.status());
+    // What has reached a matter: the archive the channel keeps of every signal and where it went.
+    if (path === '/api/personal/signals' && method === 'GET') {
+      const matterId = url.searchParams.get('matterId') ?? undefined;
+      const rows = manager.personal.store.listSignals({ ...(matterId ? { matterId } : {}), limit: 50, materialScope: manager.lark.materialScope() });
+      return sendJson(res, 200, { signals: rows.map(({ payload, disposition, ...rest }) => {
+        const signal = payload as { summary?: unknown; source?: unknown; meeting?: unknown };
+        return { ...rest, summary: signal.summary ?? null, source: signal.source ?? null, ...(signal.meeting ? { meeting: signal.meeting } : {}), disposition };
+      }) });
+    }
+    if (parts[1] === 'personal' && parts[2] === 'signals' && parts[3] && parts[4] === 'material' && parts.length === 5 && method === 'GET') {
+      let key: string;
+      try { key = decodeURIComponent(parts[3]); } catch { throw new HttpError(400, 'invalid signal key'); }
+      const read = await manager.lark.readMaterial(key);
+      return sendJson(res, 200, { key, ...read });
+    }
+    if (path === '/api/personal/channels/lark/run' && method === 'POST') return sendJson(res, 200, await manager.lark.run());
+    if (path === '/api/personal/channels/lark/search' && method === 'GET') return sendJson(res, 200, await manager.lark.search(url.searchParams.get('kind'), url.searchParams.get('q')));
+    if (path === '/api/personal/say' && method === 'POST') return sendJson(res, 201, await manager.personal.router.say(await readJson(req)));
+    if (path === '/api/personal/router' && method === 'GET') return sendJson(res, 200, manager.personal.router.status());
+    if (path === '/api/personal/profile') {
+      if (method === 'GET') return sendJson(res, 200, manager.personal.profile());
+      if (method === 'PUT') return sendJson(res, 200, await manager.personal.saveProfile(await readJson(req)));
+    }
+    // The onboarding explore: readonly sources, one model judgement, a validated recommendation.
+    if (path === '/api/personal/explore/sources' && method === 'GET') return sendJson(res, 200, await manager.personal.explore.sources());
+    if (path === '/api/personal/explore') {
+      if (method === 'GET') return sendJson(res, 200, manager.personal.explore.status());
+      if (method === 'POST') {
+        const started = manager.personal.explore.start(await readJson(req));
+        return sendJson(res, started.running ? 200 : 202, { id: started.id });
+      }
+      if (method === 'DELETE') return sendJson(res, 200, manager.personal.explore.cancel());
     }
     if (path === '/api/wishes' && method === 'GET') return sendJson(res, 200, url.searchParams.get('summary') === 'true' ? { count: manager.personal.store.wishCount() } : manager.personal.store.listWishes());
     if (path === '/api/todos/summary') {
@@ -329,6 +465,17 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (path === '/api/push/test' && method === 'POST') return sendJson(res, 202, deps.push.test());
     }
 
+    if (path.startsWith('/api/feishu/')) {
+      if (!deps.feishu) throw new HttpError(503, 'Feishu is unavailable');
+      if (path === '/api/feishu/settings' && method === 'GET') return sendJson(res, 200, deps.feishu.getSettings());
+      if (path === '/api/feishu/settings' && method === 'PUT') return sendJson(res, 200, deps.feishu.putSettings(await readJson(req)));
+      if (path === '/api/feishu/status' && method === 'GET') return sendJson(res, 200, await deps.feishu.status(url.searchParams.get('summary') === 'true'));
+      if (path === '/api/feishu/setup' && method === 'POST') return sendJson(res, 200, await deps.feishu.startSetup());
+      if (path === '/api/feishu/login' && method === 'POST') return sendJson(res, 200, await deps.feishu.startLogin());
+      if (path === '/api/feishu/setup' && method === 'DELETE') return sendJson(res, 200, await deps.feishu.cancelSetup());
+      if (path === '/api/feishu/test' && method === 'POST') return sendJson(res, 202, await deps.feishu.test());
+    }
+
     if (path === '/api/tools/command' && method === 'POST') {
       if (!manager.borrowing) throw new HttpError(503, 'tool borrowing is unavailable');
       return sendJson(res, 200, await manager.borrowing.command('operator', await readJson(req)));
@@ -340,20 +487,26 @@ export function createHttpServer(deps: HttpDeps): Server {
 
     // Other machines. One level only: a machine reached through its socket does not pass requests on.
     if (parts[1] === 'hosts' && hosts && !trusted) {
-      // GET /api/hosts, POST /api/hosts { target, label? }
+      // GET /api/hosts, POST /api/hosts { label }
       if (path === '/api/hosts') {
         if (method === 'GET') return sendJson(res, 200, hosts.list());
         if (method === 'POST') return sendJson(res, 201, await hosts.add(await readJson(req)));
       }
-      // GET /api/hosts/candidates: aliases in this user's ssh config that could be added
-      if (method === 'GET' && path === '/api/hosts/candidates') return sendJson(res, 200, hosts.candidates());
+      // Operator-only execution for maintenance scripts; node tokens cannot access this route.
+      if (method === 'POST' && parts[2] && parts[3] === 'exec' && !parts[4]) {
+        const body = await readJson(req);
+        if (!body || typeof body.command !== 'string' || !body.command.trim()) throw new HttpError(400, 'command is required');
+        if (body.input !== undefined && typeof body.input !== 'string') throw new HttpError(400, 'input must be a string');
+        const result = await hosts.exec(parts[2], body.command, { input: body.input });
+        return sendJson(res, 200, { stdout: result.stdout.toString('base64'), stderr: result.stderr, code: result.code });
+      }
       // DELETE /api/hosts/:id
       if (method === 'DELETE' && parts[2] && !parts[3]) {
         hosts.remove(parts[2]);
         res.writeHead(204).end();
         return;
       }
-      // POST /api/hosts/:id/reconnect: try now, not when the next retry is due
+      // POST /api/hosts/:id/reconnect: refresh the node connection state
       if (method === 'POST' && parts[2] && parts[3] === 'reconnect' && !parts[4]) {
         return sendJson(res, 200, await hosts.reconnect(parts[2]));
       }
@@ -440,7 +593,10 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
 
     // GET /api/agents
-    if (method === 'GET' && path === '/api/agents') return sendJson(res, 200, await manager.listAgents());
+    if (method === 'GET' && path === '/api/agents') {
+      res.setHeader('Cache-Control', 'no-store');
+      return sendJson(res, 200, await manager.listAgents());
+    }
 
     // Validate through the selected agent, then save one global default for future threads.
     if (method === 'PUT' && parts[0] === 'api' && parts[1] === 'agents' && parts[2] && parts[3] === 'default-permission' && !parts[4]) {
@@ -499,11 +655,13 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 201, await registry.add(body));
     }
 
-    // PATCH /api/agents/:id: rename an instance. The id is what threads store, so it stays.
+    // PATCH /api/agents/:id: change hub-owned settings without changing the instance id.
     if (method === 'PATCH' && parts[0] === 'api' && parts[1] === 'agents' && parts[2] && !parts[3]) {
       if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
       const body = await readJson(req);
-      return sendJson(res, 200, await registry.update(parts[2], { label: body.label, hidden: body.hidden }));
+      const instance = await registry.update(parts[2], { label: body.label, hidden: body.hidden, streamBridge: body.streamBridge });
+      if (body.streamBridge !== undefined) manager.agentSettingsChanged(parts[2]);
+      return sendJson(res, 200, instance);
     }
 
     // DELETE /api/agents/:id: remove only the hub's registration. Native files stay untouched.
@@ -556,10 +714,27 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'PUT') return sendJson(res, 200, manager.autoHandover.configure(await readJson(req)));
     }
 
+    // Auto-advance: the hub moving threads on by themselves after an `等外部` or `进行中` report.
+    if (parts[0] === 'api' && parts[1] === 'advance' && parts[2] === 'settings' && !parts[3]) {
+      if (method === 'GET') return sendJson(res, 200, manager.autoAdvance.settings());
+      if (method === 'PUT') return sendJson(res, 200, manager.autoAdvance.configure(await readJson(req)));
+    }
+
     // GET /api/agents/:id/quota: plan usage, read outside any session and cached briefly.
     // ?refresh=1 skips the cache: the dashboard's refresh button means "ask again now".
     if (method === 'GET' && parts[0] === 'api' && parts[1] === 'agents' && parts[2] && parts[3] === 'quota') {
       return sendJson(res, 200, await manager.agentQuota(parts[2], url.searchParams.get('refresh') === '1'));
+    }
+
+    // GET /api/agents/:id/stream-bridge: would the experimental bridge work on this install
+    // right now? Advisory status for the settings sheet; turns degrade on their own anyway.
+    if (method === 'GET' && parts[0] === 'api' && parts[1] === 'agents' && parts[2] && parts[3] === 'stream-bridge' && !parts[4]) {
+      if (!registry) throw new HttpError(404, 'this daemon has no agent registry');
+      const adapter = registry.adapters.get(parts[2]);
+      if (!adapter) throw new HttpError(404, `unknown agent: ${parts[2]}`);
+      if (!adapter.capabilities.streamBridge || !adapter.streamBridgeEnvironment) throw new HttpError(400, 'this agent has no experimental stream bridge');
+      const { incompatible } = await adapter.streamBridgeEnvironment(true);
+      return sendJson(res, 200, incompatible === undefined ? { compatible: true } : { compatible: false, reason: incompatible });
     }
 
     // GET /api/agents/:id/commands
@@ -569,7 +744,7 @@ export function createHttpServer(deps: HttpDeps): Server {
 
     // GET /api/agents/:id/models
     if (method === 'GET' && parts[0] === 'api' && parts[1] === 'agents' && parts[2] && parts[3] === 'models') {
-      return sendJson(res, 200, await manager.listModels(parts[2]));
+      return sendJson(res, 200, await manager.listModels(parts[2], url.searchParams.get('refresh') === '1'));
     }
 
     // Skills: what each agent instance has, where it came from, and how a copy moves between
@@ -654,6 +829,21 @@ export function createHttpServer(deps: HttpDeps): Server {
       }
       // GET /api/extensions
       if (method === 'GET' && !parts[2]) return sendJson(res, 200, extensions.list());
+      // 自动取名: its settings, and a dry run of its rules on one thread.
+      if (autotitle && parts[2] === 'autotitle' && parts[3] === 'settings' && !parts[4]) {
+        if (method === 'GET') { extensions.demand('autotitle', 'events.summary'); return sendJson(res, 200, { settings: autotitle.settings(), status: autotitle.status(), pass: autotitle.passState(), defaultRules: DEFAULT_RULES }); }
+        if (method === 'PUT') { extensions.demand('autotitle', 'events.summary'); return sendJson(res, 200, autotitle.configure(await readJson(req))); }
+      }
+      if (autotitle && method === 'POST' && parts[2] === 'autotitle' && parts[3] === 'preview' && !parts[4]) {
+        const body = await readJson(req);
+        if (typeof body?.threadId !== 'string') throw new HttpError(400, 'threadId missing');
+        return sendJson(res, 200, await autotitle.name(body.threadId, { apply: false }));
+      }
+      // POST /api/extensions/autotitle/organize: name the backlog of default-titled threads.
+      if (autotitle && method === 'POST' && parts[2] === 'autotitle' && parts[3] === 'organize' && !parts[4]) {
+        extensions.demand('autotitle', 'events.summary');
+        return sendJson(res, 200, autotitle.organize());
+      }
       // Only the installed extension with a current grant may inspect native memory.
       if (method === 'GET' && parts[2] && parts[3] === 'memory') {
         if (parts[4] === 'sources' && !parts[5]) return sendJson(res, 200, await extensions.memorySources(parts[2]));
@@ -683,7 +873,14 @@ export function createHttpServer(deps: HttpDeps): Server {
     // GET /api/config: the project roots, and whether threads can work outside a project
     if (method === 'GET' && path === '/api/config') return sendJson(res, 200, manager.workdirsConfig());
 
+    // An authenticated caller can copy a portable pointer without creating a grant or reading history.
+    if (method === 'GET' && path === '/api/context-references/machine') return sendJson(res, 200, { machineId: manager.references.machineId });
+
     // Browse candidate project folders without widening file access or allowed working directories.
+    if (method === 'POST' && path === '/api/context-references') {
+      return sendJson(res, 201, manager.references.create((await readJson(req)) ?? {}));
+    }
+
     if (method === 'GET' && path === '/api/project-directories') {
       return sendJson(res, 200, listProjectDirectories(manager.allowedWorkdirs, url.searchParams.get('path') ?? undefined));
     }
@@ -710,6 +907,23 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 200, buildDirectoryTree(manager.allowedWorkdirs, root, maxDepth));
     }
 
+    // GET /api/local-sessions?limit=&cursor=: this machine's agent conversations that are not
+    // threads here, newest first, one page at a time. A visible page keeps the background scan
+    // fresh; the rows leave the list the moment one becomes a thread (POST /api/threads/import).
+    if (method === 'GET' && path === '/api/local-sessions') {
+      if (!localSessions) throw new HttpError(404, 'this daemon does not list local sessions');
+      localSessions.ensureFresh();
+      return sendJson(res, 200, localSessions.page(url.searchParams.get('limit'), url.searchParams.get('cursor')));
+    }
+
+    // GET /api/machine-usage?hours=1|24|168&model=&launcher=: this machine's tokens by minute,
+    // model and launcher, read off the agents' own transcripts.
+    if (method === 'GET' && path === '/api/machine-usage') {
+      if (!machineUsage) throw new HttpError(404, 'this daemon does not meter machine usage');
+      const hours = Number(url.searchParams.get('hours') ?? 24);
+      return sendJson(res, 200, machineUsage.report(hours, url.searchParams.get('model'), url.searchParams.get('launcher')));
+    }
+
     // POST /api/threads/import: turn an existing agent session into a thread
     if (method === 'POST' && path === '/api/threads/import') {
       const body = await readJson(req);
@@ -719,6 +933,15 @@ export function createHttpServer(deps: HttpDeps): Server {
     // GET /api/worktree-options?cwd=: whether a new thread there could start in a git worktree
     if (method === 'GET' && path === '/api/worktree-options') {
       return sendJson(res, 200, await manager.worktreeOptions(url.searchParams.get('cwd')));
+    }
+
+    if (path === '/api/thread-warmups' && method === 'POST') {
+      return sendJson(res, 202, await manager.warmDraft(await readJson(req)));
+    }
+    if (parts[1] === 'thread-warmups' && parts[2] && !parts[3] && method === 'DELETE') {
+      await manager.cancelWarmDraft(parts[2]);
+      res.writeHead(204).end();
+      return;
     }
 
     // GET /api/threads, POST /api/threads
@@ -734,6 +957,7 @@ export function createHttpServer(deps: HttpDeps): Server {
           await manager.createThread({
             agent: body.agent,
             cwd: body.cwd,
+            warmupId: typeof body.warmupId === 'string' ? body.warmupId : undefined,
             title: body.title,
             workMode: body.workMode,
             permissionMode: body.permissionMode,
@@ -743,6 +967,9 @@ export function createHttpServer(deps: HttpDeps): Server {
             sectionId: body.sectionId,
             worktree: body.worktree === true,
             scratch: body.scratch === true,
+            ...(typeof body.besideThread === 'string' ? { besideThread: body.besideThread } : {}),
+            ...(typeof body.forkGroup === 'string' && body.forkGroup ? { forkGroup: body.forkGroup } : {}),
+            ...(body.forkKind === 'fork' || body.forkKind === 'handoff' || body.forkKind === 'ask' ? { forkKind: body.forkKind } : {}),
           }),
         );
       }
@@ -762,9 +989,21 @@ export function createHttpServer(deps: HttpDeps): Server {
       }
     }
 
+    if (path === '/api/pets' && method === 'GET') return sendJson(res, 200, pets.status());
+    if (path === '/api/pets/install' && method === 'POST') {
+      // Answers at once; the page polls the status while the frames arrive.
+      void pets.install().catch(() => undefined);
+      return sendJson(res, 202, pets.status());
+    }
+
     // Plan page: the user's own long-lived list, linked to threads.
     if (path === '/api/todos') {
-      if (method === 'GET') return sendJson(res, 200, manager.listTodos());
+      if (method === 'GET') {
+        const counts = manager.personal.proactive.counts();
+        const todos = manager.listTodos();
+        const stages = todoStages(manager, todos);
+        return sendJson(res, 200, todos.map(todo => ({ ...todo, proactiveRunCount: counts[todo.id] ?? 0, stage: stages.get(todo.id) ?? null })));
+      }
       if (method === 'POST') {
         const body = await readJson(req);
         return sendJson(res, 201, manager.createTodo(body.text, body.parentId, body));
@@ -899,7 +1138,10 @@ export function createHttpServer(deps: HttpDeps): Server {
       const teams = manager.coordination?.definitions;
       if (!teams) throw new HttpError(501, '团队服务未启用');
       const id = parts[2], sub = parts[3];
-      if (!id && method === 'GET') return sendJson(res, 200, teams.list().map(({ id, name, description, entry, members }) => ({ id, name, description, entry, memberCount: members.length })));
+      if (!id && method === 'GET') return sendJson(res, 200, teams.list().map(({ id, name, description, entry, members }) => {
+        const recipient = members.find(m => m.name === entry)!;
+        return { id, name, description, entry, memberCount: members.length, entryAgent: recipient.agent, entryModel: recipient.model ?? null };
+      }));
       if (!id && method === 'POST') return sendJson(res, 201, teams.save(await readJson(req)));
       if (id === 'template' && method === 'GET') return sendJson(res, 200, await teams.template());
       if (id === 'import' && method === 'POST') return sendJson(res, 201, teams.import(await readJson(req)));
@@ -908,8 +1150,8 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (id && !sub && method === 'DELETE') { teams.remove(id); res.writeHead(204).end(); return; }
       if (id && sub === 'export' && method === 'GET') return sendJson(res, 200, teams.export(id));
       if (id && sub === 'tasks' && method === 'POST') {
-        const body = await readJson(req);
-        return sendJson(res, 202, await teams.dispatch({ teamId: id, text: body.text, cwd: body.cwd, source: { kind: body.source?.kind === 'web' ? 'web' : body.source?.kind === 'cli' ? 'cli' : 'http' } }));
+        const body = await readJson(req, MAX_TURN_BODY);
+        return sendJson(res, 202, await teams.dispatch({ teamId: id, text: body.text, images: body.images, references: body.references, cwd: body.cwd, source: { kind: body.source?.kind === 'web' ? 'web' : body.source?.kind === 'cli' ? 'cli' : 'http' } }, true));
       }
       throw new HttpError(404, 'not found');
     }
@@ -918,6 +1160,33 @@ export function createHttpServer(deps: HttpDeps): Server {
     if (parts[0] === 'api' && parts[1] === 'threads' && parts[2]) {
       const threadId = parts[2];
       const sub = parts[3];
+
+      if (sub === 'preview-notes') {
+        if (!parts[4] && method === 'GET') return sendJson(res, 200, manager.previewNotes.list(threadId, url.searchParams.get('page')));
+        if (!parts[4] && method === 'POST') return sendJson(res, 201, manager.previewNotes.create(threadId, await readJson(req, 32768)));
+        if (parts[4] === 'send' && !parts[5] && method === 'POST') return sendJson(res, 202, await manager.previewNotes.send(threadId, await readJson(req, 8192)));
+        if (parts[4] && !parts[5] && method === 'GET') return sendJson(res, 200, manager.previewNotes.read(threadId, parts[4]));
+        if (parts[4] && !parts[5] && method === 'DELETE') { manager.previewNotes.remove(threadId, parts[4]); res.writeHead(204).end(); return; }
+        throw new HttpError(404, 'not found');
+      }
+
+      // GET /api/threads/:id/coordination/result/:deliveryId: the hub's copy of a remote member's
+      // result file. It is text the member wrote, so it downloads instead of rendering as a page.
+      if (method === 'GET' && sub === 'coordination' && parts[4] === 'result' && parts[5]) {
+        manager.threadView(threadId);
+        const collaboration = manager.coordination;
+        if (!collaboration) throw new HttpError(501, '此 daemon 尚未启用协作');
+        const file = collaboration.resultFile(threadId, parts[5]);
+        res.writeHead(200, {
+          'Content-Type': 'text/markdown; charset=utf-8',
+          'Content-Length': file.size,
+          'Content-Disposition': `attachment; filename="${file.name.replace(/[^\x20-\x7e]/g, '_')}"`,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        createReadStream(file.path).pipe(res);
+        return;
+      }
 
       if (sub === 'coordination') {
         manager.threadView(threadId);
@@ -948,19 +1217,29 @@ export function createHttpServer(deps: HttpDeps): Server {
 
       if (method === 'PATCH' && !sub) {
         const body = await readJson(req);
-        return sendJson(res, 200, await manager.updateThread(threadId, {
-          title: body.title,
-          pinned: body.pinned,
-          workMode: body.workMode,
-          permissionMode: body.permissionMode,
-          model: body.model,
-          effort: body.effort,
-          speed: body.speed,
-          archived: body.archived,
-          sectionId: body.sectionId,
-          unread: body.unread,
-          done: body.done,
-        }));
+        return sendJson(
+          res,
+          200,
+          await manager.updateThread(threadId, {
+            rememberModelChoice: body.rememberModelChoice,
+            title: body.title,
+            pinned: body.pinned,
+            workMode: body.workMode,
+            permissionMode: body.permissionMode,
+            model: body.model,
+            effort: body.effort,
+            speed: body.speed,
+            archived: body.archived,
+            sectionId: body.sectionId,
+            unread: body.unread,
+            snoozedUntil: body.snoozedUntil,
+            done: body.done,
+            stage: body.stage,
+            forkGroup: body.forkGroup,
+            forkKind: body.forkKind,
+            forkTag: body.forkTag,
+          }),
+        );
       }
 
       if (method === 'GET' && sub === 'history') {
@@ -972,8 +1251,7 @@ export function createHttpServer(deps: HttpDeps): Server {
           return n;
         };
         if (!parts[4] && url.searchParams.get('head') === '1') return sendJson(res, 200, { snapshotSeq: history.latest(threadId) });
-        if (!parts[4]) return sendJson(res, 200, await history.page(threadId, positive(url.searchParams.get('before'), true), positive(url.searchParams.get('after'), true), url.searchParams.get('chain') === '1'));
-        if (parts[4] === 'handover') return sendJson(res, 200, history.handoverInfo(threadId, url.searchParams.get('text') === '1'));
+        if (!parts[4]) return sendJson(res, 200, await history.page(threadId, positive(url.searchParams.get('before'), true), positive(url.searchParams.get('after'), true), url.searchParams.get('forward') === '1'));
         if (parts[4] === 'voice') return sendJson(res, 200, history.voiceText(threadId, url.searchParams.get('session') ?? '', positive(url.searchParams.get('cursor'), true)));
         const turn = url.searchParams.get('turn');
         if (!turn) throw new HttpError(400, 'turn is required');
@@ -982,7 +1260,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         const cursor = positive(url.searchParams.get('cursor'), true);
         const version = positive(url.searchParams.get('version'), true);
         if (cursor !== undefined && version === undefined) throw new HttpError(400, 'version is required to continue');
-        if (parts[4] === 'work') return sendJson(res, 200, await history.work(threadId, turn, id, cursor, version, url.searchParams.get('chain') === '1'));
+        if (parts[4] === 'work') return sendJson(res, 200, await history.work(threadId, turn, id, cursor, version));
         if (parts[4] === 'detail') {
           const detail = await history.detail(threadId, turn, id, cursor, version, url.searchParams.get('path') ?? undefined) as Record<string, unknown>;
           detail.fullAvailable = manager.canReadToolOutput(threadId);
@@ -1010,6 +1288,17 @@ export function createHttpServer(deps: HttpDeps): Server {
         return sendJson(res, 200, manager.turnTrace(threadId, url.searchParams.get('turn') || undefined));
       }
 
+      if (method === 'GET' && sub === 'stats') {
+        // Summary numbers for the top-bar readings: per-turn timing from storage, tokens from the
+        // native samples, the running turn's progress computed fresh.
+        return sendJson(res, 200, manager.threadStats(threadId));
+      }
+
+      if (method === 'GET' && sub === 'outputs') {
+        // The overview beside the conversation: names and counts only, details are read when opened.
+        return sendJson(res, 200, await manager.threadOutputs(threadId));
+      }
+
       if (method === 'GET' && sub === 'system-prompt') {
         return sendJson(res, 200, await manager.threadSystemPrompt(threadId));
       }
@@ -1024,15 +1313,15 @@ export function createHttpServer(deps: HttpDeps): Server {
           const off = manager.subscribe(ev => {
             if (ev.threadId !== threadId) return;
             if (buffer) buffer.push(ev);
-            else writeEvent(res, url.searchParams.get('chain') === '1' ? history.handoverEvent(history.summaryEvent(ev)) : history.summaryEvent(ev));
+            else writeEvent(res, history.summaryEvent(ev));
           });
           res.once('close', off);
           try {
-            const backlog = await history.since(threadId, after, url.searchParams.get('chain') === '1');
+            const backlog = await history.since(threadId, after);
             if (res.destroyed) return off();
             openSse(res);
             writeEvent(res, { threadId, turnId: null, type: 'history.reset', seq: backlog.snapshotSeq, ts: new Date().toISOString(), data: backlog });
-            for (const ev of buffer) if (ev.seq > backlog.snapshotSeq) writeEvent(res, url.searchParams.get('chain') === '1' ? history.handoverEvent(history.summaryEvent(ev)) : history.summaryEvent(ev));
+            for (const ev of buffer) if (ev.seq > backlog.snapshotSeq) writeEvent(res, history.summaryEvent(ev));
             buffer = null;
             return finishStream(req, res, off);
           } catch (err) { off(); throw err; }
@@ -1053,36 +1342,71 @@ export function createHttpServer(deps: HttpDeps): Server {
 
       if (sub === 'auto-handover') {
         manager.getThread(threadId);
-        if (method === 'GET') return sendJson(res, 200, { ...manager.autoHandover.view(threadId), targets: await manager.autoHandover.targets(threadId) });
-        if (method === 'PATCH') return sendJson(res, 200, manager.autoHandover.setOverride(threadId, (await readJson(req)).enabled));
+        if (method === 'GET') return sendJson(res, 200, { ...manager.autoHandover.view(threadId), resume: manager.quotaResume.view(threadId), targets: await manager.autoHandover.targets(threadId) });
+        if (method === 'PATCH') {
+          const body = await readJson(req);
+          if (body.resume !== undefined) return sendJson(res, 200, await manager.setResume(threadId, body.resume));
+          return sendJson(res, 200, manager.autoHandover.setOverride(threadId, body.enabled));
+        }
         if (method === 'DELETE') { manager.autoHandover.cancel(threadId); return sendJson(res, 200, manager.autoHandover.view(threadId)); }
       }
       if (sub === 'collaboration-handover' && method === 'PATCH') {
         return sendJson(res, 200, manager.coordination?.setAutoHandover(threadId, (await readJson(req)).enabled));
       }
 
-      if (method === 'POST' && sub === 'handover-thread') {
-        const body = await readJson(req);
-        return sendJson(res, 201, await manager.createHandoverThread(threadId, body.agent, body.model, body.mode));
+      // POST /api/threads/:id/autotitle: the person's 「重新取名」, through the 自动取名 extension.
+      if (method === 'POST' && sub === 'autotitle') {
+        if (!autotitle) throw new HttpError(501, '此 daemon 没有自动取名扩展');
+        return sendJson(res, 200, await autotitle.name(threadId, { apply: true }));
       }
-      if (method === 'POST' && sub === 'takeover') {
+      // GET /api/threads/:id/brief: the facts behind a thread that wants the person (what waits for approval,
+      // whether a failed turn changed files, how a finished one ended), for the companion to word.
+      if (method === 'GET' && sub === 'brief') return sendJson(res, 200, manager.threadBrief(threadId));
+      // POST /api/threads/:id/retry: send the failed ask again, the person's 「接着做」.
+      if (method === 'POST' && sub === 'retry') return sendJson(res, 200, await manager.retryFailedTurn(threadId));
+      // PATCH /api/threads/:id/auto-retry: the person's cancel of the automatic transient retry.
+      if (method === 'PATCH' && sub === 'auto-retry') {
         const body = await readJson(req);
-        return sendJson(res, 201, await manager.takeOver(threadId, body.agent, body.model, body.note));
+        return sendJson(res, 200, manager.setAutoRetry(threadId, body.enabled));
       }
-      if (method === 'DELETE' && sub === 'handover-link') {
-        return sendJson(res, 200, manager.detachAutomaticHandover(threadId));
+      // PUT /api/threads/:id/advance: the thread's own switch over the global one (null inherits).
+      if (method === 'PUT' && sub === 'advance') {
+        const body = await readJson(req);
+        const state = manager.autoAdvance.setOverride(threadId, body.enabled);
+        return sendJson(res, 200, { ...state, advance: manager.autoAdvance.view(threadId) });
+      }
+      // DELETE /api/threads/:id/advance/watch: the person's cancel of the line under the last turn.
+      if (method === 'DELETE' && sub === 'advance' && parts[4] === 'watch' && !parts[5]) {
+        manager.getThread(threadId);
+        manager.autoAdvance.drop(threadId);
+        return sendJson(res, 200, { advance: manager.autoAdvance.view(threadId) });
+      }
+      // GET/PUT/DELETE /api/threads/:id/supervision: topic main-chat supervision watch & recurring wakeup.
+      if (sub === 'supervision' && !parts[4]) {
+        manager.getThread(threadId);
+        if (method === 'GET') {
+          const listing = manager.topicSupervision.enrichRelated(threadId, manager.forkFamilyList(threadId));
+          return sendJson(res, 200, { watch: listing.watch, threads: listing.threads });
+        }
+        if (method === 'PUT') {
+          const body = await readJson(req);
+          const result = manager.topicSupervision.watch(threadId, { mode: 'on', ...body }, { emitTimeline: false });
+          return sendJson(res, 200, result);
+        }
+        if (method === 'DELETE') {
+          const stopped = manager.topicSupervision.disableWatch(threadId, false);
+          return sendJson(res, 200, { watch: null, stopped });
+        }
+      }
+      if (method === 'POST' && sub === 'handback') {
+        return sendJson(res, 200, manager.handbackAutomaticHandover(threadId));
       }
 
-      if (method === 'POST' && sub === 'handover') {
-        // Asks the thread's agent to write a summary for another agent; the GET reads it back.
-        const body = await readJson(req);
-        return sendJson(res, 202, await manager.startHandover(threadId, String(body.target ?? '')));
-      }
       if (method === 'GET' && sub === 'handover') {
         return sendJson(
           res,
           200,
-          await manager.handoverSummary(threadId, url.searchParams.get('turn'), url.searchParams.get('target') ?? undefined),
+          await manager.handoverSummary(threadId, { carryFailed: true }),
         );
       }
 
@@ -1096,10 +1420,14 @@ export function createHttpServer(deps: HttpDeps): Server {
 
       if (method === 'POST' && sub === 'turns') {
         const body = await readJson(req, MAX_TURN_BODY);
-        if (manager.coordination?.metadata(threadId)?.team && (typeof body.text !== 'string' || !body.text.trim() || body.text.length > 32000)) throw new HttpError(400, '团队任务需要 1～32000 字符');
+        if (manager.coordination?.metadata(threadId)?.team) {
+          const { images } = teamMessage(body);
+          const thread = manager.threadView(threadId);
+          await manager.checkImages(thread.agent, thread.model, images);
+        }
         await manager.coordination?.previewMentions(threadId, typeof body.text === 'string' ? body.text : '', body.mentions, body.collaboration);
         await manager.coordination?.userSpoke(threadId);
-        return sendJson(res, 202, await manager.startTurn(threadId, { text: body.text, images: body.images, videos: body.videos, queue: body.queue, mentions: body.mentions, collaboration: body.collaboration, workMode: body.workMode }));
+        return sendJson(res, 202, await manager.startTurn(threadId, { text: body.text, images: body.images, videos: body.videos, references: body.references, queue: body.queue, mentions: body.mentions, collaboration: body.collaboration, workMode: body.workMode, fromUser: true }));
       }
 
       if (method === 'POST' && sub === 'videos' && !parts[4]) {
@@ -1107,6 +1435,13 @@ export function createHttpServer(deps: HttpDeps): Server {
         let name: string;
         try { name = decodeURIComponent(String(req.headers['x-file-name'] ?? '')); } catch { throw new HttpError(400, 'invalid file name'); }
         return sendJson(res, 201, await manager.saveVideo(threadId, req, name));
+      }
+
+      if (method === 'POST' && sub === 'files' && !parts[4]) {
+        if (Number(req.headers['content-length']) > MAX_FILE_BYTES) throw new HttpError(413, '文件不能超过 100 MB');
+        let name: string;
+        try { name = decodeURIComponent(String(req.headers['x-file-name'] ?? '')); } catch { throw new HttpError(400, 'invalid file name'); }
+        return sendJson(res, 201, await manager.saveFile(threadId, req, name));
       }
 
       // DELETE /api/threads/:id/queue/:queuedId: take back a message that is waiting; it comes back
@@ -1166,14 +1501,30 @@ export function createHttpServer(deps: HttpDeps): Server {
         return sendJson(res, 200, { url: `/api/threads/${threadId}/download?${query}`, name: file.name, size: file.size, mimeType: file.mimeType });
       }
 
+      // Git is scoped to the authenticated thread's current checkout. Heavy details are separate reads.
+      if (sub === 'git' && !parts[5]) {
+        const action = parts[4];
+        if (method === 'GET' && action === 'status') return sendJson(res, 200, await manager.git.status(threadId));
+        if (method === 'GET' && action === 'log') return sendJson(res, 200, await manager.git.log(threadId, url.searchParams.get('head'), Number(url.searchParams.get('skip') ?? 0)));
+        if (method === 'GET' && action === 'commit') return sendJson(res, 200, await manager.git.commitFiles(threadId, url.searchParams.get('commit') ?? ''));
+        if (method === 'GET' && action === 'diff') return sendJson(res, 200, await manager.git.diff(threadId, url.searchParams.get('path'), url.searchParams.get('staged') === '1', url.searchParams.get('commit')));
+        if (method === 'POST' && (action === 'fetch' || action === 'pull')) return sendJson(res, 200, await manager.git.operate(threadId, action));
+      }
+
+      // GET /api/threads/:id/roots: the folders the file browser can stand on, for the root switcher
+      if (method === 'GET' && sub === 'roots') {
+        return sendJson(res, 200, manager.threadRoots(threadId));
+      }
+
       // GET /api/threads/:id/tree?path=: one folder of the thread's directory, for the file browser
       if (method === 'GET' && sub === 'tree') {
         return sendJson(res, 200, await manager.listThreadDir(threadId, url.searchParams.get('path')));
       }
 
-      // GET /api/threads/:id/find?q=: files in the thread directory whose path matches, for the browser's filter
+      // GET /api/threads/:id/find?q=&path=: files under a browse root whose path matches, for the browser's filter
       if (method === 'GET' && sub === 'find') {
-        return sendJson(res, 200, await manager.findThreadFiles(threadId, url.searchParams.get('q') ?? ''));
+        const under = url.searchParams.get('path');
+        return sendJson(res, 200, await manager.findThreadFiles(threadId, url.searchParams.get('q') ?? '', under === null ? undefined : under));
       }
 
       // GET /api/threads/:id/text?path=: a text file's contents, for the file viewer (read only)
@@ -1197,16 +1548,24 @@ export function createHttpServer(deps: HttpDeps): Server {
       // short-lived cookie that opens it. The iframe loads from the preview port and the cookie
       // rides along on every request the page makes under its own path, signature or not.
       if (method === 'GET' && sub === 'preview-link') {
-        const { rel } = manager.threadFile(threadId, url.searchParams.get('path'));
+        const { rel, rootKey } = manager.threadFile(threadId, url.searchParams.get('path'));
         if (!deps.previewPort) throw new HttpError(503, 'the preview port is not available on this daemon');
         const host = (req.headers.host ?? '').replace(/:\d+$/, '');
         if (!host) throw new HttpError(400, 'the request names no host');
-        const grant = makeGrant(token, threadId);
+        const encodePath = (p: string) => p.split('/').map(encodeURIComponent).join('/');
+        // Files outside the thread's own directory (e.g. home/session/project roots) get a rooted
+        // URL prefix and a directory-scoped grant so relative assets load while sibling folders stay unreachable.
+        const scopeDir = rootKey ? (rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '') : '';
+        const scope = rootKey ? (scopeDir ? `~r/${rootKey}/${scopeDir}` : `~r/${rootKey}`) : '';
+        const grant = makeGrant(token, threadId, Date.now(), scope);
+        const cookiePath = rootKey
+          ? `/api/threads/${threadId}/files/~r/${rootKey}${scopeDir ? `/${encodePath(scopeDir)}` : ''}`
+          : `/api/threads/${threadId}/files`;
         res.setHeader(
           'Set-Cookie',
-          `${PREVIEW_COOKIE}=${grant.value}; Path=/api/threads/${threadId}/files; Max-Age=${grant.maxAge}; HttpOnly; SameSite=Lax`,
+          `${PREVIEW_COOKIE}=${grant.value}; Path=${cookiePath}; Max-Age=${grant.maxAge}; HttpOnly; SameSite=Lax`,
         );
-        const file = rel.split('/').map(encodeURIComponent).join('/');
+        const file = rootKey ? `~r/${rootKey}/${encodePath(rel)}` : encodePath(rel);
         return sendJson(res, 200, { url: `http://${host}:${deps.previewPort}/api/threads/${threadId}/files/${file}` });
       }
 
@@ -1214,19 +1573,46 @@ export function createHttpServer(deps: HttpDeps): Server {
       // preview-link is the auth here — subresources of a page carry no query string, but a
       // cookie scoped to this thread's path comes along on its own.
       if (method === 'GET' && sub === 'files' && parts[4]) {
-        const rel = parts
-          .slice(4)
-          .map((p) => {
+        const segments = parts.slice(4).map((p) => {
+          try {
+            return decodeURIComponent(p);
+          } catch {
+            return p;
+          }
+        });
+        const isRooted = segments[0] === '~r' && Boolean(segments[1]) && segments.length >= 3;
+        const rootKey = isRooted ? segments[1] : undefined;
+        const rel = (isRooted ? segments.slice(2) : segments).join('/');
+        const targetPath = isRooted ? `~r/${rootKey}/${rel}` : rel;
+        const candidates = [
+          ...cookieValues(req.headers.cookie, PREVIEW_COOKIE),
+          ...cookieValues(req.headers.cookie, LEGACY_PREVIEW_COOKIE),
+        ];
+        if (!candidates.length) {
+          checkGrant(token, threadId, undefined, Date.now(), targetPath);
+        } else {
+          let lastErr: unknown;
+          let ok = false;
+          for (const candidate of candidates) {
             try {
-              return decodeURIComponent(p);
-            } catch {
-              return p;
+              checkGrant(token, threadId, candidate, Date.now(), targetPath);
+              ok = true;
+              break;
+            } catch (err) {
+              lastErr = err;
             }
-          })
-          .join('/');
-        checkGrant(token, threadId, cookieValue(req.headers.cookie, PREVIEW_COOKIE) ?? cookieValue(req.headers.cookie, LEGACY_PREVIEW_COOKIE));
-        const { real } = manager.threadFile(threadId, rel);
-        const { body, contentType } = readPreviewFile(real);
+          }
+          if (!ok) throw lastErr;
+        }
+        const { real } = manager.threadFile(threadId, rel, rootKey);
+        const file = readPreviewFile(real);
+        let body = file.body;
+        const contentType = file.contentType;
+        if (contentType.startsWith('text/html')) {
+          const injection = '<script src="/api/preview-bridge.js"></script>';
+          const html = body.toString('utf8');
+          body = Buffer.from(html.includes('</body>') ? html.replace('</body>', injection + '</body>') : html + injection);
+        }
         res.writeHead(200, {
           'Content-Type': contentType,
           'X-Content-Type-Options': 'nosniff',
@@ -1256,17 +1642,32 @@ export function createHttpServer(deps: HttpDeps): Server {
         return sendJson(res, 200, await manager.syncThread(threadId));
       }
 
-      if (method === 'GET' && sub === 'fork-options') return sendJson(res, 200, await manager.forkOptions(threadId));
+      if (method === 'GET' && sub === 'fork-options') {
+        return sendJson(res, 200, await manager.forkOptions(threadId, { lightweight: url.searchParams.get('lightweight') === '1' }));
+      }
 
       if (method === 'POST' && sub === 'fork') {
-        // An empty body copies the whole thread; `turnId` names the turn the copy ends with.
-        const body = await readJson(req);
+        // An empty body copies the whole thread; `turnId` names the turn the copy ends with;
+        // `lightweight: true` opens a fresh session on any agent/model with a 0-token progress anchor.
+        const body = await readJson(req, MAX_TURN_BODY);
         return sendJson(
           res,
           201,
           await manager.forkThread(threadId, {
             ...(typeof body?.turnId === 'string' ? { turnId: body.turnId } : {}),
             worktree: body?.worktree === true,
+            ...(typeof body?.agent === 'string' && body.agent ? { agent: body.agent } : {}),
+            ...(typeof body?.model === 'string' && body.model ? { model: body.model } : body?.model === null ? { model: null } : {}),
+            ...(typeof body?.effort === 'string' && body.effort ? { effort: body.effort } : body?.effort === null ? { effort: null } : {}),
+            ...(typeof body?.speed === 'string' && body.speed ? { speed: body.speed } : body?.speed === null ? { speed: null } : {}),
+            ...(body?.grouped === true ? { grouped: true } : {}),
+            ...(body?.lightweight === true ? { lightweight: true } : {}),
+            ...(body?.continueFromSource === true ? { continueFromSource: true } : {}),
+            ...(body?.forkKind === 'fork' || body?.forkKind === 'handoff' || body?.forkKind === 'ask' ? { forkKind: body.forkKind } : {}),
+            ...(typeof body?.forkTag === 'string' ? { forkTag: body.forkTag } : {}),
+            ...(typeof body?.firstMessage === 'string' ? { firstMessage: body.firstMessage } : {}),
+            ...(Array.isArray(body?.images) && body.images.length ? { images: body.images } : {}),
+            ...(Array.isArray(body?.references) && body.references.length ? { references: body.references } : {}),
           }),
         );
       }
@@ -1277,7 +1678,7 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
 
     if (method === 'POST' && parts[1] === 'inputs' && parts[2] && parts.length === 3) {
-      if (!manager.inputs.answer(parts[2], await readJson(req))) throw new HttpError(404, '问题已结束或已经回答');
+      if (!manager.inputs.answer(parts[2], await readJson(req), true)) throw new HttpError(404, '问题已结束或已经回答');
       res.writeHead(204).end();
       return;
     }
@@ -1298,10 +1699,13 @@ export function createHttpServer(deps: HttpDeps): Server {
   const server = createServer((req, res) => {
     handle(req, res).catch((err) => sendError(res, err));
   });
-  // The one WebSocket: the desktop's VNC stream, here or on another machine through the hub.
-  if (desktop) {
+  // Two kinds of upgrade: machines connecting out to this hub, and the desktop's VNC stream, here
+  // or on another machine through the hub.
+  if (desktop || (hosts && !trusted)) {
     server.on('upgrade', (req: IncomingMessage, socket, head: Buffer) => {
       socket.on('error', () => socket.destroy());
+      if (hosts && !trusted && hosts.relay.upgrade(req, socket, head)) return;
+      if (!desktop) return refuse(socket, 404, 'not found');
       const url = new URL(req.url ?? '/', 'http://localhost');
       const remote = /^\/api\/hosts\/([^/]+)\/proxy\/desktop\/vnc$/.exec(url.pathname);
       if (url.pathname !== '/api/desktop/vnc' && !remote) return refuse(socket, 404, 'not found');

@@ -16,8 +16,11 @@ export class RpcError extends Error {
   constructor(
     message: string,
     readonly code: number,
+    readonly data?: unknown,
   ) {
-    super(message);
+    const details = data && typeof data === 'object' && 'details' in data ? data.details : undefined;
+    super(typeof details === 'string' && details.trim() && details.trim() !== message
+      ? `${message}\n${details.trim()}` : message);
   }
 }
 
@@ -101,7 +104,7 @@ export class JsonRpcPeer {
       const p = this.pending.get(msg.id);
       if (!p) return;
       this.pending.delete(msg.id);
-      if (msg.error) p.reject(new RpcError(msg.error.message ?? 'RPC error', msg.error.code ?? -32000));
+      if (msg.error) p.reject(new RpcError(msg.error.message ?? 'RPC error', msg.error.code ?? -32000, msg.error.data));
       else p.resolve(msg.result);
       return;
     }
@@ -125,12 +128,15 @@ export class JsonRpcPeer {
   private async handleIncomingRequest(id: number | string, method: string, params: unknown): Promise<void> {
     try {
       const result = await this.handlers.onRequest(method, params, id);
+      // A pending human request may settle after its agent process has already exited.
+      if (this.closed) return;
       if (result === undefined) {
         this.write({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not supported: ${method}` } });
       } else {
         this.write({ jsonrpc: '2.0', id, result });
       }
     } catch (err) {
+      if (this.closed) return;
       const message = err instanceof Error ? err.message : String(err);
       this.write({ jsonrpc: '2.0', id, error: { code: -32603, message } });
     }

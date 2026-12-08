@@ -2,7 +2,9 @@ import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type T
 import { copyText } from '../clipboard';
 import { useIsTouch } from '../hooks';
 import { IconArrowUp, IconCopy, IconQuote, IconSideChat } from './icons';
+import { isImeComposing } from './Composer';
 import { t } from '../i18n';
+import type { NoteSource } from '../timeline';
 
 interface Props {
   /**
@@ -19,6 +21,8 @@ const MENU_WIDTH = 250;
 const TAGGED_WIDTH = 330;
 const COMMENT_WIDTH = 320;
 const MENU_HEIGHT = 42;
+/** The comment card with the passage above the field, for the same purpose. */
+const COMMENT_HEIGHT = 96;
 /** Kept away from the viewport edges by this much. */
 const MARGIN = 8;
 
@@ -44,6 +48,23 @@ function picked(el: Element | null): { file?: string; body: boolean } {
   };
 }
 
+/**
+ * The conversation and turn a passage was picked out of, when that conversation is not the one the
+ * note goes to: an earlier one of a handover chain. Answers carry no turn of their own, so the turn
+ * is that of the last message above the passage.
+ */
+export function noteSource(range: Range | null, receiver: string | null | undefined): NoteSource | undefined {
+  const start = range?.startContainer;
+  const el = start instanceof Element ? start : start?.parentElement;
+  const segment = el?.closest<HTMLElement>('[data-history-thread]');
+  const threadId = segment?.dataset.historyThread;
+  if (!range || !segment || !threadId || threadId === receiver) return undefined;
+  const above = [...segment.querySelectorAll<HTMLElement>('[data-turn]')]
+    .filter(node => node.contains(range.startContainer) || Boolean(node.compareDocumentPosition(range.startContainer) & Node.DOCUMENT_POSITION_FOLLOWING));
+  const turnId = above.at(-1)?.dataset.turn;
+  return turnId ? { threadId, turnId } : undefined;
+}
+
 /** How far a press may move and still count as a tap rather than a drag. */
 const TAP_SLOP = 10;
 
@@ -52,10 +73,10 @@ const TAP_SLOP = 10;
  * The rect is on the screen; the menu is placed within the app's box, which a phone keyboard can
  * have moved down the page.
  */
-function placeNear(rect: DOMRect, width: number): { top: number; left: number } {
+function placeNear(rect: DOMRect, width: number, height = MENU_HEIGHT): { top: number; left: number } {
   const left = Math.min(Math.max(rect.left + rect.width / 2 - width / 2, MARGIN), window.innerWidth - width - MARGIN);
-  const above = rect.top - MENU_HEIGHT - 12;
-  const top = above >= MARGIN ? above : Math.min(rect.bottom + 12, window.innerHeight - MENU_HEIGHT - MARGIN);
+  const above = rect.top - height - 12;
+  const top = above >= MARGIN ? above : Math.min(rect.bottom + 12, window.innerHeight - height - MARGIN);
   const box = document.querySelector('.app')?.getBoundingClientRect();
   return { top: top - (box?.top ?? 0), left: left - (box?.left ?? 0) };
 }
@@ -74,6 +95,8 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
   // held here until the note is added or dropped.
   const [commenting, setCommenting] = useState(false);
   const [comment, setComment] = useState('');
+  // 跟踪原生 IME 组合态，配合 isImeComposing 防止输入法回车确认时误提交或误关弹窗。
+  const composingRef = useRef(false);
   const commentingRef = useRef(false);
   commentingRef.current = commenting;
   const pickRef = useRef<{ file?: string; body: boolean } | null>(null);
@@ -100,7 +123,7 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
         if (touchRef.current) return;
         // The passage scrolls with the page; the field follows it.
         const range = rangeRef.current;
-        if (range) setPos(placeNear(range.getBoundingClientRect(), COMMENT_WIDTH));
+        if (range) setPos(placeNear(range.getBoundingClientRect(), COMMENT_WIDTH, COMMENT_HEIGHT));
         return;
       }
       // The writing page keeps its own selection (and so its menu) while it holds one; the sweep
@@ -199,6 +222,7 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
   }, [commenting]);
 
   const close = () => {
+    composingRef.current = false;
     setCommenting(false);
     setComment('');
     setPos(null);
@@ -222,7 +246,7 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
 
   const startComment = () => {
     const range = rangeRef.current;
-    if (range && !touch) setPos(placeNear(range.getBoundingClientRect(), COMMENT_WIDTH));
+    if (range && !touch) setPos(placeNear(range.getBoundingClientRect(), COMMENT_WIDTH, COMMENT_HEIGHT));
     setCommenting(true);
   };
 
@@ -256,8 +280,12 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
           placeholder={t('selection.commentPlaceholder')}
           aria-label={t('selection.commentLabel')}
           onChange={(e) => setComment(e.target.value)}
+          onCompositionStart={() => { composingRef.current = true; }}
+          onCompositionEnd={() => { composingRef.current = false; }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+            // 输入法组字中或 Safari 在 compositionend 后派发的 keyCode=229 回车都应交给输入法处理，不触发提交/关闭。
+            if (composingRef.current || isImeComposing(e)) return;
+            if (e.key === 'Enter') {
               e.preventDefault();
               sendNote(comment);
             } else if (e.key === 'Escape') {
@@ -274,10 +302,6 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
     if (touch) {
       return (
         <div ref={rootRef} className={`selection-menu commenting docked${pick?.body ? ' tagged' : ''}`} role="dialog" aria-label={t('selection.addNote')}>
-          <div className="selection-quote">
-            <IconQuote size={13} />
-            <span>{textRef.current}</span>
-          </div>
           {tagRow}
           <div className="selection-field">{field}</div>
         </div>
@@ -291,6 +315,13 @@ export function SelectionMenu({ onNote, onSideAsk }: Props) {
         role="dialog"
         aria-label={t('selection.addNote')}
       >
+        {/* The passage above the field: browsers without the Highlight API (Firefox, Safari) show
+            no mark on the text once the field takes the focus, and even where they do, the card
+            should say what it is about on its own. */}
+        <div className="selection-quote">
+          <IconQuote size={13} />
+          <span>{textRef.current}</span>
+        </div>
         {tagRow}
         <div className="selection-field">{field}</div>
       </div>

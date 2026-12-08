@@ -1,12 +1,26 @@
 import { randomUUID } from 'node:crypto';
 import type { UserInputAnswer, UserInputRequest } from './adapters/types.js';
-import type { EventType } from './events.js';
+import type { EventType, SupervisorAttribution } from './events.js';
 import { HttpError } from './errors.js';
+
+export interface InputSubmission {
+  inputId: string;
+  threadId: string;
+  turnId: string;
+  request: UserInputRequest;
+  answer: UserInputAnswer;
+  fromUser: boolean;
+  answeredBy?: SupervisorAttribution;
+}
 
 /** Pending native questions live only as long as their owning turn. The log survives reconnects. */
 export class UserInputs {
   private pending = new Map<string, { threadId: string; turnId: string; request: UserInputRequest; promise: Promise<UserInputAnswer>; resolve: (answer: UserInputAnswer) => void }>();
-  constructor(private emit: (threadId: string, turnId: string, type: EventType, data: Record<string, unknown>) => void) {}
+  constructor(
+    private emit: (threadId: string, turnId: string, type: EventType, data: Record<string, unknown>) => void,
+    /** Validate first, persist atomically, then publish after this pending question is retired. */
+    private accept?: (submission: InputSubmission) => { answer: UserInputAnswer; publish: () => void },
+  ) {}
 
   waiting(threadId: string): boolean { return this.waitingReason(threadId) !== null; }
 
@@ -16,7 +30,23 @@ export class UserInputs {
     return null;
   }
 
+  /** Pending native questions/plan approvals on a thread, for inspection by the assistant/ledger. */
+  listPending(threadId: string): Array<{ inputId: string; threadId: string; turnId: string; request: UserInputRequest }> {
+    const out: Array<{ inputId: string; threadId: string; turnId: string; request: UserInputRequest }> = [];
+    for (const [inputId, p] of this.pending) {
+      if (p.threadId === threadId) out.push({ inputId, threadId: p.threadId, turnId: p.turnId, request: p.request });
+    }
+    return out;
+  }
+
   request(threadId: string, turnId: string, request: UserInputRequest): Promise<UserInputAnswer> {
+    // A decision already made is said and done in one event: the log carries the request and its
+    // answer together, so a reload shows the record without ever asking about it again.
+    if (request.auto) {
+      const id = randomUUID();
+      this.emit(threadId, turnId, 'input.request', { inputId: id, ...request });
+      return Promise.resolve(request.auto);
+    }
     if (request.id) {
       const existing = [...this.pending.values()].find(p => p.threadId === threadId && p.turnId === turnId && p.request.id === request.id);
       if (existing) return existing.promise;
@@ -29,7 +59,7 @@ export class UserInputs {
     return promise;
   }
 
-  answer(id: string, body: unknown): boolean {
+  answer(id: string, body: unknown, fromUser = false, answeredBy?: SupervisorAttribution): boolean {
     const p = this.pending.get(id);
     if (!p) return false;
     const value = body as any;
@@ -38,20 +68,27 @@ export class UserInputs {
     else {
       if (!value?.answers || typeof value.answers !== 'object' || Array.isArray(value.answers)) throw new HttpError(400, '请提供问题答案');
       const answers: Record<string, string[]> = Object.create(null);
-      for (const key of Object.keys(value.answers)) if (!p.request.questions.some(q => q.id === key)) throw new HttpError(400, '问题不存在');
+      for (const key of Object.keys(value.answers)) if (!p.request.questions.some(q => q.id === key || q.note?.id === key)) throw new HttpError(400, '问题不存在');
       for (const q of p.request.questions) {
         const values = value.answers[q.id] ?? [];
         if (!Array.isArray(values) || values.length > 30 || values.some(v => typeof v !== 'string' || !v.trim() || v.length > 8000)) throw new HttpError(400, '答案格式无效');
-        if (q.required !== false && !values.length) throw new HttpError(400, '请回答所有问题');
+        // A choice's free-text line answers it too: "other" text stands in where no option was picked.
+        const note = q.note ? value.answers[q.note.id] ?? [] : [];
+        if (q.note && (!Array.isArray(note) || note.length > 1 || note.some(v => typeof v !== 'string' || !v.trim() || v.length > 8000))) throw new HttpError(400, '答案格式无效');
+        if (q.required !== false && !values.length && !note.length) throw new HttpError(400, '请回答所有问题');
         if (!q.multiple && values.length > 1) throw new HttpError(400, '此问题只能选择一个答案');
         if (!q.freeText && values.some(v => !q.options.some(o => o.value === v))) throw new HttpError(400, '请选择提供的选项');
         answers[q.id] = [...new Set(values)];
+        if (q.note && note.length) answers[q.note.id] = [note[0]];
       }
       answer = { answers };
     }
+    const accepted = this.accept?.({ inputId: id, threadId: p.threadId, turnId: p.turnId, request: p.request, answer, fromUser, ...(answeredBy ? { answeredBy } : {}) });
+    // A failed writer must leave the question answerable, without resolving the provider's promise.
+    if (!accepted) this.emit(p.threadId, p.turnId, 'input.resolved', { inputId: id, answer, ...(answeredBy ? { answeredBy } : {}) });
     this.pending.delete(id);
-    this.emit(p.threadId, p.turnId, 'input.resolved', { inputId: id, answer });
-    p.resolve(answer);
+    p.resolve(accepted?.answer ?? answer);
+    accepted?.publish();
     return true;
   }
 

@@ -1,3 +1,4 @@
+import { LAST_BRIEF_KEY, type BriefKind, type PersonalBrief, type LastPersonalBrief } from './personal-brief.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import type { StoredEvent } from './events.js';
@@ -15,7 +16,7 @@ export interface PushSettings {
   notice: boolean;
   scheduled: boolean;
 }
-export type PushKind = 'approval' | 'question' | 'plan' | 'failure' | 'notice' | 'scheduled' | 'confirmation' | 'test';
+export type PushKind = 'approval' | 'question' | 'plan' | 'failure' | 'notice' | 'scheduled' | 'confirmation' | 'test' | 'snooze' | BriefKind;
 export interface PushRecord {
   key: string;
   at: string;
@@ -26,9 +27,9 @@ export interface PushRecord {
   reason: string | null;
 }
 const defaults: PushSettings = { enabled: false, recipient: '', baseUrl: '', waiting: true, failure: true, notice: true, scheduled: false };
-const labels: Record<PushKind, string> = { approval: '等你批准', question: '等你回答', plan: '计划待确认', failure: '一轮失败', notice: '通知你', scheduled: '定时任务完成', confirmation: '待你确认', test: '测试推送' };
+const labels: Record<PushKind, string> = { approval: '等你批准', question: '等你回答', plan: '计划待确认', failure: '一轮失败', notice: '通知你', scheduled: '定时任务完成', confirmation: '待你确认', test: '测试推送', snooze: '稍后提醒到了', morning: '早报', evening: '晚报' };
 type Identity = { cli: boolean; botReady: boolean; recipient: string; reason: string | null };
-type Item = { record: PushRecord; body: string; settings: PushSettings };
+type Item = { record: PushRecord; body: string; settings: PushSettings; briefText?: string };
 
 /** Only live events enter this bounded, in-memory queue; startup never replays history. */
 export class PushService {
@@ -105,16 +106,85 @@ export class PushService {
   async status(summary = false) { return { ...await this.identity(), records: (summary ? this.records.slice(0, 1) : this.records).map(r => ({ ...r })), dropped: this.dropped }; }
   test(): PushRecord { return this.enqueue('test', null, randomUUID()); }
 
+  /** A snooze the person set has run out: they asked to be reminded, so the master switch is the only gate. */
+  snoozeWake(threadId: string, wokeFrom: string): PushRecord | null {
+    if (this.stopped || !this.settings().enabled) return null;
+    return this.enqueue('snooze', threadId, `${threadId}:snooze:${wokeFrom}`);
+  }
+
+  /** A deterministic digest is a hub message, not an agent notice. Respect the push master switch. */
+  brief(kind: BriefKind, brief: PersonalBrief, key: string): PushRecord | null {
+    if (this.stopped || !this.settings().enabled) return null;
+    return this.enqueue(kind, null, key, undefined, brief);
+  }
+
+  /** Whether a real push for this thread succeeded since `sinceMs`. */
+  hasSentPush(threadId: string, sinceMs = 0): boolean {
+    return this.records.some(r => r.threadId === threadId && r.result === 'sent' && Date.parse(r.at) >= sinceMs);
+  }
+
+  /** Sends a rich structured DecisionBrief (up to 2,000 chars) through the normal push pipeline. */
+  sendDecisionBrief(key: string, title: string, body: string, assistantThreadId: string | null): PushRecord | null {
+    if (this.stopped || !this.settings().enabled) return null;
+    const settings = this.settings(), now = this.now();
+    const record: PushRecord = { key, at: new Date(now).toISOString(), kind: 'notice', threadId: assistantThreadId, title, result: 'queued', reason: null };
+    this.records.unshift(record); this.records.splice(20);
+    this.hourly = this.hourly.filter(t => now - t < 3600000);
+    if (this.hourly.length >= 30) {
+      record.result = 'dropped'; record.reason = 'hourly_rate_limit'; this.dropped++;
+      console.warn('[push] hourly_rate_limit');
+      return record;
+    }
+    this.hourly.push(now);
+    const bounded = [...body.trim()].slice(0, 2000).join('');
+    this.queue.push({ record, body: bounded, settings });
+    void this.drain();
+    return record;
+  }
+
+  /** Sends one consolidated SuperAgent decision/review batch through the normal push pipeline. */
+  sendSuperagentBatch(key: string, title: string, body: string, assistantThreadId: string | null): PushRecord | null {
+    if (this.stopped || !this.settings().enabled) return null;
+    const settings = this.settings(), now = this.now();
+    const record: PushRecord = { key, at: new Date(now).toISOString(), kind: 'notice', threadId: assistantThreadId, title, result: 'queued', reason: null };
+    this.records.unshift(record); this.records.splice(20);
+    this.hourly = this.hourly.filter(t => now - t < 3600000);
+    if (this.hourly.length >= 30) {
+      record.result = 'dropped'; record.reason = 'hourly_rate_limit'; this.dropped++;
+      console.warn('[push] hourly_rate_limit');
+      return record;
+    }
+    this.hourly.push(now);
+    const time = new Date(now).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+    const fullBody = [
+      `[Calli] 助手汇总 · ${title}`,
+      `助手 · ${time}`,
+      body,
+      ...(settings.baseUrl ? [`打开助手：${settings.baseUrl}/#/desk`] : []),
+    ].join('\n');
+    this.queue.push({ record, body: fullBody, settings });
+    void this.drain();
+    return record;
+  }
+
   private onEvent(ev: StoredEvent) {
     if (!ev.threadId || this.stopped) return;
     const end = turnOutcome(ev);
     if (end || ev.type === 'turn.started') this.waits.delete(ev.threadId);
     if (ev.type === 'approval.resolved' || ev.type === 'input.resolved') {
-      this.waits.get(ev.threadId)?.delete(String(ev.data.approvalId ?? ev.data.inputId));
+      const resolvedId = String(ev.data.approvalId ?? ev.data.inputId);
+      this.waits.get(ev.threadId)?.delete(resolvedId);
+      this.manager.personal.supervision.clearFallbackTimer(resolvedId);
       return;
     }
     if (!end && !['approval.request', 'input.request', 'agent.notice'].includes(ev.type)) return;
     const started = ev.turnId ? this.store.listEventsOfType(ev.threadId, 'turn.started').find(e => e.turnId === ev.turnId) : undefined;
+    // A background question (askOnce) has nobody to answer it and the manager cancels it, so its
+    // approvals, notices and failures are not news. Follow-ups on an archived thread still are.
+    if (started?.data.background) return;
+    // A proactive run surfaces on the desk, not on the phone: its notices and routine
+    // completions never push. A failure still does — that is worth hearing about.
+    const proactive = started?.data.proactive === true || ev.data.proactive === true;
     const origin = turnOrigin(started ?? { data: ev.data });
     if (origin.imported || origin.fromTerminal || origin.control || ev.data.imported || ev.data.fromTerminal || end?.imported || end?.fromTerminal) return;
     const settings = this.settings();
@@ -130,14 +200,20 @@ export class PushService {
       const attention = attentionOf({ waiting: true, waitingReason: ev.type === 'approval.request' ? 'approval' : ev.data.kind === 'plan' ? 'plan' : 'question', unread: false, status: 'running' });
       kind = attention!.kind as 'approval' | 'question' | 'plan';
     } else if (end?.outcome === 'error' && settings.failure && origin.initiator !== 'coordination') kind = 'failure';
-    else if (end?.outcome === 'ok' && started?.data.review !== true && ev.data.quiet !== true && settings.scheduled && origin.initiator === 'schedule') kind = 'scheduled';
-    else if (ev.type === 'agent.notice' && settings.notice) kind = ev.data.confirmation ? 'confirmation' : 'notice';
+    else if (!proactive && end?.outcome === 'ok' && started?.data.review !== true && ev.data.quiet !== true && settings.scheduled && origin.initiator === 'schedule') kind = 'scheduled';
+    else if (ev.type === 'agent.notice' && settings.notice && !proactive) kind = ev.data.confirmation ? 'confirmation' : 'notice';
+    // A snoozed thread asked not to be heard from until it wakes; a failure still is worth hearing.
+    if (kind && kind !== 'failure') {
+      const snoozed = this.store.getThread(ev.threadId)?.snoozedUntil;
+      if (snoozed && Date.parse(snoozed) > this.now()) return;
+    }
+    if (kind && this.manager.personal.supervision.shouldDeferRawPush(ev.threadId, kind, ev)) return;
     if (kind) this.enqueue(kind, ev.threadId, `${ev.threadId}:${ev.seq}`, (kind === 'notice' || kind === 'confirmation') ? String(ev.data.text ?? '') : undefined);
   }
-  private enqueue(kind: PushKind, threadId: string | null, key: string, notice?: string): PushRecord {
+  private enqueue(kind: PushKind, threadId: string | null, key: string, notice?: string, brief?: PersonalBrief): PushRecord {
     const settings = this.settings(), now = this.now();
     const thread = threadId ? this.store.getThread(threadId) : null;
-    const record: PushRecord = { key, at: new Date(now).toISOString(), kind, threadId, title: thread?.title ?? 'Calli', result: 'queued', reason: null };
+    const record: PushRecord = { key, at: new Date(now).toISOString(), kind, threadId, title: brief?.title ?? thread?.title ?? 'Calli', result: 'queued', reason: null };
     this.records.unshift(record); this.records.splice(20);
     for (const [id, at] of this.notices) if (now - at >= 60000) this.notices.delete(id);
     this.hourly = this.hourly.filter(t => now - t < 3600000);
@@ -151,9 +227,9 @@ export class PushService {
     this.hourly.push(now);
     if (kind === 'notice' && threadId) this.notices.set(threadId, now);
     const time = new Date(now).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
-    const body = [`[Calli] ${labels[kind]} · ${record.title}`, `${thread?.agent ?? 'Calli'} · ${time}`,
+    const body = brief ? [`[Calli] ${brief.title}`, brief.text, ...(settings.baseUrl ? [`打开：${settings.baseUrl}/#/desk`] : [])].join('\n') : [`[Calli] ${labels[kind]} · ${record.title}`, `${thread?.agent ?? 'Calli'} · ${time}`,
       ...(notice !== undefined ? [`来自 agent：${notice}`] : []), ...(settings.baseUrl && threadId ? [`打开：${settings.baseUrl}/#/thread/${encodeURIComponent(threadId)}`] : [])].join('\n');
-    this.queue.push({ record, body, settings });
+    this.queue.push({ record, body, settings, ...(brief ? { briefText: `${brief.title}\n${brief.text}` } : {}) });
     void this.drain();
     return record;
   }
@@ -162,7 +238,7 @@ export class PushService {
     this.working = true;
     try {
       while (this.queue.length && !this.stopped) {
-        const { record, body, settings } = this.queue.shift()!;
+        const { record, body, settings, briefText } = this.queue.shift()!;
         const identity = await this.identity();
         const recipient = settings.recipient || identity.recipient;
         if (!identity.botReady || !recipient) {
@@ -171,6 +247,10 @@ export class PushService {
         for (let attempt = 0; attempt < 3 && !this.stopped; attempt++) {
           try {
             await this.run(['im', '+messages-send', '--as', 'bot', '--user-id', recipient, '--markdown', '-', '--idempotency-key', record.key], body);
+            if (briefText !== undefined && (record.kind === 'morning' || record.kind === 'evening')) {
+              const last = this.store.hubSetting<Partial<Record<BriefKind, LastPersonalBrief>>>(LAST_BRIEF_KEY, {});
+              this.store.saveHubSetting(LAST_BRIEF_KEY, { ...last, [record.kind]: { text: briefText, sentAt: new Date(this.now()).toISOString() } });
+            }
             record.result = 'sent'; record.reason = null; break;
           } catch (e) {
             record.result = attempt === 2 ? 'failed' : 'queued'; record.reason = (e as Error).message;

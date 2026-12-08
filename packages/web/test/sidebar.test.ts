@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { Section, Thread } from '../src/api.js';
-import { buildActivity, buildMerged, buildSidebar, clampSidebarWidth, handoverGroups, markTerms, navOverflow, savedSidebarWidth, searchTerms, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, taggedAgents, threadAttention, type HostSource } from '../src/sidebar.js';
+import type { ExternalSession, Section, Thread } from '../src/api.js';
+import { boardStage, buildActivity, buildMerged, buildSidebar, clampSidebarWidth, externalThreadRow, forkGroupsByRoot, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, savedSidebarWidth, searchTerms, sidebarAttentionCount, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, withExternalSessions, type HostSource } from '../src/sidebar.js';
 import { threadMark } from '../src/notices.js';
 
 let clock = 0;
@@ -45,10 +45,17 @@ test('the desktop sidebar width is rounded, bounded and restored safely', () => 
   assert.equal(clampSidebarWidth(180), SIDEBAR_MIN_WIDTH);
   assert.equal(clampSidebarWidth(360.6), 361);
   assert.equal(clampSidebarWidth(900), SIDEBAR_MAX_WIDTH);
-  assert.equal(savedSidebarWidth(null), SIDEBAR_DEFAULT_WIDTH);
-  assert.equal(savedSidebarWidth('not-a-width'), SIDEBAR_DEFAULT_WIDTH);
+  assert.equal(savedSidebarWidth(null), null, 'nothing dragged: the width follows the window');
+  assert.equal(savedSidebarWidth('not-a-width'), null);
   assert.equal(savedSidebarWidth('420'), 420);
   assert.equal(savedSidebarWidth('999'), SIDEBAR_MAX_WIDTH);
+});
+
+test('until it is dragged, the sidebar takes a quarter of the window, between 288 and 360', () => {
+  assert.equal(defaultSidebarWidth(1024), 288);
+  assert.equal(defaultSidebarWidth(1280), 320);
+  assert.equal(defaultSidebarWidth(1440), 360);
+  assert.equal(defaultSidebarWidth(2560), 360);
 });
 
 test('each thread appears once: pinned first, then its section, then its project', () => {
@@ -71,6 +78,24 @@ test('sections follow their position; empty ones stay visible so threads can be 
 test('a thread whose section no longer exists goes back under its project', () => {
   const model = buildSidebar([thread('x', { sectionId: 'deleted' })], sections, '');
   assert.deepEqual(model.projects.map((p) => ids(p.threads)), [['x']]);
+});
+
+test('done threads gather at the bottom, finished first, ahead of any pin or section', () => {
+  const model = buildSidebar([
+    thread('fresh', { pinned: true }),
+    thread('newer-done', { doneAt: '2026-01-03T10:00:00Z', pinned: true, sectionId: 's1' }),
+    thread('older-done', { doneAt: '2026-01-01T10:00:00Z', cwd: '/work/other' }),
+  ], sections, '');
+  // Done outranks a pin and a section: finishing is where it went, un-done it returns to them.
+  assert.deepEqual(ids(model.done), ['newer-done', 'older-done']);
+  assert.deepEqual(ids(model.pinned), ['fresh']);
+  assert.deepEqual(model.sections.map((s) => ids(s.threads)), [[], []]);
+  assert.deepEqual(model.projects.map((p) => ids(p.threads)), []);
+  assert.equal(model.count, 3);
+  // Search still reaches a done thread, through the same group.
+  const found = buildSidebar([thread('newer-done', { doneAt: '2026-01-03T10:00:00Z' }), thread('fresh')], sections, 'newer');
+  assert.deepEqual(ids(found.done), ['newer-done']);
+  assert.deepEqual(ids(found.pinned), []);
 });
 
 test('projects are ordered by their most recent thread', () => {
@@ -143,7 +168,26 @@ test('by activity: what wants attention or is at work comes first, the rest by t
   const found = buildActivity(list, 'UNREAD', now, null);
   assert.deepEqual(found.groups.map((g) => [g.label, ids(g.threads)]), [['优先级', ['unread-new', 'unread-old']]]);
   assert.equal(found.count, 2);
-  assert.deepEqual(buildActivity([], '', now, null), { groups: [], count: 0 });
+  assert.deepEqual(buildActivity([], '', now, null), { groups: [], done: [], count: 0 });
+});
+
+test('by activity: finished threads leave the day order for the bottom fold, newest finish first', () => {
+  const now = new Date(2026, 9, 12, 15, 0);
+  const at = (daysAgo: number, hour = 12) => new Date(2026, 9, 12 - daysAgo, hour).toISOString();
+  const list = [
+    thread('busy', { updatedAt: at(0, 10) }),
+    thread('newer-done', { doneAt: at(0, 9), updatedAt: at(0, 9), status: 'error' }),
+    thread('older-done', { doneAt: at(3), updatedAt: at(3) }),
+  ];
+  const model = buildActivity(list, '', now, null);
+  // Finished leaves the activity order entirely — even a failure mark on it stops counting there.
+  assert.deepEqual(model.groups.map((g) => [g.label, ids(g.threads)]), [['今天', ['busy']]]);
+  assert.deepEqual(ids(model.done), ['newer-done', 'older-done']);
+  assert.equal(model.count, 3);
+  // Search still reaches a done thread, through the same fold.
+  const hit = buildActivity(list, 'NEWER', now, null);
+  assert.deepEqual(ids(hit.done), ['newer-done']);
+  assert.deepEqual(hit.groups.map((g) => ids(g.threads)), []);
 });
 
 test('pages beyond the first two sit behind the "more" button unless on screen or still live', () => {
@@ -183,34 +227,6 @@ test('threads in no project sit together after the projects, unless pinned or fi
   assert.deepEqual(ids(model.sections[0].threads), ['s4']);
 });
 
-
-test('handovers group by explicit ancestry and open the latest successor even when the original is active', () => {
-  const a = thread('origin', { updatedAt: '2030-01-01' });
-  const b = thread('successor', { handover: { sourceId: a.id, title: a.title, agent: a.agent, mode: 'continue' } });
-  const c = thread('third', { handover: { sourceId: b.id, title: b.title, agent: b.agent, mode: 'continue' }, createdAt: '2027-01-01' });
-  const unrelated = thread('same-title', { title: a.title });
-  const groups = handoverGroups([a, unrelated, c, b]);
-  assert.equal(groups.length, 2);
-  assert.equal(groups[0].latest.id, c.id);
-  assert.deepEqual(new Set(ids(groups[0].members)), new Set([a.id, b.id, c.id]));
-  assert.equal(handoverGroups([a, unrelated])[0].members.length, 1, 'separate sections do not pull threads in');
-  assert.equal(handoverGroups([c])[0].latest.id, c.id, 'missing parents stay usable');
-  b.handover!.detached = true;
-  const split = handoverGroups([a, b, c]);
-  assert.equal(split.length, 2, 'a detached edge becomes two sidebar cards');
-  assert.ok(split.some(group => ids(group.members).join() === a.id));
-  assert.ok(split.some(group => group.members.length === 2 && ids(group.members).every(id => id === b.id || id === c.id)));
-});
-
-test('forks stay separate, and corrupt handover cycles terminate', () => {
-  const a = thread('a');
-  const b = thread('b', { forkedFrom: a.id });
-  assert.equal(handoverGroups([a, b]).length, 2);
-  a.handover = { sourceId: b.id, title: b.title, agent: b.agent, mode: 'continue' };
-  b.handover = { sourceId: a.id, title: a.title, agent: a.agent, mode: 'continue' };
-  assert.equal(handoverGroups([a, b]).length, 1);
-});
-
 test('the searched words are marked in a found passage, whatever their case and however they overlap', () => {
   assert.deepEqual(searchTerms('  Quota  额度 quota '), ['quota', '额度']);
   assert.deepEqual(markTerms('The Quota Board 的额度', 'quota 额度'), [
@@ -237,6 +253,21 @@ test('threadAttention: waits first, in the kind asked, then results nobody has l
   assert.equal(threadAttention(thread('a', { status: 'running' }), null), null);
 });
 
+test('snooze: a quiet thread joins no attention surface until its time passes, then it is back', () => {
+  const until = new Date(Date.now() + 3600_000).toISOString();
+  // Held back even while waiting or unread — that is the whole point of the quiet.
+  assert.equal(threadAttention(thread('a', { waiting: true, waitingReason: 'approval', snoozedUntil: until }), null), null);
+  assert.equal(threadAttention(thread('a', { unread: true, snoozedUntil: until }), null), null);
+  assert.equal(boardStage(thread('a', { waiting: true, waitingReason: 'approval', snoozedUntil: until })), 'review', 'the board does not count a snoozed wait as blocked');
+  assert.equal(threadMark(thread('a', { unread: true, snoozedUntil: until }), false), null, 'no dot while quiet');
+  // A time already past no longer quiets anything; older daemons never send the field at all.
+  assert.deepEqual(threadAttention(thread('a', { unread: true, snoozedUntil: new Date(Date.now() - 1000).toISOString() }), null), { kind: 'unread' });
+  assert.deepEqual(threadAttention(thread('a', { unread: true }), null), { kind: 'unread' });
+  // The label says the clock time today and the date on a later day.
+  assert.equal(snoozeTimeLabel(new Date('2026-01-02T09:05:00').toISOString(), new Date('2026-01-02T08:00:00')), '09:05');
+  assert.equal(snoozeTimeLabel(new Date('2026-01-03T09:00:00').toISOString(), new Date('2026-01-02T08:00:00')), '1/3 09:00');
+});
+
 test('the sidebar dot, the activity order and threadAttention agree', () => {
   const cases = [
     thread('w', { waiting: true, waitingReason: 'approval', status: 'running' }),
@@ -250,15 +281,6 @@ test('the sidebar dot, the activity order and threadAttention agree', () => {
   const priority = buildActivity(cases, '', new Date('2026-01-02T00:00:00Z'), null).groups.find((g) => g.key === 'priority')!;
   assert.deepEqual(priority.threads.map((x) => x.id), ['w', 'e', 'u', 'r']);
   assert.deepEqual(cases.map((c) => threadAttention(c, null)?.kind ?? null), ['approval', 'error', 'unread', null, null]);
-});
-
-
-test('manual and legacy handovers group in the sidebar just like automatic handovers', () => {
-  const a = thread('source');
-  const b = thread('branch', { handover: { sourceId: a.id, title: a.title, agent: a.agent, mode: 'branch' } });
-  assert.equal(handoverGroups([a, b]).length, 1);
-  delete b.handover!.mode;
-  assert.equal(handoverGroups([a, b]).length, 1);
 });
 
 test('the merged list puts every machine in one activity order, names where each thread is, and keeps team members under their lead', () => {
@@ -277,4 +299,213 @@ test('the merged list puts every machine in one activity order, names where each
   assert.equal(model.count, 5, 'the member is under its lead, not a row of its own');
   assert.deepEqual(model.notes.map((n) => `${n.hostId}:${n.state}`), ['gpu:offline', 'new:loading'], 'a remembered list being refreshed needs no note');
   assert.deepEqual(buildMerged(sources, 'there', now, null).groups.flatMap((g) => g.items.map((i) => i.thread.id)), ['there']);
+  // Whatever machine finished a thread, it folds the same way at the bottom.
+  const finished = buildMerged([
+    { hostId: null, label: '本机', state: 'live', at: null, threads: [th('local-done', '2026-10-21T11:00:00', { doneAt: '2026-10-21T10:00:00' })] },
+    { hostId: 'devbox', label: 'devbox', state: 'live', at: null, threads: [th('remote-done', '2026-10-20T11:00:00', { doneAt: '2026-10-20T11:30:00' })] },
+  ], '', now, null);
+  assert.deepEqual(finished.done.map((i) => `${i.hostId}:${i.thread.id}`), ['null:local-done', 'devbox:remote-done']);
+  assert.deepEqual(finished.groups.flatMap((g) => g.items), []);
+});
+
+test("a machine's sessions mix into the list by their time, as threads of their directory", () => {
+  const session = (sessionId: string, cwd: string, at: string | null): ExternalSession =>
+    ({ agent: 'claude', sessionId, cwd, title: `terminal ${sessionId}`, updatedAt: at });
+  const newest = thread('n', { cwd: '/work/code', updatedAt: '2026-03-03T10:00:00Z' });
+  const oldest = thread('o', { cwd: '/work/code', updatedAt: '2026-03-01T10:00:00Z' });
+  const merged = withExternalSessions([newest, oldest], [
+    session('mid', '/work/code', '2026-03-02T10:00:00Z'),
+    session('other-dir', '/work/other', '2026-03-04T10:00:00Z'),
+    session('nodate', '/work/code', null),
+  ]);
+  // By time, whatever kind of row it is; undated sessions go last, as the daemon orders them.
+  assert.deepEqual(ids(merged), ['ext:claude:other-dir', 'n', 'ext:claude:mid', 'o', 'ext:claude:nodate']);
+  const model = buildSidebar(merged, [], '');
+  assert.deepEqual(model.projects.map((p) => [p.name, ids(p.threads)]), [['other', ['ext:claude:other-dir']], ['code', ['n', 'ext:claude:mid', 'o', 'ext:claude:nodate']]]);
+  // The row carries what a click needs to import it.
+  assert.equal(externalThreadRow(session('mid', '/w', null)).external?.sessionId, 'mid');
+  // Threads alone come through unchanged.
+  const alone = [newest];
+  assert.equal(withExternalSessions(alone, []), alone);
+});
+
+test('the row menu places a thread in the board column the board would', () => {
+  const at = '2026-11-10T00:00:00.000Z';
+  assert.equal(boardStage(thread('idle')), 'review');
+  assert.equal(boardStage(thread('read', { unread: true })), 'review');
+  assert.equal(boardStage(thread('reported', { report: { stage: 'doing', note: '', at } })), 'doing');
+  assert.equal(boardStage(thread('running', { status: 'running', report: { stage: 'review', note: '', at } })), 'doing');
+  assert.equal(boardStage(thread('waiting', { status: 'running', waiting: true })), 'blocked');
+  assert.equal(boardStage(thread('failed', { status: 'error', unread: true })), 'blocked');
+  assert.equal(boardStage(thread('done', { doneAt: at, waiting: true })), 'done');
+  assert.equal(boardStage(thread('later', { report: { stage: 'backlog', note: '', at, by: 'user' } })), 'backlog');
+  assert.equal(boardStage(thread('later-unread', { unread: true, report: { stage: 'backlog', note: '', at, by: 'user' } })), 'backlog');
+  assert.equal(boardStage(thread('later-run', { status: 'running', report: { stage: 'backlog', note: '', at, by: 'user' } })), 'doing');
+  assert.equal(boardStage(thread('later-wait', { waiting: true, report: { stage: 'backlog', note: '', at, by: 'user' } })), 'blocked');
+  assert.equal(boardStage(thread('later-done', { doneAt: at, report: { stage: 'backlog', note: '', at, by: 'user' } })), 'done');
+});
+
+test('a collaboration keeps only its active lead as a top-level row; retired leads and members stay out', () => {
+  const coord = (rootId: string, retired = false) => ({ rootId, children: 1, paused: false, ...(retired ? { retired: true } : {}) });
+  const a = thread('lead-a', { coordination: coord('lead-c', true) });
+  const b = thread('lead-b', { coordination: coord('lead-c', true), forkedFrom: a.id });
+  const c = thread('lead-c', { coordination: coord('lead-c'), forkedFrom: b.id });
+  const member = thread('member', { coordination: coord('lead-c') });
+  const oldMember = thread('old-member', { coordination: coord('lead-c', true) });
+  const rows = ownRows([a, b, c, member, oldMember]);
+  assert.deepEqual(ids(rows), [c.id]);
+  const merged = buildMerged([{ hostId: null, threads: [a, b, c, member, oldMember] } as HostSource], '', new Date('2030-01-02'), null);
+  assert.deepEqual(merged.groups.flatMap((g) => g.items.map((i) => i.thread.id)), [c.id]);
+});
+
+test('grouped forks fold under their root while orphan forks stay visible at top level', () => {
+  const root = thread('root-1', { createdAt: '2026-11-23T01:00:00Z', updatedAt: '2026-11-23T01:00:00Z' });
+  const forkA = thread('fork-a', { forkGroup: root.id, forkKind: 'fork', forkTag: '分析 one page', updatedAt: '2026-11-23T03:00:00Z' });
+  const forkB = thread('fork-b', { forkGroup: root.id, forkKind: 'handoff', forkTag: '写代码', updatedAt: '2026-11-23T04:00:00Z' });
+  const orphanFork = thread('orphan', { forkGroup: 'archived-root', forkTag: '独立保留' });
+
+  const all = [root, forkA, forkB, orphanFork];
+  // Grouped forks with a visible root stay out of top-level rows; an orphan whose root is archived stays visible.
+  assert.deepEqual(new Set(ids(ownRows(all))), new Set([root.id, orphanFork.id]));
+
+  const map = forkGroupsByRoot(all);
+  const items = map.get(root.id) ?? [];
+  assert.equal(items.length, 2);
+  assert.deepEqual(items.map((i) => i.thread.id), [forkB.id, forkA.id]);
+});
+
+test('locateThreadInSidebar finds direct threads, forked branches, team members, and done threads', () => {
+  const pinned = thread('pin-1', { pinned: true });
+  const inSection = thread('sec-1', { sectionId: 's1' });
+  const projectLead = thread('proj-lead', { cwd: '/work/alpha', cwdReal: '/work/alpha' });
+  const projectFork = thread('proj-fork', { cwd: '/work/alpha', cwdReal: '/work/alpha', forkGroup: projectLead.id, forkKind: 'handoff' });
+  const projectMember = thread('proj-member', { cwd: '/work/alpha', cwdReal: '/work/alpha' });
+  const scratchThread = thread('scratch-1', { scratch: true, cwd: '/data/scratch/1' });
+  const doneLead = thread('done-1', { doneAt: '2026-11-30T00:00:00Z' });
+  const doneFork = thread('done-fork', { forkGroup: doneLead.id, forkKind: 'fork' });
+
+  const model = buildSidebar(
+    [pinned, inSection, projectLead, scratchThread, doneLead],
+    sections,
+    '',
+  );
+  const forks = forkGroupsByRoot([projectLead, projectFork, doneLead, doneFork]);
+  const members = new Map<string, Thread[]>([[projectLead.id, [projectMember]]]);
+
+  assert.deepEqual(locateThreadInSidebar(model, pinned.id, members, forks), { groupKey: 'pinned', parallelParentId: null, inDone: false });
+  assert.deepEqual(locateThreadInSidebar(model, inSection.id, members, forks), { groupKey: 'section:s1', parallelParentId: null, inDone: false });
+  assert.deepEqual(locateThreadInSidebar(model, projectLead.id, members, forks), { groupKey: 'project:/work/alpha', parallelParentId: null, inDone: false });
+  assert.deepEqual(locateThreadInSidebar(model, projectFork.id, members, forks), { groupKey: 'project:/work/alpha', parallelParentId: projectLead.id, inDone: false });
+  assert.deepEqual(locateThreadInSidebar(model, projectMember.id, members, forks), { groupKey: 'project:/work/alpha', parallelParentId: projectLead.id, inDone: false });
+  assert.deepEqual(locateThreadInSidebar(model, scratchThread.id, members, forks), { groupKey: 'scratch', parallelParentId: null, inDone: false });
+  assert.deepEqual(locateThreadInSidebar(model, doneLead.id, members, forks), { groupKey: null, parallelParentId: null, inDone: true });
+  assert.deepEqual(locateThreadInSidebar(model, doneFork.id, members, forks), { groupKey: null, parallelParentId: doneLead.id, inDone: true });
+  assert.equal(locateThreadInSidebar(model, 'missing', members, forks), null);
+  assert.equal(locateThreadInSidebar(model, null, members, forks), null);
+});
+
+test('by activity: parent topic bubbles into priority and today from undone forks, and only waiting team members', () => {
+  const now = new Date(2026, 11, 3, 14, 0);
+  const at = (daysAgo: number, hour = 12) => new Date(2026, 11, 3 - daysAgo, hour).toISOString();
+
+  const oldTopic = thread('old-topic', { title: '架构迁移方案', updatedAt: at(5) });
+  const unreadFork = thread('unread-fork', { title: '查看评论意见', forkGroup: oldTopic.id, forkKind: 'handoff', unread: true, updatedAt: at(0, 13) });
+  const quietFork = thread('quiet-fork', { title: '历史分支', forkGroup: oldTopic.id, forkKind: 'fork', updatedAt: at(2) });
+  const doneFork = thread('done-fork', { title: '已完成分支', forkGroup: oldTopic.id, forkKind: 'fork', unread: true, doneAt: at(0, 13), updatedAt: at(0, 13) });
+
+  const doneParent = thread('done-parent', { title: '已完成父话题', doneAt: at(2), updatedAt: at(2) });
+  const doneParentActiveFork = thread('done-parent-fork', { title: '已完成父话题的新分支', forkGroup: doneParent.id, forkKind: 'fork', unread: true, updatedAt: at(0, 12) });
+
+  const teamLead = thread('team-lead', { title: '协作主控', updatedAt: at(4), coordination: { rootId: 'team-lead', children: 2, paused: false } });
+  const teamFinished = thread('team-finished', { title: '跑完的子成员', unread: true, updatedAt: at(0, 13), coordination: { rootId: 'team-lead', children: 0, paused: false } });
+  const teamWaitingLead = thread('team-wait-lead', { title: '等待审批主控', updatedAt: at(6), coordination: { rootId: 'team-wait-lead', children: 1, paused: false } });
+  const teamWaiting = thread('team-waiting', { title: '卡审批的子成员', waiting: true, waitingReason: 'approval', status: 'running', updatedAt: at(0, 11), coordination: { rootId: 'team-wait-lead', children: 0, paused: false } });
+
+  const todayPlain = thread('today-plain', { title: '今日普通会话', updatedAt: at(0, 10) });
+
+  const all = [
+    oldTopic, unreadFork, quietFork, doneFork,
+    doneParent, doneParentActiveFork,
+    teamLead, teamFinished, teamWaitingLead, teamWaiting,
+    todayPlain,
+  ];
+  const roots = ownRows(all);
+  const forks = forkGroupsByRoot(all);
+  const members = teamMembersByRoot(all);
+
+  // Unread fork bubbles old-topic and done-parent into priority; waiting team member bubbles its lead (ahead of unread); finished team member does NOT bubble team-lead.
+  const model = buildActivity(roots, '', now, null, { forks, members });
+  assert.deepEqual(model.groups.map((g) => [g.key, ids(g.threads)]), [
+    ['priority', ['team-wait-lead', 'old-topic', 'done-parent']],
+    ['today', ['today-plain']],
+    ['week', ['team-lead']],
+  ]);
+  assert.deepEqual(ids(model.done), [], 'done-parent leaves done fold while its nested fork needs attention');
+
+  // Viewing unread-fork clears its unread urgency: old-topic moves smoothly to top of today (from fork updatedAt), not back to week!
+  const reading = buildActivity(roots, '', now, unreadFork.id, { forks, members });
+  assert.deepEqual(reading.groups.map((g) => [g.key, ids(g.threads)]), [
+    ['priority', ['team-wait-lead', 'done-parent']],
+    ['today', ['old-topic', 'today-plain']],
+    ['week', ['team-lead']],
+  ]);
+
+  // Once done-parent-fork is viewed (no longer urgent), done-parent returns cleanly to done fold.
+  const settledDone = buildActivity(roots, '', now, doneParentActiveFork.id, { forks, members });
+  assert.deepEqual(ids(settledDone.done), ['done-parent']);
+  assert.ok(!settledDone.groups.some((g) => g.threads.some((x) => x.id === 'done-parent')));
+
+  // Searching a fork's title finds its parent topic in activity view.
+  const searched = buildActivity(roots, '评论意见', now, null, { forks, members });
+  assert.deepEqual(searched.groups.map((g) => ids(g.threads)), [['old-topic']]);
+
+  // Attention count includes undone forks and waiting team members, excluding done forks and non-waiting team members.
+  assert.equal(sidebarAttentionCount(roots, null, { forks, members }), 3);
+  assert.equal(sidebarAttentionCount(roots, unreadFork.id, { forks, members }), 2);
+});
+
+test('buildMerged bubbles remote host topics when a remote fork completes or a remote team member waits', () => {
+  const now = new Date(2026, 11, 3, 14, 0);
+  const at = (daysAgo: number, hour = 12) => new Date(2026, 11, 3 - daysAgo, hour).toISOString();
+  const remoteRoot = thread('remote-root', { updatedAt: at(6) });
+  const remoteUnreadFork = thread('remote-fork', { forkGroup: remoteRoot.id, forkKind: 'handoff', unread: true, updatedAt: at(0, 13) });
+  const localToday = thread('local-today', { updatedAt: at(0, 12) });
+
+  const merged = buildMerged([
+    { hostId: null, label: '本机', state: 'live', at: at(0, 13), threads: [localToday] },
+    { hostId: 'devbox', label: 'devbox', state: 'live', at: at(0, 13), threads: [remoteRoot, remoteUnreadFork] },
+  ], '', now, null);
+
+  assert.deepEqual(
+    merged.groups.map((g) => [g.key, g.items.map((i) => `${i.hostId ?? 'local'}:${i.thread.id}`)]),
+    [
+      ['priority', ['devbox:remote-root']],
+      ['today', ['local:local-today']],
+    ],
+  );
+});
+
+test('sliceParallelBranches peeks only hot or selected branches in activity mode and orders urgent branches first', () => {
+  const rootId = 'r1';
+  const quietNew = thread('q-new', { forkGroup: rootId, updatedAt: '2026-12-03T12:00:00Z' });
+  const unreadOld = thread('u-old', { forkGroup: rootId, unread: true, updatedAt: '2026-12-01T12:00:00Z' });
+  const waitingOlder = thread('w-older', { forkGroup: rootId, waiting: true, status: 'running', updatedAt: '2026-11-30T12:00:00Z' });
+  const runningMid = thread('run-mid', { forkGroup: rootId, status: 'running', updatedAt: '2026-12-02T12:00:00Z' });
+  const doneFork = thread('d-1', { forkGroup: rootId, doneAt: '2026-12-03T13:00:00Z', updatedAt: '2026-12-03T13:00:00Z' });
+  const forks = [quietNew, unreadOld, waitingOlder, runningMid, doneFork].map((t) => ({ thread: t }));
+
+  // Peek mode shows only waiting -> unread -> running (3 items) and hides the 2 quiet/done branches.
+  const peeked = sliceParallelBranches(forks, [], null, true);
+  assert.deepEqual(peeked.forks.map((f) => f.thread.id), ['w-older', 'u-old', 'run-mid']);
+  assert.equal(peeked.hiddenCount, 2);
+
+  // Full mode shows all branches with urgent first and done last.
+  const full = sliceParallelBranches(forks, [], null, false);
+  assert.deepEqual(full.forks.map((f) => f.thread.id), ['w-older', 'u-old', 'run-mid', 'q-new', 'd-1']);
+  assert.equal(full.hiddenCount, 0);
+
+  // When only quiet branches exist, peek does not hide everything.
+  const quietOnly = sliceParallelBranches([{ thread: quietNew }, { thread: doneFork }], [], null, true);
+  assert.deepEqual(quietOnly.forks.map((f) => f.thread.id), ['q-new', 'd-1']);
+  assert.equal(quietOnly.hiddenCount, 0);
 });

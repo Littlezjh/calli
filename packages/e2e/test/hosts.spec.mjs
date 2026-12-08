@@ -1,11 +1,10 @@
-// Other machines: adding one by what ssh calls it, switching to it, working there, and what the
-// page says when it drops. The machines are directories and ssh is the fake one from the fixtures.
+// Other machines connect out through real relay clients; agents remain test fixtures.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { startDaemon, openUi, api, launchBrowser } from '../harness.mjs';
+import { linkDaemon, startDaemon, openUi, api, launchBrowser, closeSettings, openCollaboration } from '../harness.mjs';
 
 const SOCKET_IN_HOME = '.local/state/calli/daemon.sock';
 
@@ -15,6 +14,7 @@ let node;
 let hub;
 let browser;
 let page;
+let joinToken;
 
 before(async () => {
   root = mkdtempSync(join(tmpdir(), 'calli-e2e-hosts-'));
@@ -23,13 +23,7 @@ before(async () => {
   nodeSocket = join(nodeHome, SOCKET_IN_HOME);
   node = await startDaemon({ CALLI_SOCKET: nodeSocket, CALLI_TERM_SHELL: '/bin/sh' });
 
-  // The hub user's ssh config, and which of its names lead anywhere.
-  const hubHome = join(root, 'hub-home');
-  mkdirSync(join(hubHome, '.ssh'), { recursive: true });
-  writeFileSync(join(hubHome, '.ssh', 'config'), 'Host devbox\n  HostName 192.0.2.10\nHost buildbox\n  HostName 192.0.2.11\nHost *\n  User me\n');
-  const machines = join(root, 'machines.json');
-  writeFileSync(machines, JSON.stringify({ devbox: { home: nodeHome }, buildbox: { fail: 'me@buildbox: Permission denied (publickey).' } }));
-  hub = await startDaemon({ HOME: hubHome, CALLI_SSH_BIN: 'fake-ssh', FAKE_SSH_HOSTS: machines });
+  hub = await startDaemon();
 
   await api(node, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: node.workdir, title: '开发机上的线程' }) });
   await api(hub, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: hub.workdir, title: '本机的线程' }) });
@@ -48,8 +42,10 @@ after(async () => {
 
 async function openMachines(p = page) {
   await p.getByRole('button', { name: '配置' }).click();
-  await p.getByRole('menuitem', { name: '机器' }).click();
-  return p.getByRole('dialog', { name: '机器' });
+  await p.locator('.settings-nav').getByRole('button', { name: '机器' }).click();
+  const region = p.getByRole('region', { name: '机器' });
+  if (await region.getByRole('button', { name: '添加机器', exact: true }).getAttribute('aria-expanded') === 'false') await region.getByRole('button', { name: '添加机器', exact: true }).click();
+  return region;
 }
 
 test('with no other machine, the list has no switcher', async () => {
@@ -58,29 +54,26 @@ test('with no other machine, the list has no switcher', async () => {
   assert.equal(await page.locator('.host-switch').count(), 0);
 });
 
-test('a machine is added by its name in the ssh config; one ssh cannot get into says why', async () => {
+test('a machine gets join settings once and appears online when the node connects', async () => {
   const panel = await openMachines();
-  // What the hub's ssh config names outright; the pattern is not a machine.
-  await panel.getByRole('button', { name: '添加 buildbox' }).waitFor();
-  assert.deepEqual(await panel.locator('.host-candidate .host-target').allInnerTexts(), ['devbox', 'buildbox']);
-
-  await panel.getByRole('button', { name: '添加 buildbox' }).click();
-  const failure = panel.getByRole('alert');
-  await failure.waitFor();
-  assert.match(await failure.innerText(), /没能添加 buildbox：hub 登录不上这台机器/);
-  assert.match(await failure.innerText(), /Permission denied \(publickey\)/, "ssh's own words are there too");
-
-  await panel.getByRole('button', { name: '添加 devbox' }).click();
+  await panel.getByRole('textbox', { name: '机器名称，如 开发机' }).fill('devbox');
+  await panel.getByRole('button', { name: '生成接入配置', exact: true }).click();
+  const settings = panel.locator('.host-join-lines');
+  await settings.waitFor();
+  joinToken = (await settings.innerText()).match(/CALLI_HUB_TOKEN=(.+)/)[1];
   const row = panel.locator('.host-row', { hasText: 'devbox' });
-  await row.getByText('在线').waitFor({ timeout: 15_000 });
-  assert.equal(await failure.count(), 0, 'the earlier failure is cleared');
-  assert.deepEqual(await panel.locator('.host-candidate .host-target').allInnerTexts(), ['buildbox'], 'no longer offered');
-  await panel.getByRole('button', { name: '关闭' }).click();
+  await row.getByText('离线', { exact: true }).waitFor();
+  assert.match(await row.innerText(), /还没连上来/);
+  await node.connectRelay(hub, joinToken);
+  await row.getByText('在线', { exact: true }).waitFor({ timeout: 15_000 });
+  await panel.getByRole('button', { name: '完成', exact: true }).click();
+  assert.equal(await settings.count(), 0);
+  await closeSettings(page);
 
   // Now there is a choice to make, so the list says which machine it is of.
   const tabs = page.getByRole('tablist', { name: '机器' }).getByRole('tab');
-  assert.deepEqual(await tabs.allInnerTexts(), ['本机', 'devbox']);
-  assert.equal(await tabs.nth(0).getAttribute('aria-selected'), 'true');
+  assert.deepEqual(await tabs.allInnerTexts(), ['全部', '本机', 'devbox']);
+  assert.equal(await tabs.getByText('本机', { exact: true }).locator('..').getAttribute('aria-selected'), 'true');
 });
 
 test('switching shows that machine, and a thread started there runs there', async () => {
@@ -96,7 +89,9 @@ test('switching shows that machine, and a thread started there runs there', asyn
   await page.keyboard.type('hello from the hub');
   await page.keyboard.press('Enter');
   await page.getByText('hi there hello from the hub').waitFor({ timeout: 15_000 });
-  assert.match(await page.locator('.topbar-sub').innerText(), /· devbox$/);
+  await page.getByRole('button', { name: '线程所在位置', exact: true }).click();
+  await page.locator('.place-row', { hasText: 'devbox' }).waitFor();
+  await page.keyboard.press('Escape');
 
   const there = await (await api(node, '/api/threads')).json();
   assert.ok(there.some((t) => t.preview?.includes('hello from the hub') || t.title.includes('hello from the hub')), 'the thread is on the other machine');
@@ -152,7 +147,8 @@ test('images sent through the hub are stored and displayed on the other machine'
 });
 
 test('a terminal opened through the hub runs in the other machine directory', async () => {
-  await page.getByLabel('打开终端').click();
+  await page.getByLabel('这个线程的更多操作').click();
+  await page.getByRole('menuitem', { name: '打开终端', exact: true }).click();
   await page.locator('.term-panel').waitFor();
   await page.locator('.term-body').click();
   await page.keyboard.type('pwd');
@@ -183,6 +179,7 @@ test('handover creates and persists a draft only on the selected remote machine'
   const beforeLocal=await (await api(hub,'/api/threads')).json();
   const beforeRemote=await (await api(node,'/api/threads')).json();
   await page.getByLabel('这个线程的更多操作').click();
+  await page.getByRole('menuitem', { name: '分叉与交接', exact: true }).click();
   await page.getByRole('menuitem',{name:'交接',exact:true}).click();
   const dialog=page.getByRole('dialog',{name:'交接',exact:true});
   await dialog.locator('.handover-summary').waitFor();
@@ -201,7 +198,7 @@ test('handover creates and persists a draft only on the selected remote machine'
   await page.locator('.sidebar .thread-title',{hasText:'本机的线程'}).waitFor();
   assert.equal(await page.locator('.composer textarea').inputValue(),'');
   await page.getByRole('tab',{name:'devbox'}).click();
-  await page.locator('.sidebar .thread-item',{hasText:'开发机上的线程（接手）'}).click();
+  await page.locator('.sidebar .handover-group .thread-item',{hasText:'开发机上的线程'}).click();
   assert.equal(await page.locator('.composer textarea').inputValue(),summary);
 });
 
@@ -212,7 +209,7 @@ test('a machine that drops says so in place of its threads, and is back after a 
 
   const down = page.locator('.host-down');
   await down.getByText('连不上 devbox').waitFor({ timeout: 30_000 });
-  assert.match(await down.innerText(), /Calli 没有应答/);
+  assert.match(await down.innerText(), /断开了.*自己重连/);
   assert.equal(await page.locator('.composer').count(), 0, 'nothing can be sent to a machine that is not there');
   assert.equal(await page.locator('.sidebar .thread-row').count(), 0, 'and its threads are not made to look gone');
   await page.getByText('这台机器现在连不上').waitFor();
@@ -221,6 +218,7 @@ test('a machine that drops says so in place of its threads, and is back after a 
 
   node = await startDaemon({ CALLI_SOCKET: nodeSocket });
   await api(node, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: node.workdir, title: '回来以后的线程' }) });
+  await node.connectRelay(hub, joinToken);
   await down.getByRole('button', { name: '重试' }).click();
   await page.getByText('回来以后的线程').waitFor({ timeout: 20_000 });
   assert.equal(await page.locator('.host-down').count(), 0);
@@ -232,9 +230,90 @@ test('removing the machine on screen goes back to the hub, and the switcher goes
   await panel.locator('.host-row', { hasText: 'devbox' }).getByRole('button', { name: '移除' }).click();
   const confirm = page.getByRole('dialog', { name: '移除 devbox？' });
   await confirm.getByRole('button', { name: '移除' }).click();
-  await panel.getByRole('button', { name: '添加 devbox' }).waitFor({ timeout: 10_000 });
-  await panel.getByRole('button', { name: '关闭' }).click();
+  await page.waitForFunction(() => !document.querySelector('.host-switch'));
+  await page.getByRole('region', { name: '机器' }).waitFor();
+  if (await panel.getByRole('button', { name: '添加机器', exact: true }).getAttribute('aria-expanded') === 'false') await panel.getByRole('button', { name: '添加机器', exact: true }).click();
+  await panel.getByRole('textbox', { name: '机器名称，如 开发机' }).waitFor();
+  await closeSettings(page);
   await page.getByText('本机的线程').waitFor({ timeout: 10_000 });
   assert.equal(await page.locator('.host-switch').count(), 0);
   assert.deepEqual(await (await api(hub, '/api/hosts')).json(), []);
 });
+
+test('a remote member leaves a result file, and the page downloads it', async () => {
+  // This runs last, after the test above took the machine away; it comes back for this check.
+  await linkDaemon(hub, node);
+  const root = await (await api(hub, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: hub.workdir, title: '远程交接验收' }) })).json();
+  assert.equal((await api(hub, `/api/threads/${root.id}/coordination`, { method: 'POST', body: '{}' })).status, 200);
+  const directive = Buffer.from(JSON.stringify({
+    args: ['spawn', '--agent', 'pi@devbox', '--name', 'far', '--cwd', node.workdir, '--message-file', '-', '--request-id', 'far-file'],
+    text: 'CALLI_RESULT_FILE 请整理报告',
+  })).toString('base64');
+  assert.equal((await api(hub, `/api/threads/${root.id}/turns`, { method: 'POST', body: JSON.stringify({ text: `CALLI_COMMAND:${directive}` }) })).status, 202);
+  let view;
+  for (let n = 0; n < 400; n++) {
+    view = await (await api(hub, `/api/threads/${root.id}/coordination`)).json();
+    if (view.messages?.some(m => m.kind === 'result' && m.resultFile)) break;
+    await new Promise(r => setTimeout(r, 50));
+  }
+  const result = view.messages?.find(m => m.kind === 'result' && m.resultFile);
+  assert.ok(result, 'the result names the file the member left');
+  const exchange = `/tmp/calli-exchange/${root.id}`;
+  try {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, acceptDownloads: true });
+    const page = await context.newPage();
+    try {
+      await openUi(page, hub);
+      await page.locator('.thread-row', { hasText: '远程交接验收' }).click();
+      await openCollaboration(page);
+      await page.getByRole('button', { name: '协作设置', exact: true }).click();
+      await page.getByRole('button', { name: '查看智能体', exact: true }).click();
+      const panel = page.getByRole('region', { name: '智能体面板' });
+      await panel.getByRole('tab', { name: /消息/ }).click();
+      if (!(await panel.locator('.talk-thread').count())) {
+        const replies = panel.locator('.talk-replies');
+        if (await replies.count()) await replies.first().click();
+      }
+      const file = panel.locator('.talk-file');
+      await file.waitFor({ timeout: 10_000 });
+      assert.match(await file.innerText(), /结果文件 · result\.md/);
+      const [download] = await Promise.all([page.waitForEvent('download'), file.click()]);
+      assert.equal(download.suggestedFilename(), 'result.md');
+      assert.match(readFileSync(await download.path(), 'utf8'), /from the fixture/);
+    } finally {
+      await context.close();
+    }
+  } finally {
+    rmSync(exchange, { recursive: true, force: true });
+  }
+});
+
+for (const mobile of [false, true]) for (const colorScheme of ['light', 'dark']) {
+  test(`relay settings remain usable: ${mobile ? 'phone' : 'desktop'} ${colorScheme}`, async () => {
+    const context = await browser.newContext({ viewport: mobile ? { width: 390, height: 844 } : { width: 1440, height: 960 }, isMobile: mobile, hasTouch: mobile, colorScheme });
+    const label = `preview-${mobile ? 'phone' : 'desktop'}-${colorScheme}`;
+    try {
+      const p = await context.newPage();
+      await openUi(p, hub);
+      if (mobile) await p.locator('.menu-btn').click();
+      const panel = await openMachines(p);
+      await panel.getByRole('textbox', { name: '机器名称，如 开发机' }).fill(label);
+      const submit = panel.getByRole('button', { name: '生成接入配置', exact: true });
+      const box = await submit.boundingBox();
+      assert.ok(box && box.x >= 0 && box.x + box.width <= p.viewportSize().width);
+      await submit.click();
+      await panel.locator('.host-join-lines').waitFor();
+      assert.match(await panel.locator('.host-join-lines').innerText(), /CALLI_HUB_URL=.*\nCALLI_HUB_TOKEN=/);
+      await p.evaluate(() => Promise.all(document.getAnimations().map(a => a.finished.catch(() => {}))));
+      if (process.env.CALLI_E2E_SHOTS_DIR) {
+        mkdirSync(process.env.CALLI_E2E_SHOTS_DIR, { recursive: true });
+        await p.screenshot({ path: join(process.env.CALLI_E2E_SHOTS_DIR, `${label}.png`) });
+      }
+      await panel.getByRole('button', { name: '完成', exact: true }).click();
+      assert.equal(await panel.locator('.host-join-lines').count(), 0);
+    } finally {
+      await api(hub, `/api/hosts/${label}`, { method: 'DELETE' });
+      await context.close();
+    }
+  });
+}

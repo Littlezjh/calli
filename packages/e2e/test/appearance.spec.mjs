@@ -37,32 +37,32 @@ const painted = (rgb) => page.waitForFunction((c) => getComputedStyle(document.b
 
 async function openPanel() {
   await page.locator('.sidebar').getByRole('button', { name: '配置', exact: true }).click();
-  await page.getByRole('menuitem', { name: '外观', exact: true }).click();
-  await page.getByRole('dialog', { name: '外观' }).waitFor();
+  await page.locator('.settings-nav').getByRole('button', { name: '外观', exact: true }).click();
+  await page.getByRole('region', { name: '外观' }).waitFor();
 }
 
 test('out of the box the page follows the system, in the default palette', async () => {
   await openUi(page, daemon);
-  assert.deepEqual(await look(), { theme: 'light', palette: 'paper', bg: '#f8f6f1', meta: '#f8f6f1' });
-  await painted('rgb(248, 246, 241)');
+  assert.deepEqual(await look(), { theme: 'light', palette: 'pure', bg: '#ffffff', meta: '#ffffff' });
+  await painted('rgb(255, 255, 255)');
 
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.waitForFunction(() => document.documentElement.getAttribute('data-theme') === 'dark');
-  assert.deepEqual(await look(), { theme: 'dark', palette: 'paper', bg: '#1b1a18', meta: '#1b1a18' });
-  await painted('rgb(27, 26, 24)');
+  assert.deepEqual(await look(), { theme: 'dark', palette: 'pure', bg: '#1b1a1f', meta: '#1b1a1f' });
+  await painted('rgb(27, 26, 31)');
   await page.emulateMedia({ colorScheme: 'light' });
   await page.waitForFunction(() => document.documentElement.getAttribute('data-theme') === 'light');
 });
 
 test('a palette and a mode chosen in the panel show at once', async () => {
   await openPanel();
-  const panel = page.getByRole('dialog', { name: '外观' });
+  const panel = page.getByRole('region', { name: '外观' });
   assert.equal(await panel.getByRole('radio', { name: '跟随系统' }).getAttribute('aria-checked'), 'true');
-  assert.equal(await panel.getByRole('radio', { name: '纸' }).getAttribute('aria-checked'), 'true');
+  assert.equal(await panel.getByRole('radio', { name: '素白' }).getAttribute('aria-checked'), 'true');
 
   await panel.getByRole('radio', { name: 'Nord' }).click();
   assert.equal(await panel.getByRole('radio', { name: 'Nord' }).getAttribute('aria-checked'), 'true');
-  assert.equal(await panel.getByRole('radio', { name: '纸' }).getAttribute('aria-checked'), 'false');
+  assert.equal(await panel.getByRole('radio', { name: '素白' }).getAttribute('aria-checked'), 'false');
   // The page behind the panel is already in the new colours, and so is what a phone paints its status bar with.
   assert.deepEqual(await look(), { theme: 'light', palette: 'nord', bg: '#eceff4', meta: '#eceff4' });
   await painted('rgb(236, 239, 244)');
@@ -71,7 +71,7 @@ test('a palette and a mode chosen in the panel show at once', async () => {
   assert.deepEqual(await look(), { theme: 'dark', palette: 'nord', bg: '#2e3440', meta: '#2e3440' });
   await painted('rgb(46, 52, 64)');
 
-  await page.keyboard.press('Escape');
+  await page.locator('.settings-topbar').getByRole('button', { name: '返回', exact: true }).click();
   await panel.waitFor({ state: 'detached' });
 });
 
@@ -82,12 +82,12 @@ test('the choice outlives a reload, and a fixed mode does not follow the system'
   assert.deepEqual(await look(), { theme: 'dark', palette: 'nord', bg: '#2e3440', meta: '#2e3440' });
 
   await openPanel();
-  const panel = page.getByRole('dialog', { name: '外观' });
+  const panel = page.getByRole('region', { name: '外观' });
   assert.equal(await panel.getByRole('radio', { name: '深色' }).getAttribute('aria-checked'), 'true');
   assert.equal(await panel.getByRole('radio', { name: 'Nord' }).getAttribute('aria-checked'), 'true');
   await panel.getByRole('radio', { name: '跟随系统' }).click();
   assert.equal((await look()).theme, 'light');
-  await panel.getByRole('button', { name: '关闭' }).click();
+  await page.locator('.settings-topbar').getByRole('button', { name: '返回', exact: true }).click();
   await panel.waitFor({ state: 'detached' });
 });
 
@@ -105,7 +105,7 @@ test('a palette this build does not know falls back to the default', async () =>
   await page.evaluate(() => localStorage.setItem('calli.appearance', JSON.stringify({ mode: 'dark', palette: 'from-the-future' })));
   await page.reload();
   await page.locator('.sidebar').getByRole('button', { name: '新线程', exact: true }).waitFor({ timeout: 10_000 });
-  assert.deepEqual(await look(), { theme: 'dark', palette: 'paper', bg: '#1b1a18', meta: '#1b1a18' });
+  assert.deepEqual(await look(), { theme: 'dark', palette: 'pure', bg: '#1b1a1f', meta: '#1b1a1f' });
 });
 
 test('the slash menu opens the panel too', async () => {
@@ -113,6 +113,6 @@ test('the slash menu opens the panel too', async () => {
   await page.keyboard.type('/外观');
   await page.locator('.command-item', { hasText: '外观' }).first().waitFor();
   await page.keyboard.press('Enter');
-  await page.getByRole('dialog', { name: '外观' }).waitFor();
+  await page.getByRole('region', { name: '外观' }).waitFor();
   await page.keyboard.press('Escape');
 });

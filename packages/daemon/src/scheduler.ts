@@ -1,3 +1,4 @@
+import type { PushService } from './push.js';
 import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -30,6 +31,7 @@ interface RunOutcome {
 
 const TICK_MS = 30_000;
 const FOLLOW_UP_BACKOFF_MS = [60_000, 5 * 60_000, 30 * 60_000, 60 * 60_000];
+const AUTO_ARCHIVE_SWEEP_MS = 60 * 60_000;
 /** How long a turn's ending is remembered without its run row, for the race at fire time. */
 const REMEMBERED_TURNS = 128;
 const MAX_PROMPT = 8000;
@@ -40,6 +42,11 @@ const pad = (n: number) => String(n).padStart(2, '0');
 const localDate = (at: Date, tz?: string | null) => {
   const p = zonedParts(at, tz);
   return `${p.year}-${pad(p.month)}-${pad(p.date)}`;
+};
+/** Compact month-day prefix for auto-created thread titles so the date stays visible in narrow sidebars. */
+const shortDate = (at: Date, tz?: string | null) => {
+  const p = zonedParts(at, tz);
+  return `${pad(p.month)}-${pad(p.date)}`;
 };
 /** Local minute identity: two fires in one minute are one fire, whatever the clock does between ticks. */
 const minuteKey = (at: Date, tz?: string | null) => {
@@ -64,6 +71,8 @@ export class Scheduler {
   private stopped = false;
   private readonly quietArchives = new Set<string>();
   private timer: ReturnType<typeof setInterval> | null = null;
+  private lastAutoArchiveAt = 0;
+  private lastAutoArchiveDays: number | null = null;
   private readonly listeners = new Set<ChangeListener>();
   /** Turn endings that arrived before (or without) a run row, keyed by turn id. */
   private readonly outcomes = new Map<string, RunOutcome>();
@@ -72,6 +81,7 @@ export class Scheduler {
     private readonly store: Store,
     private readonly manager: ThreadManager,
     private readonly adapters: Map<string, AgentAdapter>,
+    private readonly push?: PushService,
   ) {}
 
   /** Page-change notifications, for the list stream. */
@@ -144,6 +154,7 @@ export class Scheduler {
 
   private recover(): void {
     this.manager.personal.review.recover();
+    this.manager.personal.proactive.recover();
     const now = new Date();
     for (const run of this.store.runningScheduleRuns()) {
       this.store.updateScheduleRun(run.id, { status: 'error', finishedAt: now.toISOString(), message: 'daemon 重启时被打断' });
@@ -182,8 +193,7 @@ export class Scheduler {
   }
 
   /** One pass of the clock. Awaiting fires is fine: a fire only starts a turn, it never waits for one. */
-  async tick(): Promise<void> {
-    const now = new Date();
+  async tick(now = new Date()): Promise<void> {
     for (const s of this.store.listSchedules()) {
       if (!s.enabled) continue;
       let fields: CronFields;
@@ -200,8 +210,30 @@ export class Scheduler {
     }
     await this.followUps();
     await this.reviews();
+    await this.autoArchive(now);
+    await this.wakeSnoozed(now);
+    this.manager.briefs.tick(now, this.push, (kind, at) => this.manager.personal.proactive.investigateBrief(kind, at));
+    void this.manager.personal.prep.tick(now).catch(error => console.error('meeting prep failed:', error));
+    await this.manager.personal.proactive.tick(now);
     this.sweep();
     this.changed();
+  }
+
+  private async autoArchive(now: Date): Promise<void> {
+    const days = this.manager.generalSettings().autoArchiveDays;
+    if (days === null) { this.lastAutoArchiveDays = null; return; }
+    const due = this.lastAutoArchiveDays !== days || now.getTime() - this.lastAutoArchiveAt >= AUTO_ARCHIVE_SWEEP_MS;
+    if (!due) return;
+    this.lastAutoArchiveDays = days;
+    this.lastAutoArchiveAt = now.getTime();
+    await this.manager.autoArchiveOldThreads(now);
+  }
+
+  /** The threads whose snooze ran out come back: into the list's attention and onto the phone. */
+  private async wakeSnoozed(now: Date): Promise<void> {
+    for (const thread of await this.manager.wakeSnoozedThreads(now)) {
+      this.push?.snoozeWake(thread.id, thread.snoozedUntil ?? '');
+    }
   }
 
   /** Reviews own their schedule in hub settings, while their conversations remain ordinary threads. */
@@ -211,21 +243,32 @@ export class Scheduler {
     if (!expected) return;
     this.reviewing = true;
     let threadId: string | undefined;
+    let created = false;
     try {
       const settings = await this.manager.personal.resolvedSettings();
       const adapter = settings.agent ? this.adapters.get(settings.agent) : undefined;
       if (!adapter || !settings.agent) throw new HttpError(503, 'personal agent unavailable');
-      const thread = await this.manager.createThread({ agent: settings.agent, cwd: settings.directory,
-        title: `盘点 · ${localDate(new Date())}`, permissionMode: adapter.capabilities.defaultPermissionMode,
-        ...(settings.model ? { model: settings.model } : {}) });
-      threadId = thread.id;
-      await this.manager.startTurn(thread.id, { text: review.prompt(), scheduled: true, review: true }, undefined, false, undefined, turnId => {
+      const title = `${shortDate(new Date())} 盘点`;
+      const prevId = review.status().lastThreadId;
+      const prev = prevId ? this.store.getThread(prevId) : null;
+      const humanReplied = prev ? this.store.listEventsOfType(prev.id, 'turn.started').some(ev => !ev.data.scheduled) : false;
+      if (prev && !prev.archivedAt && !humanReplied && prev.status !== 'running' && prev.agent === settings.agent && prev.cwd === settings.directory && prev.model === (settings.model ?? null)) {
+        if (prev.title !== title) await this.manager.updateThread(prev.id, { title });
+        threadId = prev.id;
+      } else {
+        const thread = await this.manager.createThread({ agent: settings.agent, cwd: settings.directory,
+          title, permissionMode: adapter.capabilities.defaultPermissionMode,
+          ...(settings.model ? { model: settings.model } : {}) });
+        threadId = thread.id;
+        created = true;
+      }
+      await this.manager.startTurn(threadId, { text: review.prompt(), scheduled: true, review: true }, undefined, false, undefined, turnId => {
         if (this.stopped) throw new HttpError(409, 'scheduler stopped');
-        review.started(expected, thread.id, turnId);
+        review.started(expected, threadId!, turnId);
       });
       this.reviewFailure = null;
     } catch (error) {
-      if (threadId && this.store.getThread(threadId)?.status !== 'running' && !this.store.listEventsOfType(threadId, 'turn.started').length) await this.manager.deleteThread(threadId).catch(() => undefined);
+      if (created && threadId && this.store.getThread(threadId)?.status !== 'running' && !this.store.listEventsOfType(threadId, 'turn.started').length) await this.manager.deleteThread(threadId).catch(() => undefined);
       if (this.stopped || error instanceof HttpError && error.status === 409) return;
       const attempts = (this.reviewFailure?.attempts ?? 0) + 1;
       this.reviewFailure = { attempts, retryAt: Date.now() + FOLLOW_UP_BACKOFF_MS[Math.min(attempts - 1, FOLLOW_UP_BACKOFF_MS.length - 1)] };
@@ -258,6 +301,7 @@ export class Scheduler {
         if (failure && Date.now() < failure.retryAt) continue;
         let threadId: string | undefined;
         let created = false;
+        let releaseEmpty: (() => Promise<void>) | undefined;
         try {
           const linked = this.store.todoThreadIds(todo.id).map(id => this.store.getThread(id)).find(t => t && this.manager.personal.allowed(t.id));
           if (linked?.status === 'running') continue;
@@ -266,10 +310,14 @@ export class Scheduler {
             const settings = await this.manager.personal.resolvedSettings();
             const agent = settings.agent;
             if (!agent || !this.adapters.has(agent)) throw new HttpError(503, 'personal agent unavailable');
-            const thread = await this.manager.createThread({ agent, cwd: settings.directory, title: todo.text,
-              permissionMode: this.adapters.get(agent)?.capabilities.defaultPermissionMode,
-              ...(settings.model ? { model: settings.model } : {}) });
-            threadId = thread.id; created = true;
+            const acquired = await this.manager.personal.acquireWorkThread({
+              agent, cwd: settings.directory, permissionMode: this.adapters.get(agent)?.capabilities.defaultPermissionMode,
+              model: settings.model,
+            });
+            if (acquired.thread.status === 'running') continue;
+            threadId = acquired.thread.id;
+            created = acquired.created;
+            releaseEmpty = acquired.releaseEmpty;
           }
           const note = this.store.todoNote(todo.id);
           const text = `由 Calli 发起的事项跟进。\n事项：${todo.text}\nID：${todo.id}；状态：${todo.state}；归属：${todo.owner}\n${todo.waitingOn ? `等待：${todo.waitingOn}\n` : ''}接续说明（${note.updatedAt ?? '尚未写入'}）：\n${note.text}\n\n处理完更新说明；没有进展就设下次跟进时间并 calli quiet。事项操作见 calli todo --help。`;
@@ -286,7 +334,8 @@ export class Scheduler {
           this.manager.broadcastTodo();
         } catch (e) {
           // Only discard threads that never began a turn; keep all actual conversation history.
-          if (created && threadId && this.store.getThread(threadId)?.status !== 'running' &&
+          if (releaseEmpty) await releaseEmpty().catch(() => undefined);
+          else if (created && threadId && this.store.getThread(threadId)?.status !== 'running' &&
               this.store.listEventsOfType(threadId, 'turn.started').length === 0) {
             await this.manager.deleteThread(threadId).catch(() => undefined);
           }
@@ -335,7 +384,7 @@ export class Scheduler {
         const thread = await this.manager.createThread({
           agent: s.agent,
           cwd: s.cwd,
-          title: `${s.name} · ${localDate(at, s.timezone)}`,
+          title: `${shortDate(at, s.timezone)} ${s.name}`,
           permissionMode: s.permissionMode,
           schedule: { id: s.id, name: s.name },
         });

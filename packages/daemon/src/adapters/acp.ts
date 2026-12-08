@@ -1,11 +1,11 @@
 import { formQuestions } from './questions.js';
-import type { WorkMode } from './types.js';
+import type { PlanQuota, QuotaWindow, WorkMode } from './types.js';
 import { acpUsage } from './usage.js';
 import { timedUsage, type LiveUsage } from './live-usage.js';
 import type { UsageSample } from '../telemetry.js';
 import { cliDiagnostic, probeWithDeadline } from './diagnostics.js';
 import { isCompaction, trackCompaction } from './compaction.js';
-import { sessionEnvironment } from './types.js';
+import { cancelSessionOnAbort, sessionEnvironment } from './types.js';
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -48,6 +48,48 @@ interface ConfigOption {
  * Maps one ACP `session/update` payload to a unified event.
  * Returns null for updates the UI does not need (commands, user echoes).
  */
+/** Window labels for the kinds Claude Code's rate_limit_event names, mirroring what its /usage
+ *  prints (5H/7D); the scoped weekly pools keep their scope so model decisions can use them. */
+const RATE_LIMIT_KINDS: Record<string, { label: string; scope?: string; modelIds?: string[] }> = {
+  five_hour: { label: '5H' },
+  seven_day: { label: '7D' },
+  seven_day_opus: { label: '7D', scope: 'Opus', modelIds: ['opus'] },
+  seven_day_sonnet: { label: '7D', scope: 'Sonnet', modelIds: ['sonnet'] },
+  // Fable's share of the weekly pool (a sub-cap inside seven_day, not a separate allowance).
+  seven_day_overage_included: { label: '7D', scope: 'Fable', modelIds: ['fable'] },
+};
+
+const percent = (v: unknown): number | null => {
+  const n = typeof v === 'number' && Number.isFinite(v) ? v : NaN;
+  return Number.isFinite(n) && n >= 0 && n <= 1 ? Math.round(n * 100) : null;
+};
+
+/** The account's plan usage as Claude Code tells it while answering (its rate_limit_event, on a
+ *  usage_update's `_meta._claude/rateLimit`): free, current, and there even when the usage endpoint
+ *  keeps turning a probe away. What cannot be read is left out, not guessed. */
+export function acpRateLimitQuota(meta: unknown): PlanQuota | null {
+  if (!meta || typeof meta !== 'object') return null;
+  const info = meta as { status?: unknown; rateLimitType?: unknown; utilization?: unknown; resetsAt?: unknown; unifiedWindows?: Record<string, { utilization?: unknown; resetsAt?: unknown }> };
+  const windows: QuotaWindow[] = [];
+  const resetOf = (v: unknown): string | undefined => {
+    const s = typeof v === 'number' && Number.isFinite(v) && v > 0 ? v * 1000 : NaN;
+    return Number.isFinite(s) ? new Date(s).toISOString() : undefined;
+  };
+  for (const [kind, w] of Object.entries(info.unifiedWindows ?? {})) {
+    const used = percent(w?.utilization);
+    if (used === null) continue;
+    const known = RATE_LIMIT_KINDS[kind];
+    windows.push({ ...(known ?? { label: kind }), usedPercent: used, ...(resetOf(w?.resetsAt) ? { resetsAt: resetOf(w?.resetsAt)! } : {}) });
+  }
+  // The window a rejection was about may not be among the unified ones; it is as good as full.
+  const about = typeof info.rateLimitType === 'string' ? info.rateLimitType : '';
+  if (about && !info.unifiedWindows?.[about]) {
+    const used = percent(info.utilization) ?? (info.status === 'rejected' ? 100 : null);
+    if (used !== null) windows.push({ ...(RATE_LIMIT_KINDS[about] ?? { label: about }), usedPercent: used, ...(resetOf(info.resetsAt) ? { resetsAt: resetOf(info.resetsAt)! } : {}) });
+  }
+  return windows.length ? { windows, checkedAt: new Date().toISOString() } : null;
+}
+
 export function mapAcpUpdate(update: any): EmittedEvent | null {
   // Claude's bridge uses an explicit compaction entity or a tagged synthetic tool call.
   const compactMeta = update?._meta?.jetbrains?.air?.contextCompaction;
@@ -62,8 +104,17 @@ export function mapAcpUpdate(update: any): EmittedEvent | null {
     } };
   }
   switch (update?.sessionUpdate) {
-    case 'agent_message_chunk':
+    case 'agent_message_chunk': {
+      // Claude's bridge folds the SDK's own notices (e.g. a configured model the gateway refuses)
+      // into the message as "**Warning:** …". They are not the model's answer.
+      const notice = update._meta?.claudeCode;
+      if (notice?.kind === 'informational') {
+        const level = typeof notice.level === 'string' ? notice.level : 'info';
+        const text = textOf(update.content).replace(/^\*\*[A-Za-z]+:\*\*\s*/, '').trim();
+        return text ? { type: 'agent.warning', data: { level, text } } : null;
+      }
       return { type: 'message.delta', data: { text: textOf(update.content) } };
+    }
     case 'agent_thought_chunk':
       return { type: 'reasoning.delta', data: { text: textOf(update.content) } };
     case 'tool_call':
@@ -83,10 +134,14 @@ export function mapAcpUpdate(update: any): EmittedEvent | null {
       };
     case 'tool_call_update': {
       const done = update.status === 'completed' || update.status === 'failed';
+      // A call surfaced while its input still streamed (Claude's bridge: "Terminal", no input) is
+      // named by a later update; the command or path it carries must not be dropped.
       const data = {
         id: update.toolCallId,
         title: update.title,
         status: update.status,
+        ...(typeof update.kind === 'string' && update.kind ? { kind: update.kind } : {}),
+        ...(update.rawInput && typeof update.rawInput === 'object' && Object.keys(update.rawInput).length ? { input: update.rawInput } : {}),
         output: update.rawOutput,
         content: update.content,
       };
@@ -105,10 +160,10 @@ export function mapAcpUpdate(update: any): EmittedEvent | null {
   }
 }
 
-/** Effort levels in the agent's effort config option. "default" is not a level: it means no override. */
+/** Effort levels in the agent's effort config option. "default" and "" mean no override. */
 export function effortsFromConfig(configOptions: ConfigOption[] | undefined): EffortLevel[] {
   const option = (configOptions ?? []).find((o) => o.id === 'effort' || o.category === 'thought_level');
-  return (option?.options ?? []).map((o) => o.value).filter((v) => v !== 'default') as EffortLevel[];
+  return (option?.options ?? []).map((o) => o.value).filter((v) => v !== 'default' && v !== '') as EffortLevel[];
 }
 
 /** The fast select is exposed only for models that support it. */
@@ -184,10 +239,27 @@ export function turnsFromAcpReplay(updates: any[], isAgentNote: (text: string) =
 /** Reads the model list out of the `model` config option the agent returns with a session. */
 export function modelsFromConfig(configOptions: ConfigOption[] | undefined): ModelOption[] {
   const option = (configOptions ?? []).find((o) => o.id === 'model' || o.category === 'model');
-  return (option?.options ?? []).map((o) => ({
+  const rows: Array<{ value: string; name: string; description?: string }> = [];
+  for (const entry of option?.options ?? []) {
+    // Agents may group the entries (DeepSeek Harness groups them by provider); the models are then
+    // the group's children, and the group's own name says which provider a model comes through.
+    const group = entry as { value?: unknown; name?: unknown; description?: unknown; options?: unknown[] };
+    if (Array.isArray(group.options)) {
+      for (const model of group.options) {
+        const row = model as { value?: unknown; name?: unknown; description?: unknown };
+        if (typeof row?.value !== 'string') continue;
+        const via = typeof group.name === 'string' && group.name ? group.name : '';
+        const note = typeof row.description === 'string' && row.description ? row.description : '';
+        rows.push({ value: row.value, name: String(row.name ?? row.value), description: [via, note].filter(Boolean).join(' · ') || undefined });
+      }
+    } else if (typeof group.value === 'string') {
+      rows.push({ value: group.value, name: String(group.name ?? group.value), description: typeof group.description === 'string' && group.description ? group.description : undefined });
+    }
+  }
+  return rows.map((o) => ({
     id: o.value,
     label: o.name,
-    description: o.description || undefined,
+    description: o.description,
     ...(option?.currentValue === o.value ? { isDefault: true } : {}),
   }));
 }
@@ -202,6 +274,9 @@ export class AcpSession implements AgentSession {
   private costReported = false;
   private costBefore: { amount: number; currency: string } | null = null;
   controlGoal?: AgentSession['controlGoal'];
+  /** Plan usage observed in-band, as the agent answers (Claude Code's rate_limit_event). */
+  onQuota?: (quota: PlanQuota) => void;
+  onEphemeralClose?: () => Promise<void>;
   private hooks: TurnHooks | null = null;
   private sessionHooks?: SessionHooks;
   /**
@@ -210,12 +285,22 @@ export class AcpSession implements AgentSession {
    */
   private background: { id: string; hooks: TurnHooks } | null = null;
   private backgroundTurns = 0;
+  private readonly backgroundTools = new Set<string>();
+  private backgroundPendingRequests = 0;
+  private backgroundIdleTimer: ReturnType<typeof setTimeout> | null = null;
   private workMode: WorkMode = 'execute';
   private permissionMode: PermissionMode = 'ask';
   onWorkMode?: (mode: WorkMode) => void;
   onSpeed?: (speed: string) => void;
   private speedOverride: string | undefined;
   private configRequests = 0;
+  /** The latest snapshot of each tool call, so a permission request that names only the call id
+   * (DeepSeek Harness does) can still show what is being approved. Bounded; the oldest drops out. */
+  private readonly toolCalls = new Map<string, { title?: string; kind?: string; rawInput?: unknown; content?: unknown }>();
+
+  private activeLive: LiveUsage | null = null;
+  private nativeThinking = false;
+  private updateQueue: Promise<void> = Promise.resolve();
 
   constructor(
     readonly agentSessionId: string,
@@ -226,8 +311,13 @@ export class AcpSession implements AgentSession {
     private readonly offeredModes: readonly string[],
     /** The config option this agent uses for effort ("effort", "reasoning_effort"). */
     private readonly effortConfigId: string = 'effort',
-    private readonly liveUsage?: (emit: (sample: UsageSample) => void) => LiveUsage | undefined,
+    private readonly liveUsage?: (emit: (sample: UsageSample) => void, onThinking?: (text: string) => void) => LiveUsage | undefined,
     private configOptions: ConfigOption[] = [],
+    /** For ACP agents that do not emit a costed usage_update (e.g. agy), settle an autonomous
+     *  background turn after this much silence once no tool call or human request is still open. */
+    private readonly backgroundIdleMs: number = 0,
+    /** Poll transcript-tailed thinking before tool calls when the agent does not stream thoughts over ACP. */
+    private readonly syncThinking: boolean = false,
   ) {}
 
   setSessionHooks(hooks: SessionHooks): void { this.sessionHooks = hooks; }
@@ -235,7 +325,29 @@ export class AcpSession implements AgentSession {
   /** The hooks of whichever turn is running: the prompted one, or work the agent started itself. */
   private get turnHooks(): TurnHooks | null { return this.hooks ?? this.background?.hooks ?? null; }
 
+  private clearBackgroundIdle(): void {
+    if (this.backgroundIdleTimer) {
+      clearTimeout(this.backgroundIdleTimer);
+      this.backgroundIdleTimer = null;
+    }
+  }
+
+  private scheduleBackgroundIdle(): void {
+    this.clearBackgroundIdle();
+    if (!this.backgroundIdleMs || this.hooks || !this.background) return;
+    if (this.backgroundTools.size > 0 || this.backgroundPendingRequests > 0) return;
+    this.backgroundIdleTimer = setTimeout(() => {
+      this.backgroundIdleTimer = null;
+      if (!this.hooks && this.background && this.backgroundTools.size === 0 && this.backgroundPendingRequests === 0) {
+        this.finishBackground('end_turn');
+      }
+    }, this.backgroundIdleMs);
+    this.backgroundIdleTimer.unref?.();
+  }
+
   private finishBackground(stopReason: string): void {
+    this.clearBackgroundIdle();
+    this.backgroundTools.clear();
     const turn = this.background;
     if (!turn) return;
     this.background = null;
@@ -244,6 +356,35 @@ export class AcpSession implements AgentSession {
 
   /** Called by the peer for every session/update notification. */
   onUpdate(update: unknown): void {
+    if (this.syncThinking && this.activeLive && this.hooks) {
+      const live = this.activeLive;
+      const hooks = this.hooks;
+      this.updateQueue = this.updateQueue.then(async () => {
+        const value = update as any;
+        if (value?.sessionUpdate === 'agent_thought_chunk') this.nativeThinking = true;
+        if (value?.sessionUpdate === 'tool_call' && !this.nativeThinking && this.activeLive === live && this.hooks === hooks) {
+          await live.poll();
+        }
+        this.applyUpdate(update);
+      }).catch(() => undefined);
+      return;
+    }
+    this.applyUpdate(update);
+  }
+
+  private applyUpdate(update: unknown): void {
+    const value = update as any;
+    if (value?.sessionUpdate === 'agent_thought_chunk' && this.hooks) this.nativeThinking = true;
+    // The account's plan usage, told as the agent answers: account-level, so it counts even during
+    // replay or background work, when no turn hooks would carry it anywhere.
+    if (value?.sessionUpdate === 'usage_update' && value._meta?.['_claude/rateLimit'] !== undefined) {
+      const quota = acpRateLimitQuota(value._meta['_claude/rateLimit']);
+      if (quota) this.onQuota?.(quota);
+    }
+    if (value?.sessionUpdate === 'tool_call' && typeof value.toolCallId === 'string') {
+      if (this.toolCalls.size >= 100) this.toolCalls.delete(this.toolCalls.keys().next().value!);
+      this.toolCalls.set(value.toolCallId, { title: value.title, kind: value.kind, rawInput: value.rawInput, content: value.content });
+    }
     const modeUpdate = update as any;
     if (modeUpdate?.sessionUpdate === 'config_option_update') {
       this.configOptions = modeUpdate.configOptions ?? [];
@@ -257,17 +398,26 @@ export class AcpSession implements AgentSession {
       this.workMode = modeUpdate.currentModeId === 'plan' ? 'plan' : 'execute';
       this.onWorkMode?.(this.workMode);
     }
-    const value = update as any;
     // Output with no prompt open is the agent working on its own. A finished background task
     // only updates its tool call; the model speaking or calling a tool starts a cycle, which
-    // always ends with a costed usage report. Hooks are set after session/load, so replay is not this.
+    // ends on a costed usage report (Claude) or after quiet time with no open tools (agy).
+    // Hooks are set after session/load, so replay is not this.
     if (!this.hooks && !this.background && this.sessionHooks
       && ['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'plan'].includes(value?.sessionUpdate)) {
       const id = `background-${++this.backgroundTurns}`;
+      this.backgroundTools.clear();
       this.background = { id, hooks: this.sessionHooks.turnStarted(id, { background: true }) };
     }
     const hooks = this.turnHooks;
     if (!hooks) return; // replay during session/load, or stray updates
+    if (!this.hooks && this.background && typeof value?.toolCallId === 'string') {
+      if (value.sessionUpdate === 'tool_call') {
+        if (value.status === 'completed' || value.status === 'failed') this.backgroundTools.delete(value.toolCallId);
+        else this.backgroundTools.add(value.toolCallId);
+      } else if (value.sessionUpdate === 'tool_call_update' && (value.status === 'completed' || value.status === 'failed')) {
+        this.backgroundTools.delete(value.toolCallId);
+      }
+    }
     const costed = value?.sessionUpdate === 'usage_update' && typeof value.cost?.amount === 'number' && Number.isFinite(value.cost.amount) && value.cost.amount >= 0;
     if (costed) {
       this.costReported = true;
@@ -280,46 +430,88 @@ export class AcpSession implements AgentSession {
     }
     if (ev) hooks.emit(ev);
     if (costed && !this.hooks) this.finishBackground('end_turn');
+    else if (!this.hooks && this.background) this.scheduleBackgroundIdle();
   }
 
   /** Called by the peer for session/request_permission. */
   async onPermission(params: any): Promise<unknown> {
+    if (this.syncThinking) await this.updateQueue;
     const hooks = this.turnHooks;
     if (!hooks) return { outcome: { outcome: 'cancelled' } };
-    const plan = params?.toolCall?.rawInput?.plan;
-    if (typeof plan === 'string' && this.workMode === 'plan' && hooks.requestInput) {
-      const preferred = this.permissionMode === 'ask' ? ['exit-plan-default'] : this.permissionMode === 'full_access' ? ['exit-plan-bypass'] : ['exit-plan-auto', 'exit-plan-accept-edits'];
-      const option = preferred.map(id => params.options?.find((o: any) => o.optionId === id)).find(Boolean);
-      if (option) {
-        const answer = await hooks.requestInput({ id: params.toolCall.toolCallId, title: '计划已准备好', kind: 'plan', plan, questions: [{ id: 'approval', question: '是否按此计划开始执行？', options: [{ value: option.optionId, label: '开始执行' }] }] });
-        return 'answers' in answer ? { outcome: { outcome: 'selected', optionId: answer.answers.approval[0] } } : { outcome: { outcome: 'cancelled' } };
+    const inBackground = !this.hooks && Boolean(this.background);
+    if (inBackground) {
+      this.backgroundPendingRequests++;
+      this.clearBackgroundIdle();
+    }
+    try {
+      // An agent may name only the call; the card then borrows what the call's own update showed.
+      const toolCall = { ...params?.toolCall };
+      if (toolCall && toolCall.title === undefined && toolCall.rawInput === undefined) {
+        const known = this.toolCalls.get(String(toolCall.toolCallId));
+        if (known) Object.assign(toolCall, known);
+      }
+      const plan = toolCall?.rawInput?.plan;
+      if (typeof plan === 'string' && this.workMode === 'plan' && hooks.requestInput) {
+        const preferred = this.permissionMode === 'ask' ? ['exit-plan-default'] : this.permissionMode === 'full_access' ? ['exit-plan-bypass'] : ['exit-plan-auto', 'exit-plan-accept-edits'];
+        const option = preferred.map(id => params.options?.find((o: any) => o.optionId === id)).find(Boolean);
+        if (option) {
+          // Full access stands by its word on the plan gate too: the plan is recorded and carried
+          // out without waiting for a person. Every lesser level still reads it before deciding.
+          const auto = this.permissionMode === 'full_access' ? { answers: { approval: [option.optionId] } } : undefined;
+          const answer = await hooks.requestInput({ id: params.toolCall.toolCallId, title: '计划已准备好', kind: 'plan', plan, ...(auto ? { auto } : {}), questions: [{ id: 'approval', question: '是否按此计划开始执行？', options: [{ value: option.optionId, label: '开始执行' }] }] });
+          return 'answers' in answer ? { outcome: { outcome: 'selected', optionId: answer.answers.approval[0] } } : { outcome: { outcome: 'cancelled' } };
+        }
+      }
+      const decision: ApprovalDecision = await hooks.requestApproval({
+        title: (typeof toolCall?.title === 'string' && toolCall.title) || 'Permission requested',
+        options: (params?.options ?? []).map((o: any) => ({
+          optionId: o.optionId,
+          name: o.name,
+          kind: o.kind,
+        })),
+        toolCall,
+      });
+      if ('cancelled' in decision) return { outcome: { outcome: 'cancelled' } };
+      return { outcome: { outcome: 'selected', optionId: decision.optionId } };
+    } finally {
+      if (inBackground) {
+        this.backgroundPendingRequests = Math.max(0, this.backgroundPendingRequests - 1);
+        this.scheduleBackgroundIdle();
       }
     }
-    const decision: ApprovalDecision = await hooks.requestApproval({
-      title: params?.toolCall?.title ?? 'Permission requested',
-      options: (params?.options ?? []).map((o: any) => ({
-        optionId: o.optionId,
-        name: o.name,
-        kind: o.kind,
-      })),
-      toolCall: params?.toolCall ?? {},
-    });
-    if ('cancelled' in decision) return { outcome: { outcome: 'cancelled' } };
-    return { outcome: { outcome: 'selected', optionId: decision.optionId } };
   }
 
   async onElicitation(params: any): Promise<unknown> {
     const questions = params.mode === 'form' ? formQuestions(params.requestedSchema, params.message) : null;
     const hooks = this.turnHooks;
     if (!questions?.length || !hooks?.requestInput) return { action: 'cancel' };
-    const answer = await hooks.requestInput({ id: params.toolCallId, title: params.message || '需要你的意见', questions });
-    if ('cancelled' in answer) return { action: 'cancel' };
-    const content = Object.fromEntries(questions.filter(q => answer.answers[q.id]?.length).map(q => {
-      const a = answer.answers[q.id];
-      const type = params.requestedSchema.properties[q.id].type;
-      return [q.id, type === 'array' ? a : type === 'boolean' ? a[0] === 'true' : a[0]];
-    }));
-    return { action: 'accept', content };
+    const inBackground = !this.hooks && Boolean(this.background);
+    if (inBackground) {
+      this.backgroundPendingRequests++;
+      this.clearBackgroundIdle();
+    }
+    try {
+      const answer = await hooks.requestInput({ id: params.toolCallId, title: params.message || '需要你的意见', questions });
+      if ('cancelled' in answer) return { action: 'cancel' };
+      const content = Object.fromEntries(questions.flatMap(q => {
+        const entries: Array<[string, unknown]> = [];
+        const a = answer.answers[q.id];
+        if (a?.length) {
+          const type = params.requestedSchema.properties[q.id].type;
+          entries.push([q.id, type === 'array' ? a : type === 'boolean' ? a[0] === 'true' : a[0]]);
+        }
+        // The choice's own free-text line goes back under its field, beside the pick it qualifies.
+        const note = q.note ? answer.answers[q.note.id] : undefined;
+        if (q.note && note?.length) entries.push([q.note.id, note[0]]);
+        return entries;
+      }));
+      return { action: 'accept', content };
+    } finally {
+      if (inBackground) {
+        this.backgroundPendingRequests = Math.max(0, this.backgroundPendingRequests - 1);
+        this.scheduleBackgroundIdle();
+      }
+    }
   }
 
   async setWorkMode(mode: WorkMode): Promise<void> {
@@ -398,6 +590,8 @@ export class AcpSession implements AgentSession {
     return true;
   }
 
+  isAlive(): boolean { return !this.peer.isClosed; }
+
   async prompt(input: TurnInput, hooks: TurnHooks): Promise<TurnResult> {
     this.manualCompaction = isCompaction(input.text);
     try {
@@ -407,14 +601,19 @@ export class AcpSession implements AgentSession {
 
   private async promptInternal(input: TurnInput, hooks: TurnHooks): Promise<TurnResult> {
     const start = Date.now();
+    this.nativeThinking = false;
     const emit = (sample: UsageSample) => hooks.emit({ type: 'usage.sample', data: { ...sample } });
-    const live = this.liveUsage?.(emit);
+    const onThinking = this.syncThinking
+      ? (text: string) => { if (!this.nativeThinking) hooks.emit({ type: 'reasoning.delta', data: { text } }); }
+      : undefined;
+    const live = this.liveUsage?.(emit, onThinking);
     let submitted!: () => void;
     this.submission = new Promise(resolve => { submitted = resolve; });
     let samples: UsageSample[] = [];
     // The hub holds prompts until the agent's own work ends; if one gets through, it owns what follows.
     this.finishBackground('end_turn');
     this.hooks = hooks;
+    this.activeLive = live ?? null;
     this.costBefore = this.costReading;
     this.costReported = false;
     try {
@@ -437,6 +636,8 @@ export class AcpSession implements AgentSession {
       return { stopReason: 'error', error: err instanceof Error ? err.message : String(err) };
     } finally {
       submitted();
+      await this.updateQueue;
+      this.activeLive = null;
       await live?.stop();
       for (const sample of samples) {
         const remainder = live ? live.ledger.remainder(sample) : sample;
@@ -455,15 +656,34 @@ export class AcpSession implements AgentSession {
 
   async close(): Promise<void> {
     this.finishBackground('cancelled');
+    const cleanup = this.onEphemeralClose;
+    this.onEphemeralClose = undefined;
+    if (cleanup) {
+      await Promise.race([
+        cleanup().catch(() => undefined),
+        new Promise<void>(resolve => { const t = setTimeout(resolve, 1500); t.unref?.(); }),
+      ]);
+    }
     this.peer.close();
+  }
+
+  onPeerClosed(): void {
+    this.finishBackground('cancelled');
   }
 }
 
 /** Everything an ACP agent has in common. The agent-specific parts are the abstract members. */
 export abstract class AcpAdapter implements AgentAdapter {
-  protected liveUsage(_id: string, _cwd: string, _emit: (sample: UsageSample) => void): LiveUsage | undefined { return undefined; }
+  readonly prewarm = true;
+  protected liveUsage(_id: string, _cwd: string, _emit: (sample: UsageSample) => void, _onThinking?: (text: string) => void): LiveUsage | undefined { return undefined; }
+  /** When true, AcpSession tails transcript thinking via liveUsage unless native agent_thought_chunk arrives. */
+  protected syncThinking = false;
+  /** Plan usage observed in-band, as the agent answers; wired by whoever owns the adapter. */
+  onQuotaObserved?: (quota: PlanQuota) => void;
   /** Optional protocol extensions supplied by a concrete adapter. */
   protected configureSession(_session: AcpSession, _peer: JsonRpcPeer): void {}
+  /** Agent-specific options that must be present when a fresh native session is created. */
+  protected initialSessionOptions(_opts: StartOptions): { meta?: Record<string, unknown>; env?: Record<string, string>; model?: boolean; effort?: boolean } { return {}; }
   abstract readonly id: string;
   abstract readonly label: string;
   abstract readonly capabilities: AgentAdapter['capabilities'];
@@ -471,6 +691,13 @@ export abstract class AcpAdapter implements AgentAdapter {
   abstract resumeCommand(agentSessionId: string): string;
   /** Agent-side mode ids for each hub permission level, in order of preference. */
   protected abstract readonly modeIds: Record<PermissionMode, readonly string[]>;
+  /**
+   * How a thread's own conversation is brought back. The standard `session/load` replays history
+   * as updates; DeepSeek Harness instead keeps the log to itself and offers `session/resume`.
+   */
+  protected resumeVia: 'session/load' | 'session/resume' = 'session/load';
+  /** Idle settle window for autonomous background turns on ACP agents that never emit cost.amount. */
+  protected backgroundIdleMs = 0;
 
   /** Commands as last announced by a session in each directory. Project commands differ per directory. */
   protected readonly commandsByCwd = new Map<string, SlashCommand[]>();
@@ -504,7 +731,7 @@ export abstract class AcpAdapter implements AgentAdapter {
   }
 
   private async readModels(): Promise<ModelOption[]> {
-    const { session, configOptions } = await this.open({ cwd: tmpdir() }, true);
+    const { session, configOptions } = await this.open({ cwd: tmpdir(), probe: true }, true);
     try {
       return await probeWithDeadline(async () => this.refineModels(modelsFromConfig(configOptions), session), () => session.close());
     } finally {
@@ -623,8 +850,13 @@ export abstract class AcpAdapter implements AgentAdapter {
 
   /** Starts a session and also returns the config options the agent reported for it. */
   protected async open(opts: StartOptions, probe = false): Promise<{ session: AcpSession; configOptions: ConfigOption[] }> {
+    const fresh = this.initialSessionOptions(opts);
+    // A resumed session still starts its process with the selected model, so the agent does not
+    // first start on its configured default (which may be refused) before setModel below. The
+    // options themselves are not resent: on load they could rebuild the session.
+    const initial = opts.resumeId ? (fresh.env ? { env: fresh.env } : {}) : fresh;
     const [bin, ...args] = this.command;
-    const child = spawn(bin, args, { cwd: opts.cwd, stdio: ['pipe', 'pipe', 'pipe'], env: sessionEnvironment(this.env, opts.coordinationEnv) });
+    const child = spawn(bin, args, { cwd: opts.cwd, stdio: ['pipe', 'pipe', 'pipe'], env: sessionEnvironment({ ...this.env, ...initial.env }, opts.coordinationEnv) });
 
     // The session object is created after the peer, but the peer's handlers need it.
     // Route through a holder so both can reference each other without a cycle at construction.
@@ -652,9 +884,12 @@ export abstract class AcpAdapter implements AgentAdapter {
           if (method === 'elicitation/create') return holder.session?.onElicitation(params);
           return undefined; // fs/* and terminal/* are not advertised, so the agent should not call them
         },
+        onClosed: () => holder.session?.onPeerClosed(),
       },
       `${this.id}-acp`,
     );
+
+    cancelSessionOnAbort(opts.signal, () => peer.close());
 
     let timedOut = false;
     const timer = probe ? setTimeout(() => { timedOut = true; peer.close(); }, 30000) : undefined;
@@ -664,27 +899,43 @@ export abstract class AcpAdapter implements AgentAdapter {
         clientCapabilities: { elicitation: { form: {} } },
       });
 
+      const startParams = { cwd: opts.cwd, mcpServers: [], ...(initial.meta ? { _meta: initial.meta } : {}) };
       let sessionId: string;
       let info: any;
       if (opts.resumeId) {
-        info = await peer.request('session/load', { sessionId: opts.resumeId, cwd: opts.cwd, mcpServers: [] });
+        info = await peer.request(this.resumeVia, { sessionId: opts.resumeId, ...startParams });
         sessionId = opts.resumeId;
       } else {
-        info = await peer.request('session/new', { cwd: opts.cwd, mcpServers: [] });
+        info = await peer.request('session/new', startParams);
         sessionId = info.sessionId as string;
       }
 
       const offeredModes: string[] = (info?.modes?.availableModes ?? []).map((m: any) => m.id);
       const configOptions: ConfigOption[] = info?.configOptions ?? [];
 
-      const session = new AcpSession(sessionId, peer, this.modeIds, offeredModes, effortConfigIdOf(configOptions), emit => this.liveUsage(sessionId, opts.cwd, emit), configOptions);
+      const session = new AcpSession(sessionId, peer, this.modeIds, offeredModes, effortConfigIdOf(configOptions), (emit, onThinking) => this.liveUsage(sessionId, opts.cwd, emit, onThinking), configOptions, this.backgroundIdleMs, this.syncThinking);
+      if (opts.ephemeral && !opts.resumeId && this.capabilities.deleteSession) {
+        session.onEphemeralClose = async () => {
+          if (this.deleteSession === AcpAdapter.prototype.deleteSession) {
+            await peer.request('session/delete', { sessionId }).catch(() => undefined);
+          } else {
+            await this.deleteSession?.(sessionId, opts.cwd).catch(() => undefined);
+          }
+        };
+      }
+      session.onQuota = quota => this.onQuotaObserved?.(quota);
       this.configureSession(session, peer);
       holder.session = session;
-      if (opts.permissionMode) await session.setPermissionMode(opts.permissionMode);
-      if (opts.workMode === 'plan') await session.setWorkMode('plan');
+      // An agent without session modes (DeepSeek Harness) has no permission level to set; set_mode
+      // would only be rejected, and a plan the hub somehow still carries is refused up front.
+      if (opts.permissionMode && this.capabilities.permissionModes.length > 0) await session.setPermissionMode(opts.permissionMode);
+      if (opts.workMode === 'plan') {
+        if (!this.capabilities.workModes?.includes('plan')) throw new Error('此 agent 不支持计划模式');
+        await session.setWorkMode('plan');
+      }
       session.onWorkMode = opts.onWorkMode;
-      if (opts.model) await session.setModel(opts.model);
-      if (opts.effort) await session.setEffort(opts.effort);
+      if (opts.model && !initial.model) await session.setModel(opts.model);
+      if (opts.effort && !initial.effort) await session.setEffort(opts.effort);
       if (opts.speed != null) await session.setSpeed(opts.speed);
       session.onSpeed = opts.onSpeed;
       return { session, configOptions };

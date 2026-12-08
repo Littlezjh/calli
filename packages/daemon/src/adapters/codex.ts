@@ -7,14 +7,15 @@ import { CodexUsage } from './usage.js';
 import { cliDiagnostic } from './diagnostics.js';
 import { trackCompaction } from './compaction.js';
 import { goalSnapshot, goalSummary, parseGoalCommand, type GoalControl, type GoalCommand, type GoalSnapshot } from './native-goal.js';
-import { sessionEnvironment } from './types.js';
+import { cancelSessionOnAbort, sessionEnvironment } from './types.js';
 import { codexReadTool, codexSearchTool } from './codex-tools.js';
 import { codexComputerTool, computerDynamicTool } from './codex-computer.js';
 import { BrowserComputer } from '../browser-computer.js';
 import { spawn } from 'node:child_process';
 import { CodexMemoryReader } from './codex-memory.js';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import type { EmittedEvent } from '../events.js';
 import { commandExists } from '../util.js';
 import { titlePlan } from './plans.js';
@@ -53,12 +54,14 @@ import type {
  * `turn/completed` when everything is over. Approvals arrive as JSON-RPC requests from the server.
  */
 
-/** One hub permission level, as the pair of knobs Codex itself exposes: sandbox + approval policy. */
-const CODEX_MODES: Record<PermissionMode, { sandbox: string; approvalPolicy: string }> = {
+type ApprovalsReviewer = 'user' | 'auto_review';
+
+/** One hub permission level, as the sandbox, approval policy and native reviewer Codex exposes. */
+const CODEX_MODES: Record<PermissionMode, { sandbox: string; approvalPolicy: string; approvalsReviewer: ApprovalsReviewer }> = {
   // Codex's own three modes: Read Only, Auto, Full Access.
-  ask: { sandbox: 'read-only', approvalPolicy: 'on-request' },
-  auto_edit: { sandbox: 'workspace-write', approvalPolicy: 'on-request' },
-  full_access: { sandbox: 'danger-full-access', approvalPolicy: 'never' },
+  ask: { sandbox: 'read-only', approvalPolicy: 'on-request', approvalsReviewer: 'user' },
+  auto_edit: { sandbox: 'workspace-write', approvalPolicy: 'on-request', approvalsReviewer: 'auto_review' },
+  full_access: { sandbox: 'danger-full-access', approvalPolicy: 'never', approvalsReviewer: 'user' },
 };
 
 /** Metadata shared by the index and a single-thread read; never hydrate turns for a title. */
@@ -514,7 +517,7 @@ class CodexSession implements AgentSession {
   private collaboration: any = undefined;
   private defaultModel = '';
   private defaultEffort: string | null = null;
-  private overrides: { serviceTier?: string | null; model?: string; effort?: EffortLevel; approvalPolicy?: string; sandboxPolicy?: { type: string } } = {};
+  private overrides: { serviceTier?: string | null; model?: string; effort?: EffortLevel; approvalPolicy?: string; approvalsReviewer?: ApprovalsReviewer; sandboxPolicy?: { type: string } } = {};
 
   constructor(
     readonly agentSessionId: string,
@@ -525,6 +528,8 @@ class CodexSession implements AgentSession {
     /** Whose app-server this is; TRAE CLI runs the same protocol under its own name. */
     private readonly name = 'codex',
     private readonly computer?: BrowserComputer,
+    /** Send image bytes when this server's CDN upload references are unusable. */
+    private readonly inlineImages = false,
   ) { this.defaultModel = initialModel ?? ''; this.defaultEffort = initialEffort ?? null; }
 
   /** Called by the peer for every notification. Ignores anything about another thread. */
@@ -782,6 +787,7 @@ class CodexSession implements AgentSession {
     if (this.overrides.serviceTier !== undefined) out.serviceTier = this.overrides.serviceTier;
     if (this.overrides.effort) out.effort = this.overrides.effort;
     if (this.overrides.approvalPolicy) out.approvalPolicy = this.overrides.approvalPolicy;
+    if (this.overrides.approvalsReviewer) out.approvalsReviewer = this.overrides.approvalsReviewer;
     if (this.overrides.sandboxPolicy) out.sandboxPolicy = this.overrides.sandboxPolicy;
     if (this.collaboration) out.collaborationMode = { mode: this.workMode === 'plan' ? 'plan' : 'default', settings: {
       model: this.overrides.model ?? this.defaultModel, reasoning_effort: this.overrides.effort ?? this.defaultEffort, developer_instructions: null,
@@ -804,6 +810,8 @@ class CodexSession implements AgentSession {
     this.workMode = mode;
     this.collaboration = preset ?? null;
   }
+
+  isAlive(): boolean { return !this.peer.isClosed; }
 
   async prompt(input: TurnInput, hooks: TurnHooks): Promise<TurnResult> {
     if (this.turn) throw new Error('a turn is already running');
@@ -889,7 +897,9 @@ class CodexSession implements AgentSession {
         input: [
           ...(input.text ? [{ type: 'text', text: skill ? `$${skill.name}${args ? ` ${args}` : ''}` : input.text }] : []),
           ...(skill ? [{ type: 'skill', name: skill.name, path: skill.path }] : []),
-          ...input.images.filter((img) => typeof img.path === 'string').map((img) => ({ type: 'localImage', path: img.path })),
+          ...(this.inlineImages
+            ? input.images.map((img) => ({ type: 'image', url: `data:${img.mimeType};base64,${img.data}` }))
+            : input.images.filter((img) => typeof img.path === 'string').map((img) => ({ type: 'localImage', path: img.path }))),
         ],
         ...this.turnOverrides(),
       });
@@ -939,8 +949,14 @@ class CodexSession implements AgentSession {
   async setPermissionMode(mode: PermissionMode): Promise<void> {
     const codex = CODEX_MODES[mode];
     this.overrides.approvalPolicy = codex.approvalPolicy;
+    this.overrides.approvalsReviewer = codex.approvalsReviewer;
     this.overrides.sandboxPolicy = SANDBOX_POLICY[codex.sandbox];
-    if (this.turn?.goal) await this.peer.request('thread/settings/update', { threadId: this.agentSessionId, approvalPolicy: codex.approvalPolicy, sandboxPolicy: this.overrides.sandboxPolicy });
+    // Native app-server only permits changing the reviewer on an active turn. The sandbox and
+    // approval policy intentionally remain unchanged until the next turn starts.
+    if (this.turn?.id) await this.peer.request('turn/settings/update', { threadId: this.agentSessionId,
+      turnId: this.turn.id, approvalsReviewer: codex.approvalsReviewer });
+    if (this.turn?.goal) await this.peer.request('thread/settings/update', { threadId: this.agentSessionId, approvalPolicy: codex.approvalPolicy,
+      approvalsReviewer: codex.approvalsReviewer, sandboxPolicy: this.overrides.sandboxPolicy });
   }
 
   async cancel(): Promise<void> {
@@ -1043,6 +1059,12 @@ class CodexSession implements AgentSession {
     await this.computer?.close();
   }
 
+  async setTitle(title: string): Promise<void> {
+    const clean = title.trim();
+    if (!clean) return;
+    await this.peer.request('thread/name/set', { threadId: this.agentSessionId, name: clean }).catch(() => undefined);
+  }
+
   /** The peer is gone: a running turn can only end as an error now. */
   onClosed(): void {
     this.voice?.handleClosed();
@@ -1063,6 +1085,7 @@ export const CODEX_METADATA = {
 
 /** How long a model probe is reused, so several threads opening at once start one process. */
 export class CodexAppServerAdapter implements AgentAdapter {
+  readonly prewarm = true;
   readonly borrowedTools = [codexSearchTool, codexReadTool, codexComputerTool];
   readonly id = 'codex';
   readonly label = CODEX_METADATA.label;
@@ -1103,6 +1126,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
     private readonly env: Record<string, string> = {},
     /** Name in errors; TRAE CLI reuses this adapter with its own binary. */
     private readonly name = 'codex',
+    private readonly inlineImages = false,
   ) {}
 
   /** Device auth prints a code, so it also works when the terminal is not on the browser's machine. */
@@ -1179,6 +1203,10 @@ export class CodexAppServerAdapter implements AgentAdapter {
   /** "You've hit your usage limit. … try again at …" */
   planExhausted(message: string): boolean {
     return /hit your (?:\w+ )?limit|usage limit/i.test(message);
+  }
+
+  sessionInUse(message: string): boolean {
+    return /\bthread [a-z0-9_-]+ already has an active writer\b/i.test(message);
   }
 
   async sessionLocation(agentSessionId: string | null, cwd: string) {
@@ -1319,6 +1347,26 @@ export class CodexAppServerAdapter implements AgentAdapter {
     });
   }
 
+  /**
+   * Another account's rollout, forked into this account through the app-server's fork-by-path. The
+   * cleaned rollout is staged under this account's own `sessions/` first — the fork's lineage names
+   * it as its source, so it stays; without it the fork cannot be resumed. Encrypted reasoning only
+   * the account that wrote it can read is left out of the copy; a conversation compacted natively
+   * cannot go over at all, its summary being sealed the same way.
+   */
+  async importSession(sourcePath: string): Promise<string> {
+    const dir = join(configDirectory(this.env, 'CODEX_HOME', ['.codex'], process.cwd()), 'sessions', 'imported');
+    const path = join(dir, basename(sourcePath));
+    await mkdir(dir, { recursive: true });
+    await writeFile(path, portableRollout(await readFile(sourcePath, 'utf8')), { mode: 0o600 });
+    return await this.withServer(async (peer) => {
+      const res = await peer.request('thread/fork', { threadId: '', path, ephemeral: false, excludeTurns: true });
+      const id = res?.thread?.id;
+      if (!id) throw new Error(`${this.name} did not return a thread id for the copy`);
+      return String(id);
+    });
+  }
+
   /** A copy that stops before one turn, excluding it and everything after it. */
   async forkBeforeSession(agentSessionId: string, _cwd: string, forkBeforeRef: string): Promise<string> {
     return this.withServer(async (peer) => {
@@ -1350,6 +1398,8 @@ export class CodexAppServerAdapter implements AgentAdapter {
       this.name,
     );
 
+    cancelSessionOnAbort(opts.signal, () => peer.close());
+
     try {
       await peer.request('initialize', { clientInfo: { name: 'calli', title: 'Calli', version: '0.1.0' }, capabilities: { experimentalApi: true } });
       peer.notify('initialized', {});
@@ -1367,7 +1417,7 @@ export class CodexAppServerAdapter implements AgentAdapter {
           cwd: opts.cwd,
           excludeTurns: true,
           ...toolConfig,
-          ...(mode ? { sandbox: mode.sandbox, approvalPolicy: mode.approvalPolicy } : {}),
+          ...(mode ? { sandbox: mode.sandbox, approvalPolicy: mode.approvalPolicy, approvalsReviewer: mode.approvalsReviewer } : {}),
         });
         nativeModel = res?.model;
         nativeEffort = res?.reasoningEffort;
@@ -1376,7 +1426,8 @@ export class CodexAppServerAdapter implements AgentAdapter {
         const res = await peer.request('thread/start', {
           cwd: opts.cwd,
           ...toolConfig,
-          ...(mode ? { sandbox: mode.sandbox, approvalPolicy: mode.approvalPolicy } : {}),
+          ...(opts.ephemeral ? { ephemeral: true } : {}),
+          ...(mode ? { sandbox: mode.sandbox, approvalPolicy: mode.approvalPolicy, approvalsReviewer: mode.approvalsReviewer } : {}),
           ...(opts.model ? { model: opts.model } : {}),
         });
         nativeModel = res?.model;
@@ -1385,12 +1436,13 @@ export class CodexAppServerAdapter implements AgentAdapter {
         if (!threadId) throw new Error('Codex did not return a thread id');
       }
 
-      const session = new CodexSession(threadId, peer, opts.cwd, nativeModel, nativeEffort, this.name, computer);
+      const session = new CodexSession(threadId, peer, opts.cwd, nativeModel, nativeEffort, this.name, computer, this.inlineImages);
       holder.session = session;
       session.onGoal = opts.onGoal;
       // An ordinary prompt can also continue a persisted native goal. Older servers omit it.
       // The show also feeds the goal card through onGoal.
       if (opts.resumeId) await session.controlGoal('show').catch(() => undefined);
+      else if (!opts.ephemeral && opts.title) await session.setTitle(opts.title);
       // Effort has no place on thread/start; model and mode still ride with the next turn so a
       // resumed thread switches over even where thread/resume kept its old settings.
       if (opts.model) await session.setModel(opts.model);
@@ -1404,6 +1456,17 @@ export class CodexAppServerAdapter implements AgentAdapter {
       await computer?.close();
       throw err;
     }
+  }
+
+  /** Through a short-lived app-server, which names a thread whether or not it is loaded. */
+  async renameSessions(entries: Array<{ agentSessionId: string; cwd: string; title: string }>): Promise<void> {
+    const named = entries.map(e => ({ ...e, title: e.title.trim() })).filter(e => e.title);
+    if (!named.length) return;
+    await this.withServer(async peer => {
+      for (const { agentSessionId, title } of named) {
+        await peer.request('thread/name/set', { threadId: agentSessionId, name: title }).catch(() => undefined);
+      }
+    }, undefined, 60_000);
   }
 
   /**
@@ -1433,4 +1496,26 @@ export class CodexAppServerAdapter implements AgentAdapter {
       peer.close();
     }
   }
+}
+
+/**
+ * A rollout another account can go on with: reasoning items whose content is sealed for the account
+ * that wrote them are dropped. Throws for a native compaction, whose sealed summary stands in for
+ * the earlier conversation and could not be dropped without losing it.
+ */
+export function portableRollout(text: string): string {
+  const out: string[] = [];
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    let record: any;
+    try { record = JSON.parse(line); } catch { out.push(line); continue; }
+    const payload = record?.payload;
+    if (record?.type === 'compacted' && line.includes('"encrypted_content"')
+      || record?.type === 'response_item' && payload?.type !== 'reasoning' && payload?.encrypted_content) {
+      throw new Error('this conversation was compacted natively; only its own account can read the summary');
+    }
+    if (record?.type === 'response_item' && payload?.type === 'reasoning' && payload.encrypted_content) continue;
+    out.push(line);
+  }
+  return out.join('\n') + '\n';
 }

@@ -6,6 +6,18 @@ import { loadToken, saveToken } from './api';
 import { loadHost, saveHost } from './hosts';
 import { localeTag } from './i18n';
 import './styles.css';
+import './liquid-glass.css';
+import './desktop-chrome.css';
+import './content-width.css';
+import 'katex/dist/katex.min.css';
+import './markdown-html.css';
+import './components/sent-images.css';
+import './components/image-quote.css';
+import './components/supervision-feed.css';
+import './components/work-crab.css';
+import './components/links.css';
+import './components/image-strip.css';
+import './components/html-preview.css';
 
 // The language was settled when the i18n module loaded; the page says so for fonts, screen readers and spell check.
 document.documentElement.lang = localeTag();

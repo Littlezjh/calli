@@ -20,6 +20,10 @@ export const AgentMark = ({ path, size = 16 }: { path: string; size?: number }) 
   </svg>
 );
 
+export const IconLock = (p: { size?: number }) => (
+  <Svg {...p}><rect x="5" y="10" width="14" height="11" rx="3" /><path d="M8 10V7a4 4 0 0 1 8 0v3" /></Svg>
+);
+
 export const IconMenu = (p: { size?: number }) => (
   <Svg {...p}>
     <path d="M4 7h16M4 12h16M4 17h10" />
@@ -34,6 +38,13 @@ export const IconPlus = (p: { size?: number }) => (
 export const IconCompact = (p: { size?: number }) => (
   <Svg {...p}>
     <path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m8 0h3a2 2 0 0 0 2-2v-3M8 9h8M8 15h5" />
+  </Svg>
+);
+
+export const IconDrawer = (p: { size?: number }) => (
+  <Svg {...p}>
+    <rect x="3" y="4" width="18" height="16" rx="3" />
+    <path d="M9 4v16" />
   </Svg>
 );
 
@@ -123,11 +134,62 @@ export const IconKeyboard = (p: { size?: number }) => (
     <path d="M6.5 10h.01M10 10h.01M13.5 10h.01M17 10h.01M8 14h8" />
   </Svg>
 );
+// The remote desktop's controls on a touch screen, drawn after Codex's: rounder and bolder than
+// the rest, since they float over a picture.
+/** A laptop: the machine whose desktop is shown. */
+export const IconLaptop = (p: { size?: number }) => (
+  <Svg {...p}>
+    <rect x="4.5" y="4.5" width="15" height="11" rx="2" />
+    <rect x="2.5" y="15.5" width="19" height="4" rx="1.6" />
+  </Svg>
+);
+/** A keyboard: two rows of keys over a space bar. */
+export const IconKeys = (p: { size?: number }) => (
+  <Svg {...p}>
+    <rect x="2.5" y="5" width="19" height="14" rx="3.5" />
+    <path d="M7 9.2h.01M10.3 9.2h.01M13.7 9.2h.01M17 9.2h.01M8.6 12.3h.01M12 12.3h.01M15.4 12.3h.01" strokeWidth={2.4} />
+    <path d="M8 15.6h8" />
+  </Svg>
+);
+/** Copy: two squares, the front one tilted over the one behind. */
+export const IconCopyStack = (p: { size?: number }) => (
+  <Svg {...p}>
+    <path d="M17.6 8.3l.3.04a2.8 2.8 0 0 1 2.4 3.1l-.8 6.4a2.8 2.8 0 0 1-3.1 2.4l-6.3-.8a2.8 2.8 0 0 1-2.4-2.5" />
+    <rect x="3.7" y="3.7" width="12.6" height="12.6" rx="3" transform="rotate(-5 10 10)" />
+  </Svg>
+);
+/** Paste: a clipboard with a short list on it. */
+export const IconPasteList = (p: { size?: number }) => (
+  <Svg {...p}>
+    <rect x="5" y="4.5" width="14" height="17" rx="3" />
+    <rect x="9" y="2.5" width="6" height="3.5" rx="1.2" />
+    <path d="M9 11h.01M9 15.5h.01" strokeWidth={2.6} />
+    <path d="M12 11h3.2M12 15.5h3.2" />
+  </Svg>
+);
+/** Back and forward: tall, thin chevrons. */
+export const IconPrev = (p: { size?: number }) => (
+  <Svg {...p}>
+    <path d="M15 4.5L7.5 12l7.5 7.5" />
+  </Svg>
+);
+export const IconNext = (p: { size?: number }) => (
+  <Svg {...p}>
+    <path d="M9 4.5l7.5 7.5L9 19.5" />
+  </Svg>
+);
 /** A pointer: taking control of the desktop's mouse and keyboard. */
 export const IconPointer = (p: { size?: number }) => (
   <Svg {...p}>
     <path d="M5 3.5l13 6.5-5.5 1.8L10.7 17.5z" />
     <path d="M12.6 11.9l4.6 4.6" />
+  </Svg>
+);
+/** An eye: looking without touching. */
+export const IconEye = (p: { size?: number }) => (
+  <Svg {...p}>
+    <path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z" />
+    <circle cx="12" cy="12" r="2.8" />
   </Svg>
 );
 /** A touchpad: the phone's screen moving the desktop's pointer. */
@@ -146,6 +208,12 @@ export const IconFit = (p: { size?: number }) => (
 export const IconFile = (p: { size?: number }) => (
   <Svg {...p}>
     <path d="M7 3h7l5 5v13H7zM14 3v5h5" />
+  </Svg>
+);
+export const IconImage = (p: { size?: number }) => (
+  <Svg {...p}>
+    <path d="M4 5h16v14H4zM4 16l5-5 4 4 2-2 5 5" />
+    <circle cx="15.5" cy="9" r="1.5" />
   </Svg>
 );
 export const IconRead = (p: { size?: number }) => (
@@ -188,6 +256,20 @@ export const IconFolder = (p: { size?: number }) => (
     <path d="M3 6h6l2 2h10v11H3z" />
   </Svg>
 );
+
+export const IconHome = (p: { size?: number }) => (
+  <Svg {...p}>
+    <path d="M4 11l8-7 8 7v9h-5.5v-6h-5v6H4z" />
+  </Svg>
+);
+
+/** Two folders, for the file browser's choice of where its tree stands. */
+export const IconFolders = (p: { size?: number }) => (
+  <Svg {...p}>
+    <path d="M3 8h6l2 2h10v11H3z" />
+    <path d="M5.5 5.5H12l2 2h5" />
+  </Svg>
+);
 export const IconShield = (p: { size?: number }) => (
   <Svg {...p}>
     <path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6z" />
@@ -209,6 +291,18 @@ export const IconCheck = (p: { size?: number }) => (
     <path d="M5 12.5l4.5 4.5L19 7.5" />
   </Svg>
 );
+export const IconCheckCircle = ({ size = 16, filled = false }: { size?: number; filled?: boolean }) =>
+  filled ? (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <circle cx="12" cy="12" r="9" fill="currentColor" />
+      <path d="M8.7 12.3l2.2 2.2 4.5-4.7" stroke="var(--check-cutout, var(--sidebar))" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  ) : (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.55" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="8.75" />
+      <path d="M8.7 12.3l2.2 2.2 4.5-4.7" />
+    </svg>
+  );
 export const IconPin = (p: { size?: number }) => (
   <Svg {...p}>
     <path d="M9 4h6l-1 6 3 3H7l3-3zM12 13v7" />
@@ -233,6 +327,20 @@ export const IconCompress = (p: { size?: number }) => (
 export const IconExternal = (p: { size?: number }) => (
   <Svg {...p}>
     <path d="M14 5h5v5M19 5l-7 7M17 14v5H5V7h5" />
+  </Svg>
+);
+/** The thread at a glance: what is in it, as a short list. */
+export const IconOverview = (p: { size?: number }) => (
+  <Svg {...p}>
+    <circle cx="6" cy="7" r="2" />
+    <circle cx="6" cy="17" r="2" />
+    <path d="M11 7h9M11 17h9" />
+  </Svg>
+);
+/** Open a page or drawing in the preview, apart from the row that opens the file itself. */
+export const IconPreview = (p: { size?: number }) => (
+  <Svg {...p}>
+    <path d="M14 4h6v6M20 4l-8 8M18 14v5H5V6h5" />
   </Svg>
 );
 export const IconGauge = (p: { size?: number }) => (
@@ -537,6 +645,17 @@ export const IconEffortGauge = ({ level, size = 18 }: { level: number | null; si
   );
 };
 
+/** Current context occupancy, not remaining quota. Unknown is a question mark, never an empty meter. */
+export const ContextRing = ({ percent, size = 20 }: { percent: number | null; size?: number }) => (
+  <svg className="context-ring" width={size} height={size} viewBox="0 0 20 20" aria-hidden="true">
+    <circle className="usage-track" cx="10" cy="10" r="7.5" fill="none" strokeWidth={2} />
+    {percent === null
+      ? <path d="M8.5 8a1.5 1.5 0 0 1 3 0c0 1-1.5 1-1.5 2M10 12.5v.1" fill="none" stroke="currentColor" strokeWidth={1.5} strokeLinecap="round" />
+      : percent > 0 && <circle className="usage-fill" cx="10" cy="10" r="7.5" fill="none" strokeWidth={2}
+        pathLength={100} strokeDasharray={`${Math.min(100, percent)} 100`} transform="rotate(-90 10 10)" />}
+  </svg>
+);
+
 /**
  * How much of a quota window is left, as a ring that empties clockwise from the top.
  * The track and fill take their colours from CSS (`.quota-ring-track`, `.quota-ring-fill`).
@@ -559,5 +678,28 @@ export const IconAgent = (p: { size?: number }) => (
     <rect x="5" y="7" width="14" height="13" rx="3" />
     <path d="M12 3v4M2 12v4m20-4v4M9 16h6" />
     <circle cx="9" cy="12" r=".6" /><circle cx="15" cy="12" r=".6" />
+  </Svg>
+);
+
+/** The thread's trace: a vertical axis with three runs of different length. */
+export const IconTrace = (p: { size?: number }) => (
+  <Svg {...p}>
+    <path d="M4 4v16" />
+    <path d="M8 8h6M11 12h9M9 16h5" />
+  </Svg>
+);
+
+/** Stored tokens: a stack of discs. */
+export const IconDatabase = (p: { size?: number }) => (
+  <Svg {...p}>
+    <ellipse cx="12" cy="6" rx="7" ry="2.6" />
+    <path d="M5 6v12c0 1.4 3.1 2.6 7 2.6s7-1.2 7-2.6V6" />
+    <path d="M5 12c0 1.4 3.1 2.6 7 2.6s7-1.2 7-2.6" />
+  </Svg>
+);
+
+export const IconChevronRight = (p: { size?: number }) => (
+  <Svg {...p}>
+    <path d="M9.5 6l6 6-6 6" />
   </Svg>
 );

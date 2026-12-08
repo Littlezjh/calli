@@ -1,8 +1,9 @@
-import { useState, type ReactNode } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
 import { t } from '../i18n';
 import type { UserInputAnswer, UserQuestion } from '../api';
 import { shortenPaths } from '../paths';
 import type { Item } from '../timeline';
+import { approvalContent } from '../approval';
 import { DiffView, optionLabel, Stats } from './ThreadView';
 import { IconArrowLeft, IconArrowUp, IconCheck, IconChevron, IconEdit } from './icons';
 
@@ -21,7 +22,7 @@ interface Props {
   /** Every spelling of the thread's directory, so paths can be shown relative to it. */
   roots: string[];
   onAnswer: (id: string, answer: UserInputAnswer) => Promise<void> | void;
-  onDecide: (approvalId: string, optionId: string | null) => void;
+  onDecide: (approvalId: string, optionId: string | null) => Promise<void> | void;
   /** Goes ahead with the plan: sends the go-ahead message, in execute mode. Missing while a turn runs. */
   onExecutePlan?: () => Promise<void> | void;
   /** Sends the plan back with what must change, putting the thread in plan mode again. */
@@ -34,7 +35,7 @@ interface Props {
 function OptionRow({ name, description, checked, emphasised, disabled, title, role, ariaChecked, trailing, onClick }: {
   name: string;
   description?: string;
-  /** Given (even false) only where a mark belongs: a choice that can sit beside others. */
+  /** Given (even false) wherever a pick can linger on the card: beside other picks, or while a note may still come. */
   checked?: boolean;
   emphasised?: boolean;
   disabled?: boolean;
@@ -148,20 +149,27 @@ function QuestionSheet({ item, index, total, onAnswer }: {
   const [qi, setQi] = useState(0);
   const [picked, setPicked] = useState<Record<string, string[]>>({});
   const [custom, setCustom] = useState<Record<string, string>>({});
+  const [notes, setNotes] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const q: UserQuestion | undefined = questions[qi];
   const last = qi >= questions.length - 1;
 
-  const values = Object.fromEntries(questions.map((question) => [
-    question.id,
-    custom[question.id]?.trim()
+  const values = Object.fromEntries(questions.flatMap((question) => {
+    const pickedValues = custom[question.id]?.trim()
       ? question.multiple
         ? [...(picked[question.id] ?? []), custom[question.id].trim()]
         : [custom[question.id].trim()]
-      : picked[question.id] ?? [],
-  ]));
-  const ready = questions.every((question) => question.required === false || values[question.id].length);
+      : picked[question.id] ?? [];
+    // A choice's own free-text line is its own answer, beside the pick it qualifies or replaces.
+    return question.note && notes[question.note.id]?.trim()
+      ? [[question.id, pickedValues], [question.note.id, [notes[question.note.id].trim()]]]
+      : [[question.id, pickedValues]];
+  }));
+  // A choice is answered by its pick, or by its own free-text line where nothing was picked.
+  const answered = (record: Record<string, string[]>, question: UserQuestion) =>
+    (record[question.id] ?? []).length > 0 || (question.note ? (record[question.note.id] ?? []).length > 0 : false);
+  const ready = questions.every((question) => question.required === false || answered(values, question));
 
   const submit = async (answer: UserInputAnswer) => {
     if (busy) return;
@@ -202,22 +210,32 @@ function QuestionSheet({ item, index, total, onAnswer }: {
     }));
     if (q.multiple) return;
     setCustom((prev) => ({ ...prev, [q.id]: '' }));
+    // A choice with its own note line waits to be sent: the note may still be coming.
+    if (q.note) return;
     // One choice settles a single-choice question: the next one is asked, or all is sent.
     if (!last) {
       setQi(qi + 1);
       return;
     }
     const withThis = { ...values, [q.id]: [value] };
-    if (questions.every((question) => question.required === false || withThis[question.id].length)) {
+    if (questions.every((question) => question.required === false || answered(withThis, question))) {
       void submit({ answers: withThis });
     }
   };
 
   const typed = custom[q.id] ?? '';
-  const answeredHere = (values[q.id] ?? []).length > 0;
+  const note = q.note;
+  const noteText = note ? notes[note.id] ?? '' : '';
+  const answeredHere = answered(values, q);
   // Writing instead of picking answers this question; on the last one it sends everything.
   const sendTyped = () => {
     if (!typed.trim()) return;
+    if (!last) setQi(qi + 1);
+    else if (ready) void submit({ answers: values });
+  };
+  // The note line sends what its card holds, like the button above it: the next question, or everything.
+  const sendNote = () => {
+    if (!noteText.trim()) return;
     if (!last) setQi(qi + 1);
     else if (ready) void submit({ answers: values });
   };
@@ -236,31 +254,45 @@ function QuestionSheet({ item, index, total, onAnswer }: {
       title={q.question}
     >
       <div className="sheet-options" role={q.multiple ? 'group' : 'radiogroup'} aria-label={q.question}>
-        {q.options.map((o) => (
-          <OptionRow
-            key={o.value}
-            name={o.label}
-            description={o.description}
-            role={q.multiple ? 'checkbox' : 'radio'}
-            ariaChecked={q.multiple ? (picked[q.id] ?? []).includes(o.value) : (picked[q.id] ?? [])[0] === o.value && !typed.trim()}
-            checked={q.multiple ? (picked[q.id] ?? []).includes(o.value) : undefined}
-            onClick={() => pick(o.value)}
-          />
-        ))}
+        {q.options.map((o) => {
+          // A single choice that waits for its note no longer settles on click: the mark must show the pick.
+          const on = q.multiple
+            ? (picked[q.id] ?? []).includes(o.value)
+            : (picked[q.id] ?? [])[0] === o.value && !typed.trim();
+          return (
+            <OptionRow
+              key={o.value}
+              name={o.label}
+              description={o.description}
+              role={q.multiple ? 'checkbox' : 'radio'}
+              ariaChecked={on}
+              checked={on}
+              onClick={() => pick(o.value)}
+            />
+          );
+        })}
       </div>
-      {(q.multiple || !q.options.length) && (
+      {(q.multiple || !q.options.length || q.note) && (
         <div className="sheet-next">
           <button
             type="button"
             className="primary"
-            disabled={busy || (last ? !ready : !answeredHere)}
+            disabled={busy || (last ? !ready : !(q.required === false || answeredHere))}
             onClick={() => (last ? void submit({ answers: values }) : setQi(qi + 1))}
           >
             {last ? t('sheet.submit') : t('sheet.next')}
           </button>
         </div>
       )}
-      {q.freeText ? (
+      {note ? (
+        <SheetInput
+          placeholder={t('sheet.question.note')}
+          value={noteText}
+          onChange={(value) => setNotes((prev) => ({ ...prev, [note.id]: value }))}
+          onSend={sendNote}
+          right={skip}
+        />
+      ) : q.freeText ? (
         <SheetInput
           placeholder={q.options.length ? t('sheet.question.otherAnswer') : t('sheet.question.typeAnswer')}
           value={typed}
@@ -371,60 +403,84 @@ function HubPlanSheet({ onExecutePlan, onRejectPlan, onSkipPlan }: Pick<Props, '
 /** A command or file change the agent wants to run past the user first. */
 function ApprovalSheet({ item, roots, onDecide }: { item: Extract<Item, { kind: 'approval' }>; roots: string[]; onDecide: Props['onDecide'] }) {
   const [showDiff, setShowDiff] = useState(false);
-  const reject = item.options.find((o) => o.kind.startsWith('reject'));
-  let primaryUsed = false;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const submitting = useRef(false);
+  const reject = item.options.find((o) => o.kind === 'reject_once') ?? item.options.find((o) => o.kind.startsWith('reject'));
+  const primary = item.options.find((o) => o.kind === 'allow_once');
+  const content = approvalContent(item.title, item.command, t('sheet.approval.commandTitle'), t('sheet.approval.defaultTitle'));
+  const submit = async (optionId: string | null) => {
+    if (submitting.current) return;
+    submitting.current = true;
+    setBusy(true);
+    setError('');
+    try {
+      await onDecide(item.approvalId, optionId);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      submitting.current = false;
+      setBusy(false);
+    }
+  };
   return (
-    <Sheet ariaLabel={t('sheet.approval.aria')} label={t('sheet.approval.label')} title={shortenPaths(item.title, roots)}>
-      {item.command && <pre className="sheet-command">{item.command}</pre>}
-      {item.diffs.length > 0 && (
-        <div className="sheet-files">
-          {item.diffs.map((diff) => (
-            <div key={diff.path} className="sheet-file" title={diff.path}>
-              <span className="sheet-file-path">{shortenPaths(diff.path, roots)}</span>
-              <Stats added={diff.added} removed={diff.removed} />
-            </div>
-          ))}
-          <button type="button" className="sheet-diff-toggle" aria-expanded={showDiff} onClick={() => setShowDiff((v) => !v)}>
-            {t('sheet.approval.viewChanges')}
-            <IconChevron size={13} open={showDiff} />
-          </button>
-          {showDiff && (
-            <div className="sheet-diff">
-              <DiffView diffs={item.diffs} />
+    <div className="approval-sheet">
+      <Sheet ariaLabel={t('sheet.approval.aria')} label={t('sheet.approval.label')} title={shortenPaths(content.title, roots)}>
+        <div className="sheet-approval-body">
+          {content.detail !== null && (
+            <pre className="sheet-command" tabIndex={0} aria-label={t('sheet.approval.commandDetail')}>{content.detail}</pre>
+          )}
+          {item.diffs.length > 0 && (
+            <div className="sheet-files">
+              {item.diffs.map((diff) => (
+                <div key={diff.path} className="sheet-file" title={diff.path}>
+                  <span className="sheet-file-path">{shortenPaths(diff.path, roots)}</span>
+                  <Stats added={diff.added} removed={diff.removed} />
+                </div>
+              ))}
+              <button type="button" className="sheet-diff-toggle" aria-expanded={showDiff} onClick={() => setShowDiff((v) => !v)}>
+                {t('sheet.approval.viewChanges')}
+                <IconChevron size={13} open={showDiff} />
+              </button>
+              {showDiff && (
+                <div className="sheet-diff">
+                  <DiffView diffs={item.diffs} />
+                </div>
+              )}
             </div>
           )}
+          <div className="sheet-options">
+            {item.options.filter((o) => o !== primary && o !== reject).map((o) => (
+              <OptionRow
+                key={o.optionId}
+                name={optionLabel(o)}
+                // The agent's own wording carries the scope of persistent permission.
+                description={o.kind === 'allow_always' && o.name.startsWith(t('sheet.approval.allowPrefix'))
+                  ? o.name.slice(t('sheet.approval.allowPrefix').length)
+                  : o.kind === 'allow_always' ? o.name : undefined}
+                disabled={busy}
+                onClick={() => void submit(o.optionId)}
+              />
+            ))}
+          </div>
         </div>
-      )}
-      <div className="sheet-options">
-        {item.options.map((o) => {
-          const primary = o.kind === 'allow_once' && !primaryUsed;
-          if (primary) primaryUsed = true;
-          return (
-            <OptionRow
-              key={o.optionId}
-              name={optionLabel(o)}
-              // "Always allow" means a different thing each time (this file, this command): the
-              // option's own wording says which, without repeating what the row is called.
-              description={o.kind === 'allow_always' && o.name.startsWith(t('sheet.approval.allowPrefix'))
-                ? o.name.slice(t('sheet.approval.allowPrefix').length)
-                : o.kind === 'allow_always' ? o.name : undefined}
-              emphasised={primary}
-              onClick={() => onDecide(item.approvalId, o.optionId)}
-            />
-          );
-        })}
-      </div>
-      <div className="sheet-bottom">
-        <span className="sheet-note" />
-        <button
-          type="button"
-          className="ghost sheet-skip"
-          onClick={() => onDecide(item.approvalId, reject ? reject.optionId : null)}
-        >
-          {t('sheet.approval.reject')}
-        </button>
-      </div>
-    </Sheet>
+        <div className="sheet-approval-footer" aria-busy={busy}>
+          <div className="sheet-approval-actions">
+            <span className="sheet-approval-status" role="status">
+              {busy && <><span className="spinner" aria-hidden="true" />{t('sheet.approval.submitting')}</>}
+            </span>
+            <button type="button" className="ghost" disabled={busy} onClick={() => void submit(reject?.optionId ?? null)}>
+              {reject ? optionLabel(reject) : t('sheet.approval.reject')}
+            </button>
+            {primary && (
+              <button type="button" className="primary" disabled={busy} onClick={() => void submit(primary.optionId)}>
+                {optionLabel(primary)}
+              </button>
+            )}
+          </div>
+          {error && <SheetError error={error} />}
+        </div>
+      </Sheet>
+    </div>
   );
 }
 

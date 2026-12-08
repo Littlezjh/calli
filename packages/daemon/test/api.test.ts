@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { get, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -16,9 +16,11 @@ import { PiRpcAdapter } from '../src/adapters/pi.js';
 import type { AgentAdapter } from '../src/adapters/types.js';
 import { AttachmentStore, sniffImageType, sniffSvg } from '../src/attachments.js';
 import { createHttpServer, tokenMatches } from '../src/http.js';
+import { LocalSessions } from '../src/local-sessions.js';
 import { Store } from '../src/store.js';
 import { matchTurns, ThreadManager } from '../src/threads.js';
 import { contentHash } from '../src/writing.js';
+import type { ThreadOutputs } from '../src/outputs.js';
 import { Workdirs } from '../src/workdirs.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -52,6 +54,7 @@ before(async () => {
   dataDir = mkdtempSync(join(tmpdir(), 'calli-test-data-'));
   // The fake ACP agent appends the ids it is asked to delete to this file.
   process.env.FAKE_ACP_DELETE_LOG = join(dataDir, 'acp-deleted.log');
+  process.env.FAKE_ACP_PERMISSION_LOG = join(dataDir, 'acp-permissions.jsonl');
   // Sessions the fake agents claim to have already. Tests fill these in; they start out empty.
   process.env.FAKE_ACP_SESSIONS_FILE = join(dataDir, 'acp-sessions.json');
   process.env.PI_CODING_AGENT_DIR = join(dataDir, 'pi-agent');
@@ -144,6 +147,88 @@ test('agents carry their own mark, and instances of one adapter share it', async
 test('config exposes allowed workdirs', async () => {
   const res = await api('/api/config');
   assert.deepEqual(await res.json(), { workdirs: [workdir], roots: [{ path: workdir, removable: false }], scratch: true });
+});
+
+test('general settings default to a new thread and persist across clients and store reopen', async () => {
+  const path = '/api/general-settings';
+  assert.equal((await api(path, {}, false)).status, 401);
+  assert.equal((await api(path, { method: 'PUT', body: JSON.stringify({ startupPage: 'recent-thread' }) }, false)).status, 401);
+  assert.deepEqual(await (await api(path)).json(), { startupPage: 'new-thread', autoArchiveDays: null });
+  for (const value of [null, {}, { startupPage: 'unknown', autoArchiveDays: null }, { startupPage: true, autoArchiveDays: null }, { startupPage: 'new-thread', autoArchiveDays: 2 }, { startupPage: 'new-thread', autoArchiveDays: '7' }]) {
+    assert.equal((await api(path, { method: 'PUT', body: JSON.stringify(value) })).status, 400);
+  }
+  const saved = await api(path, { method: 'PUT', body: JSON.stringify({ startupPage: 'recent-thread', autoArchiveDays: 7 }) });
+  assert.equal(saved.status, 200);
+  assert.deepEqual(await saved.json(), { startupPage: 'recent-thread', autoArchiveDays: 7 });
+  assert.deepEqual(await (await api(path)).json(), { startupPage: 'recent-thread', autoArchiveDays: 7 });
+  const reopened = new Store(dataDir);
+  try { assert.deepEqual(reopened.hubSetting('general.settings', null), { startupPage: 'recent-thread', autoArchiveDays: 7 }); }
+  finally { reopened.close(); }
+  assert.deepEqual(await (await api(path, { method: 'PUT', body: JSON.stringify({ startupPage: 'new-thread', autoArchiveDays: null }) })).json(), { startupPage: 'new-thread', autoArchiveDays: null });
+});
+
+test('model preferences persist by instance and model; reads never discard unavailable choices', async () => {
+  const path = '/api/draft-model-preferences';
+  const edit = async (value: unknown) => {
+    const response = await api(path, { method: 'PATCH', body: JSON.stringify(value) });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  assert.equal((await api(path, {}, false)).status, 401);
+  assert.equal((await api(path, { method: 'PATCH', body: JSON.stringify({ agent: 'pi', effort: 'high' }) }, false)).status, 401);
+  for (const body of [null, {}, { agent: 'ghost', model: null }, { agent: 'pi' }, { agent: 'pi', effort: 9 }, { agent: 'pi', model: 'missing' }]) {
+    assert.equal((await api(path, { method: 'PATCH', body: JSON.stringify(body) })).status, 400);
+  }
+  let choice = await edit({ agent: 'pi', model: 'fake/think', effort: 'high' });
+  assert.equal(choice.effort, 'high');
+  await edit({ agent: 'pi', model: 'fake/plain' });
+  choice = await edit({ agent: 'pi', model: 'fake/think' });
+  assert.equal(choice.effort, 'high');
+  await edit({ agent: 'pi', effort: null });
+  await edit({ agent: 'pi', model: 'fake/plain' });
+  assert.equal((await edit({ agent: 'pi', model: 'fake/think' })).effort, null);
+  // Different devices editing different instances cannot replace each other's map entries.
+  await Promise.all([edit({ agent: 'pi', effort: 'high' }), edit({ agent: 'claude', model: null })]);
+  const saved = await (await api(path)).json();
+  assert.equal(saved.pi.effort, 'high');
+  assert.ok(saved.claude);
+  const reopened = new Store(dataDir);
+  try { assert.deepEqual(reopened.hubSetting('draft.model.preferences', null), saved); }
+  finally { reopened.close(); }
+  const unavailable = { pi: { model: 'fake/missing', effort: 'high', speed: null } };
+  store.saveHubSetting('draft.model.preferences', unavailable);
+  assert.equal((await (await api(path)).json()).pi.model, 'fake/missing');
+  assert.deepEqual(store.hubSetting('draft.model.preferences', null), unavailable, 'GET is read-only');
+  // Legacy PUT still works, preserving entries it does not mention.
+  await edit({ agent: 'claude', model: null });
+  const put = await api(path, { method: 'PUT', body: JSON.stringify({ pi: { model: 'fake/think', effort: 'high' } }) });
+  assert.equal(put.status, 200);
+  assert.ok((await put.json()).claude);
+});
+
+test('only explicit composer edits update future preferences; old threads keep their settings', async () => {
+  const path = '/api/draft-model-preferences';
+  const created = await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: workdir, model: 'fake/think', effort: 'low' }) });
+  assert.equal(created.status, 201);
+  const thread = await created.json();
+  const before = await (await api(path)).json();
+  await api(`/api/threads/${thread.id}`);
+  await api(`/api/threads/${thread.id}`, { method: 'PATCH', body: JSON.stringify({ effort: 'max' }) });
+  assert.deepEqual(await (await api(path)).json(), before, 'internal edits and reads do not affect defaults');
+  const edit = async (body: object) => {
+    const response = await api(`/api/threads/${thread.id}`, { method: 'PATCH', body: JSON.stringify({ ...body, rememberModelChoice: true }) });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  await edit({ effort: 'low' });
+  assert.equal((await (await api(path)).json()).pi.effort, 'low');
+  await edit({ model: 'fake/plain' });
+  assert.equal((await edit({ model: 'fake/think' })).effort, 'low');
+  await api(path, { method: 'PATCH', body: JSON.stringify({ agent: 'pi', model: 'fake/plain' }) });
+  assert.equal((await (await api(`/api/threads/${thread.id}`)).json()).model, 'fake/think');
+  const failed = await api(`/api/threads/${thread.id}`, { method: 'PATCH', body: JSON.stringify({ model: 'missing', rememberModelChoice: true }) });
+  assert.equal(failed.status, 400);
+  assert.equal((await (await api(path)).json()).pi.model, 'fake/plain');
 });
 
 test('project directory browsing is authenticated, read-only, and independent of file access', async () => {
@@ -426,9 +511,9 @@ test('agents report permission modes and effort levels; pi has no permission mod
 
 test('model and command lists are served per agent; unknown agents are 404', async () => {
   const models = (await (await api('/api/agents/claude/models')).json()) as Array<{ id: string }>;
-  assert.deepEqual(models.map((m) => m.id), ['default', 'big', 'small']);
+  assert.deepEqual(models.map((m) => m.id), ['default', 'big', 'small', 'broken']);
   const commands = (await (await api('/api/agents/claude/commands')).json()) as Array<{ name: string }>;
-  assert.deepEqual(commands.map((c) => c.name), ['compact', 'review', 'goal', 'cost', 'stats']);
+  assert.deepEqual(commands.map((c) => c.name), ['compact', 'review', 'goal', 'cost', 'stats', 'context']);
   assert.equal((await api('/api/agents/nope/models')).status, 404);
 });
 
@@ -490,11 +575,20 @@ test('one global permission choice is shared by compatible agents and future thr
     assert.equal(((await next.json()) as { permissionMode: string }).permissionMode, 'full_access');
 
     // An agent that cannot represent the global value keeps its own safe adapter default.
-    assert.equal((await saveDefault('claude', 'ask')).status, 200);
-    agents = (await (await api('/api/agents')).json()) as typeof agents;
-    assert.equal(agents.find((agent) => agent.id === 'claude')?.capabilities.defaultPermissionMode, 'ask');
-    assert.equal(agents.find((agent) => agent.id === 'agy')?.capabilities.defaultPermissionMode, 'full_access');
-    assert.equal(((await (await api(`/api/threads/${existingThread.id}`)).json()) as { permissionMode: string }).permissionMode, 'auto_edit');
+    // Current agy supports ask too, so narrow its advertised modes just for this assertion.
+    const adapters = (manager as unknown as { adapters: Map<string, AgentAdapter> }).adapters;
+    const agyAdapter = adapters.get('agy')!;
+    const agyModes = agyAdapter.capabilities.permissionModes;
+    agyAdapter.capabilities.permissionModes = ['full_access'];
+    try {
+      assert.equal((await saveDefault('claude', 'ask')).status, 200);
+      agents = (await (await api('/api/agents')).json()) as typeof agents;
+      assert.equal(agents.find((agent) => agent.id === 'claude')?.capabilities.defaultPermissionMode, 'ask');
+      assert.equal(agents.find((agent) => agent.id === 'agy')?.capabilities.defaultPermissionMode, 'full_access');
+      assert.equal(((await (await api(`/api/threads/${existingThread.id}`)).json()) as { permissionMode: string }).permissionMode, 'auto_edit');
+    } finally {
+      agyAdapter.capabilities.permissionModes = agyModes;
+    }
 
     assert.equal(store.hubSetting('permission.default', null), 'ask');
     const reopened = new Store(dataDir);
@@ -554,42 +648,47 @@ test('deleting a thread removes it and its events; a running thread cannot be de
 });
 
 test('effort is checked against the model: a model without effort rejects it, and switching clears it', async () => {
-  const created = await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'claude', cwd: workdir }) });
+  const created = await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: workdir }) });
   const thread = (await created.json()) as { id: string };
   const patch = async (body: unknown) => {
     const res = await api(`/api/threads/${thread.id}`, { method: 'PATCH', body: JSON.stringify(body) });
     return { status: res.status, body: (await res.json()) as { model: string | null; effort: string | null } };
   };
 
-  // "max" exists on the default model but not on "big".
+  // Pi reports effort capabilities in its catalog, without selecting each model.
   assert.equal((await patch({ effort: 'max' })).body.effort, 'max');
-  const toBig = await patch({ model: 'big' });
-  assert.deepEqual([toBig.body.model, toBig.body.effort], ['big', null], 'unsupported effort is dropped with the model change');
+  const toLoose = await patch({ model: 'fake/loose' });
+  assert.deepEqual([toLoose.body.model, toLoose.body.effort], ['fake/loose', null], 'unsupported effort is dropped with the model change');
 
   assert.equal((await patch({ effort: 'max' })).status, 400);
   assert.equal((await patch({ effort: 'high' })).body.effort, 'high');
 
-  // "small" has no effort setting at all.
-  const toSmall = await patch({ model: 'small' });
-  assert.deepEqual([toSmall.body.model, toSmall.body.effort], ['small', null]);
+  const toPlain = await patch({ model: 'fake/plain' });
+  assert.deepEqual([toPlain.body.model, toPlain.body.effort], ['fake/plain', null]);
   assert.equal((await patch({ effort: 'low' })).status, 400);
 
   // Model and effort in one request are checked together.
-  assert.equal((await patch({ model: 'big', effort: 'max' })).status, 400);
+  assert.equal((await patch({ model: 'fake/loose', effort: 'max' })).status, 400);
   assert.equal((await patch({ model: null, effort: 'max' })).body.effort, 'max');
 });
 
-test('creating a thread with an effort the chosen model lacks is rejected; unusable models are not offered', async () => {
-  const bad = await api('/api/threads', {
-    method: 'POST',
-    body: JSON.stringify({ agent: 'claude', cwd: workdir, model: 'small', effort: 'high' }),
-  });
-  assert.equal(bad.status, 400);
-  const broken = await api('/api/threads', {
-    method: 'POST',
-    body: JSON.stringify({ agent: 'claude', cwd: workdir, model: 'broken' }),
-  });
-  assert.equal(broken.status, 400);
+test('Claude validates unknown model capabilities when used; known catalog restrictions reject creation', async () => {
+  for (const choice of [{ model: 'small', effort: 'high' }, { model: 'broken' }]) {
+    const created = await api('/api/threads', {
+      method: 'POST', body: JSON.stringify({ agent: 'claude', cwd: workdir, ...choice }),
+    });
+    assert.equal(created.status, 201, 'creating a thread does not probe model access or unknown capabilities');
+    const thread = (await created.json()) as { id: string };
+    assert.equal((await api(`/api/threads/${thread.id}/turns`, {
+      method: 'POST', body: JSON.stringify({ text: 'hi' }),
+    })).status, 202);
+    const failed = await waitFor(async () => {
+      const events = (await (await api(`/api/threads/${thread.id}/events`)).json()) as StoredEvent[];
+      return events.some(event => event.type === 'turn.error') ? events : null;
+    });
+    assert.equal(failed.some(event => event.type === 'message.delta'), false, 'the rejected configuration must not run a prompt');
+    if (choice.model === 'broken') assert.match(String(failed.find(event => event.type === 'turn.error')?.data.message), /Could not confirm model "broken" with the API/);
+  }
   const piPlain = await api('/api/threads', {
     method: 'POST',
     body: JSON.stringify({ agent: 'pi', cwd: workdir, model: 'fake/plain', effort: 'high' }),
@@ -755,6 +854,29 @@ test('file changes from an edit arrive as diff content on the tool events', asyn
   assert.ok(withDiff, 'expected a tool event carrying diff content');
   assert.equal(withDiff!.data.content[0].type, 'diff');
   assert.match(withDiff!.data.content[0].path, /src\/app\.ts$/);
+});
+
+test('a command named only by a later update keeps its name and input once its result is stored', async () => {
+  const thread = await newThread({ agent: 'claude' });
+  await api(`/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'run a streamed command' }) });
+  const events = (await finishedEvents(thread.id)).filter((e) => e.type.startsWith('tool.') && e.data.id === 's1');
+  assert.equal(events[0].type, 'tool.start');
+  assert.equal(events[0].data.title, 'Terminal', 'the call surfaced before its command was known');
+  // The update that named the command is superseded by the result, but what it said is kept.
+  const last = events.at(-1)!;
+  assert.equal(last.type, 'tool.end');
+  assert.equal(last.data.title, 'npm test -- --grep upload');
+  assert.equal(last.data.kind, 'execute');
+  assert.deepEqual(last.data.input, { command: 'npm test -- --grep upload', description: 'Run the upload tests' });
+  assert.equal(last.data.output, '2 passing');
+  // The page's first screen of the thread reads the same merged record.
+  const page = (await (await api(`/api/threads/${thread.id}/events?tail`)).json()) as { events?: StoredEvent[] } | StoredEvent[];
+  const replayed = (Array.isArray(page) ? page : page.events ?? []).filter((e) => e.type.startsWith('tool.') && e.data.id === 's1');
+  assert.equal(replayed.at(-1)!.data.title, 'npm test -- --grep upload');
+  // Opening the step reads its detail from the history projection, which has the command too.
+  const start = events[0] as StoredEvent & { seq: number; turnId: string };
+  const detail = await (await api(`/api/threads/${thread.id}/history/detail?turn=${encodeURIComponent(start.turnId)}&id=${start.seq}`)).json() as { input?: unknown };
+  assert.deepEqual(detail.input, { command: 'npm test -- --grep upload', description: 'Run the upload tests' });
 });
 
 const patchThread = async (id: string, body: unknown) => {
@@ -1072,6 +1194,55 @@ test('import: a session with no title is named after its first message', async (
   assert.equal(((await res.json()) as { title: string }).title, 'first question');
 });
 
+test('local sessions: listed as external rows, and an import turns one into a normal thread', async () => {
+  // A second server over the same manager, carrying the local-session scanner; the page's list
+  // comes from its cache, not from starting an agent per request.
+  const adapters = new Map<string, AgentAdapter>();
+  adapters.set('claude', new ClaudeAcpAdapter([process.execPath, join(here, 'fixtures', 'fake-acp.mjs')]));
+  const scanner = new LocalSessions({
+    adapters,
+    workdirs: () => [workdir],
+    importedSessions: () => store.agentSessionOwners(),
+    instances: () => [{ id: 'claude', hidden: false, store: 'claude:' }],
+  });
+  await scanner.scan();
+  const srv = createHttpServer({ manager, token: TOKEN, webDir: null, version: 'test', localSessions: scanner });
+  try {
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', () => r()));
+    const root = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+    const call = async (path: string) => fetch(root + path, { headers: auth });
+
+    // hist-b is a thread already (imported above); hist-a became one too. hist-elsewhere is
+    // outside the workdirs. What is left of the fake agent's sessions: the undated hist-c… which
+    // the import just above also took. Everything the scan began with is accounted for.
+    const page = await (await call('/api/local-sessions?limit=100')).json() as { sessions: Array<{ sessionId: string; agent: string }>; nextCursor: string | null };
+    for (const row of page.sessions) {
+      assert.equal(store.findThreadByAgentSession(row.agent, row.sessionId), null, `${row.sessionId} is not a thread`);
+      assert.notEqual(row.sessionId, 'hist-elsewhere', 'outside the allowed directories');
+    }
+
+    // A fresh session shows up, imports through the same endpoint the page uses, and leaves the
+    // external list for the threads list.
+    writeFileSync(process.env.FAKE_ACP_SESSIONS_FILE!, JSON.stringify([
+      { sessionId: 'hist-external', cwd: workdir, title: 'From a terminal', updatedAt: '2026-03-05T09:00:00.000Z' },
+    ]));
+    await scanner.scan();
+    const listed = await (await call('/api/local-sessions')).json() as { sessions: Array<{ sessionId: string }> };
+    assert.deepEqual(listed.sessions.map((s) => s.sessionId), ['hist-external']);
+    const made = await fetch(`${root}/api/threads/import`, {
+      method: 'POST', headers: auth, body: JSON.stringify({ agent: 'claude', sessionId: 'hist-external' }),
+    });
+    assert.equal(made.status, 201);
+    const thread = await made.json() as { id: string };
+    const after = await (await call('/api/local-sessions')).json() as { sessions: Array<{ sessionId: string }> };
+    assert.deepEqual(after.sessions, [], 'no longer external');
+    const threads = await (await call('/api/threads')).json() as Array<{ id: string }>;
+    assert.ok(threads.some((t) => t.id === thread.id), 'listed as the thread it became');
+  } finally {
+    srv.close();
+  }
+});
+
 test('import: pi sessions are found from its files and imported with tool calls and pictures', async () => {
   const dir = join(process.env.PI_CODING_AGENT_DIR!, 'sessions', '--work--');
   mkdirSync(dir, { recursive: true });
@@ -1189,7 +1360,17 @@ test('fork works for pi too, and agents say whether they can import and fork', a
   assert.equal(((await res.json()) as { agentSessionId: string }).agentSessionId, 'pi-session-1-clone');
 
   const agents = (await (await api('/api/agents')).json()) as Array<{ id: string; capabilities: { history: boolean; fork: boolean } }>;
-  assert.deepEqual(agents.map((a) => [a.id, a.capabilities.history, a.capabilities.fork]).sort(), [['agy', false, false], ['claude', true, true], ['pi', true, true]]);
+  assert.deepEqual(agents.map((a) => [a.id, a.capabilities.history, a.capabilities.fork]).sort(), [['agy', false, true], ['claude', true, true], ['pi', true, true]]);
+
+  const agyThread = await newThread({ agent: 'agy' });
+  await api(`/api/threads/${agyThread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'hello' }) });
+  await finishedEvents(agyThread.id);
+  const agyFork = await api(`/api/threads/${agyThread.id}/fork`, { method: 'POST' });
+  assert.equal(agyFork.status, 201);
+  const agyCopy = (await agyFork.json()) as { id: string; agentSessionId: string; forkedFrom: string };
+  assert.equal(agyCopy.forkedFrom, agyThread.id);
+  assert.notEqual(agyCopy.agentSessionId, 'agy-conv-1');
+  assert.match(agyCopy.agentSessionId, /^[0-9a-f-]{36}$/i);
 });
 
 test('fork at a turn: the copy ends where that turn ended, on the hub and on the agent', async () => {
@@ -1241,6 +1422,36 @@ test('fork at a turn: the copy ends where that turn ended, on the hub and on the
 
   assert.equal((await forkAt(thread.id, 'no-such-turn')).status, 404);
 
+  // While a new turn is still running, a finished history boundary is safe to copy; the unfinished
+  // current turn is not.
+  const running = (await (await api(`/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'slow while forking' }) })).json()) as { turnId: string };
+  await waitFor(async () => {
+    const t = (await (await api(`/api/threads/${thread.id}`)).json()) as { status: string };
+    return t.status === 'running' ? t : null;
+  });
+  const pi = (manager as unknown as { adapters: Map<string, AgentAdapter> }).adapters.get('pi')!;
+  const loadHistory = pi.loadHistory!;
+  let historyReads = 0;
+  pi.loadHistory = async (...args) => {
+    const history = await loadHistory.call(pi, ...args);
+    return ++historyReads === 1 ? [] : history.slice(0, 1);
+  };
+  try {
+    const historyFork = await forkAt(thread.id, first.turnId!);
+    assert.equal(historyFork.status, 201);
+    assert.equal(((await historyFork.json()) as Record<string, any>).agentSessionId, 'hist-forkat-fork-e2');
+    assert.equal(historyReads, 2, 'an active writer history snapshot that is one turn behind is retried');
+  } finally {
+    pi.loadHistory = loadHistory;
+  }
+  assert.equal((await api(`/api/threads/${thread.id}/fork`, { method: 'POST' })).status, 409);
+  assert.equal((await forkAt(thread.id, running.turnId)).status, 409);
+  await api(`/api/threads/${thread.id}/cancel`, { method: 'POST' });
+  await waitFor(async () => {
+    const t = (await (await api(`/api/threads/${thread.id}`)).json()) as { status: string };
+    return t.status === 'idle' ? t : null;
+  });
+
   // A turn the user stopped is no place to end a copy, wherever it stands.
   const stopping = await newThread({ agent: 'pi' });
   await ask(stopping.id, 'first');
@@ -1275,6 +1486,24 @@ test('fork at a turn: the copy ends where that turn ended, on the hub and on the
   store.updateThread(claude.id, { agentSessionId: 'hist-interrupted' });
   const afterStop = (await (await forkAt(claude.id, claudeFirst.turnId!)).json()) as Record<string, any>;
   assert.equal(afterStop.agentSessionId, 'hist-interrupted-fork-at-m1b');
+
+  // After a compaction Claude replays only what followed it, but its session file has every turn, so
+  // a copy can still stop at a turn from before it.
+  const sessions = join(process.env.HOME!, '.claude', 'projects', '-work');
+  mkdirSync(sessions, { recursive: true });
+  const line = (entry: Record<string, unknown>) => JSON.stringify(entry);
+  writeFileSync(join(sessions, 'hist-compacted.jsonl'), [
+    line({ type: 'user', uuid: 'a1', parentUuid: null, message: { role: 'user', content: 'first question' } }),
+    line({ type: 'assistant', uuid: 'a2', parentUuid: 'a1', message: { id: 'm1b', role: 'assistant', content: [{ type: 'text', text: 'first answer' }] } }),
+    line({ type: 'system', subtype: 'compact_boundary', uuid: 'b1', parentUuid: null, logicalParentUuid: 'not-in-the-file' }),
+    line({ type: 'user', uuid: 'b2', parentUuid: 'b1', isCompactSummary: true, message: { role: 'user', content: 'This session is being continued from a previous conversation' } }),
+    line({ type: 'user', uuid: 'b3', parentUuid: 'b2', message: { role: 'user', content: 'second question' } }),
+    line({ type: 'assistant', uuid: 'b4', parentUuid: 'b3', message: { id: 'm2', role: 'assistant', content: [{ type: 'text', text: 'second answer' }] } }),
+  ].join('\n') + '\n');
+  store.updateThread(claude.id, { agentSessionId: 'hist-compacted' });
+  const acrossCompaction = (await (await forkAt(claude.id, claudeFirst.turnId!)).json()) as Record<string, any>;
+  assert.equal(acrossCompaction.agentSessionId, 'hist-compacted-fork-at-m1b');
+  assert.deepEqual((await turnsOf(acrossCompaction.id)).map((e) => e.data.text), ['first question']);
 
   const agents = (await (await api('/api/agents')).json()) as Array<{ id: string; capabilities: { forkAt: boolean } }>;
   assert.deepEqual(agents.map((a) => [a.id, a.capabilities.forkAt]).sort(), [['agy', false], ['claude', true], ['pi', true]]);
@@ -1319,6 +1548,17 @@ test('new thread in a worktree: offered for a git directory, made under .worktre
   assert.equal(refused.status, 400);
   assert.match(((await refused.json()) as { error: string }).error, /not in a git repository/);
   assert.equal(existsSync(join(plain, '.worktrees')), false);
+
+  // A fresh thread beside it works in the same directory and shares the worktree, wherever `cwd` points.
+  const besideRes = await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: repo, besideThread: thread.id }) });
+  assert.equal(besideRes.status, 201);
+  const beside = (await besideRes.json()) as Record<string, any>;
+  assert.equal(beside.cwd, thread.cwd);
+  assert.deepEqual(beside.worktree, thread.worktree);
+  assert.equal(beside.agentSessionId ?? null, null, 'a new conversation, not a copy');
+  assert.equal((await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: repo, besideThread: thread.id, worktree: true }) })).status, 400);
+  assert.equal((await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: repo, besideThread: 'missing' }) })).status, 404);
+  assert.equal((await api(`/api/threads/${beside.id}`, { method: 'DELETE' })).status, 204);
 
   // Deleted with its worktree, like a fork's: the carried-over file exists nowhere else, so it takes force.
   assert.equal((await api(`/api/threads/${thread.id}?worktree=1`, { method: 'DELETE' })).status, 409);
@@ -1445,7 +1685,15 @@ test('fork into a worktree: a checkout and a branch of its own, the uncommitted 
   assert.match(((await refused.json()) as { error: string }).error, /not in a git repository/);
   assert.equal((await remove(loose.id, '?worktree=1')).status, 400, 'no worktree to remove');
   const agy = await newThread({ agent: 'agy', cwd: repo });
-  assert.deepEqual(await optionsOf(agy.id), { worktree: { available: false, reason: 'agent' } });
+  assert.deepEqual(await optionsOf(agy.id), { worktree: { available: true, branch: 'main', changes: 0 } });
+  await api(`/api/threads/${agy.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'hi' }) });
+  await finishedEvents(agy.id);
+  const agyTree = await forkInto(agy.id);
+  assert.equal(agyTree.status, 201);
+  const agyTreeCopy = (await agyTree.json()) as { id: string; worktree: { root: string } | null; agentSessionId: string };
+  assert.ok(agyTreeCopy.worktree?.root);
+  assert.notEqual(agyTreeCopy.agentSessionId, 'agy-conv-1');
+  await remove(agyTreeCopy.id, '?worktree=1');
 
   // A failure on the agent's side takes the half-made worktree away again.
   const stuck = await manager.createThread({ agent: 'claude', cwd: repo });
@@ -1456,7 +1704,7 @@ test('fork into a worktree: a checkout and a branch of its own, the uncommitted 
   assert.equal(git(repo, 'branch', '--list', 'calli/*').split('\n').filter(Boolean).length, trees - 1);
 
   const agents = (await (await api('/api/agents')).json()) as Array<{ id: string; capabilities: { forkInto: boolean } }>;
-  assert.deepEqual(agents.map((a) => [a.id, a.capabilities.forkInto]).sort(), [['agy', false], ['claude', true], ['pi', true]]);
+  assert.deepEqual(agents.map((a) => [a.id, a.capabilities.forkInto]).sort(), [['agy', true], ['claude', true], ['pi', true]]);
 });
 
 test('matchTurns pairs the two histories from the start and gives up when they disagree', () => {
@@ -1470,25 +1718,29 @@ test('matchTurns pairs the two histories from the start and gives up when they d
   assert.deepEqual(matchTurns([], ['a'], 3), { hubToAgent: [-1], agentNext: 0 });
 });
 
-test('agy: two permission levels, no approvals, no images; settings are flags of its process', async () => {
+test('agy: ACP approvals, images, compact and per-session settings', async () => {
   const agents = (await (await api('/api/agents')).json()) as Array<{ id: string; label: string; available: boolean; capabilities: any }>;
   const agy = agents.find((a) => a.id === 'agy')!;
   assert.equal(agy.label, 'Antigravity');
   assert.equal(agy.available, true);
-  assert.deepEqual(agy.capabilities.permissionModes, ['auto_edit', 'full_access']);
-  assert.deepEqual([agy.capabilities.approvals, agy.capabilities.images, agy.capabilities.effortLevels.length], [false, true, 0]);
-  const models = (await (await api('/api/agents/agy/models')).json()) as Array<{ id: string; efforts: string[] }>;
-  assert.deepEqual(models.map((m) => m.id), ['fast-low', 'fast-high', 'big-thinking']);
+  assert.deepEqual(agy.capabilities.permissionModes, ['ask', 'auto_edit', 'full_access']);
+  assert.equal(agy.capabilities.compact, true);
+  assert.deepEqual([agy.capabilities.approvals, agy.capabilities.images, agy.capabilities.effortLevels], [true, true, ['low', 'medium', 'high', 'xhigh', 'max']]);
+  const models = (await (await api('/api/agents/agy/models')).json()) as Array<{ id: string; label: string; efforts: string[]; isDefault?: boolean }>;
+  assert.deepEqual(models, [
+    { id: 'fast', label: 'Fast', efforts: ['low', 'high'], isDefault: true },
+    { id: 'big-thinking', label: 'Big (Thinking)', efforts: [] },
+  ]);
 
-  // It cannot ask, so "ask" is not offered, and a new thread starts with full access: at the lower
-  // level every command is refused. The lower level can still be chosen; other agents keep theirs.
+  // ACP adds ask while preserving the existing full-access default.
   assert.equal(agy.capabilities.defaultPermissionMode, 'full_access');
   const ask = await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'agy', cwd: workdir, permissionMode: 'ask' }) });
-  assert.equal(ask.status, 400);
-  assert.equal((await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'agy', cwd: workdir, effort: 'high' }) })).status, 400);
+  assert.equal(ask.status, 201);
+  assert.equal((await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'agy', cwd: workdir, effort: 'max' }) })).status, 400);
+  assert.equal((await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'agy', cwd: workdir, model: 'big-thinking', effort: 'low' }) })).status, 400);
   assert.equal(((await newThread({ agent: 'agy' })) as { permissionMode?: string }).permissionMode, 'full_access');
   assert.equal(((await newThread({ agent: 'claude' })) as { permissionMode?: string }).permissionMode, 'auto_edit');
-  const thread = (await newThread({ agent: 'agy', model: 'fast-low', permissionMode: 'auto_edit' })) as { id: string; permissionMode?: string };
+  const thread = (await newThread({ agent: 'agy', model: 'fast', effort: 'low', permissionMode: 'auto_edit' })) as { id: string; permissionMode?: string };
   assert.equal(thread.permissionMode, 'auto_edit');
 
   const replyOf = (list: Array<{ type: string; turnId: string | null; data: any }>, turnId: string | null) =>
@@ -1506,25 +1758,41 @@ test('agy: two permission levels, no approvals, no images; settings are flags of
 
   const first = await sendAndWait('use a tool');
   assert.equal(first.end.type, 'turn.done');
-  assert.equal(replyOf(first.list, first.turnId), 'echo:use a tool;model:fast-low;mode:accept-edits;conv:agy-conv-1');
+  assert.equal(replyOf(first.list, first.turnId), 'echo:use a tool;model:fast;effort:low;mode:accept-edits;conv:agy-conv-1');
   assert.ok(first.list.some((e) => e.type === 'tool.end' && e.data.output === 'hi\r\n'));
   const view = (await (await api(`/api/threads/${thread.id}`)).json()) as { agentSessionId: string; resumeCommand: string };
   assert.equal(view.agentSessionId, 'agy-conv-1');
-  assert.equal(view.resumeCommand, `cd ${workdir} && agy --conversation agy-conv-1`);
+  assert.equal(view.resumeCommand, `cd ${workdir} && '${process.execPath}' '${join(here, 'fixtures', 'fake-agy.mjs')}' --conversation 'agy-conv-1'`);
 
-  // A command needs a permission it cannot ask for: the turn ends with an explanation.
-  const refused = await sendAndWait('run a command');
-  assert.equal(refused.end.type, 'turn.error');
-  assert.match(refused.end.data.message, /full access/);
-  assert.deepEqual([refused.end.data.code, refused.end.data.refused], ['permission_refused', ['RunCommand']]);
+  // Native approval requests reach the ordinary approval API.
+  await post(`/api/threads/${thread.id}/turns`, { text: 'run a command' });
+  const approval = await waitFor(async () => {
+    const log = await events(thread.id);
+    return log.find(e => e.type === 'approval.request') ?? null;
+  });
+  await post(`/api/approvals/${approval.data.approvalId}`, { optionId: 'allow' });
+  await untilIdle(thread.id);
 
-  // Raising the level and changing the model both carry on in the same conversation.
+  // Raising the level, changing the effort, and switching to a fixed-effort model all carry on in the same conversation.
+  assert.equal((await api(`/api/threads/${thread.id}`, { method: 'PATCH', body: JSON.stringify({ effort: 'high' }) })).status, 200);
+  const higher = await sendAndWait('think harder');
+  assert.equal(higher.end.type, 'turn.done');
+  assert.equal(replyOf(higher.list, higher.turnId), 'echo:think harder;model:fast;effort:high;mode:accept-edits;conv:agy-conv-1');
+
   assert.equal((await api(`/api/threads/${thread.id}`, { method: 'PATCH', body: JSON.stringify({ permissionMode: 'full_access', model: 'big-thinking' }) })).status, 200);
   const allowed = await sendAndWait('run a command');
   assert.equal(allowed.end.type, 'turn.done');
-  assert.equal(replyOf(allowed.list, allowed.turnId), 'echo:run a command;model:big-thinking;mode:always-proceed;conv:agy-conv-1');
+  assert.equal(replyOf(allowed.list, allowed.turnId), 'echo:run a command;model:big-thinking;mode:auto;conv:agy-conv-1');
 
-  // Pictures go in as paths to the stored files; agy opens them itself.
+  // The picker sends null effort alongside a model even when effort is already unset.
+  // It must not discard the ACP session that just accepted the model.
+  const closes = (await events(thread.id)).filter(e => e.type === 'session.lifecycle' && e.data.action === 'close').length;
+  await post(`/api/threads/${thread.id}/turns`, { text: 'before model picker' });
+  await untilIdle(thread.id);
+  assert.equal((await api(`/api/threads/${thread.id}`, { method: 'PATCH', body: JSON.stringify({ model: 'fast', effort: null }) })).status, 200);
+  assert.equal((await events(thread.id)).filter(e => e.type === 'session.lifecycle' && e.data.action === 'close').length, closes);
+
+  // Pictures are native ACP image blocks.
   const image = await sendAndWait('look at this');
   assert.equal(image.end.type, 'turn.done');
   const pictured = await api(`/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'look', images: [{ data: PNG, mimeType: 'image/png' }] }) });
@@ -1534,12 +1802,11 @@ test('agy: two permission levels, no approvals, no images; settings are flags of
     const all = await events(thread.id);
     return all.some((e) => e.turnId === picturedTurn && e.type === 'turn.done') ? all : null;
   });
-  const stored = withPicture.find((e) => e.turnId === picturedTurn && e.type === 'turn.started')!.data.images[0];
   const said = withPicture.filter((e) => e.turnId === picturedTurn && e.type === 'message.delta').map((e) => e.data.text).join('');
-  assert.ok(said.includes(join(dataDir, 'attachments', thread.id, `${stored.id}.png`)), said);
+  assert.ok(said.includes(';image:embedded;'), said);
 
-  // What it cannot do is refused up front.
-  assert.equal((await api(`/api/threads/${thread.id}/fork`, { method: 'POST' })).status, 400);
+  // What it cannot do is refused up front (per-turn fork and native session listing).
+  assert.equal((await api(`/api/threads/${thread.id}/fork`, { method: 'POST', body: JSON.stringify({ turnId: first.turnId }) })).status, 400);
   assert.equal((await api('/api/agents/agy/sessions')).status, 400);
 });
 
@@ -1569,7 +1836,8 @@ const untilIdle = (id: string) =>
     const t = await viewOf(id);
     return t.status !== 'running' && t.queued.length === 0 ? t : null;
   });
-const turnTexts = async (id: string) => (await events(id)).filter((e) => e.type === 'turn.started').map((e) => e.data.text);
+const turnTexts = async (id: string) => (await events(id)).filter((e) => e.type === 'turn.started').map((e) => e.data.displayText ?? e.data.text);
+const rawTurnTexts = async (id: string) => (await events(id)).filter((e) => e.type === 'turn.started').map((e) => e.data.text);
 
 test('unread: a finished turn marks the thread, reading clears it, and a stopped turn does not mark it', async () => {
   const thread = await newThread({ agent: 'claude' });
@@ -1621,6 +1889,51 @@ test('waiting: a thread says when its agent is waiting for approval, in the list
   assert.equal(after.waiting, false);
   assert.equal(after.waitingReason, null);
 });
+
+const permissionOutcomes = () => {
+  const file = process.env.FAKE_ACP_PERMISSION_LOG!;
+  return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as { scenario: string; outcome: { outcome: string } }) : [];
+};
+
+test('approval lifecycle: a permission arriving after cancel cannot reopen a stopped turn', { timeout: 5000 }, async () => {
+  const thread = await newThread({ agent: 'claude', permissionMode: 'ask' });
+  await post(`/api/threads/${thread.id}/turns`, { text: 'approval lifecycle after-cancel' });
+  await waitFor(async () => (await events(thread.id)).find(e => e.type === 'message.delta' && e.data.text === 'waiting-for-cancel'));
+  assert.equal((await post(`/api/threads/${thread.id}/cancel`)).status, 200);
+  const view = await untilIdle(thread.id);
+  assert.deepEqual([view.status, view.waiting, view.waitingReason], ['idle', false, null]);
+  const list = await events(thread.id);
+  assert.equal(list.filter(e => e.type === 'approval.request').length, 0);
+  assert.ok(list.some(e => e.type === 'turn.done' && e.data.stopReason === 'cancelled'));
+  const outcome = await waitFor(async () => permissionOutcomes().find(p => p.scenario === 'after-cancel'));
+  assert.equal(outcome.outcome.outcome, 'cancelled', 'the adapter answers the late native permission, letting cancellation finish');
+});
+
+for (const scenario of ['error', 'end', 'exit'] as const) {
+  test(`approval lifecycle: ${scenario} clears pending decisions and rejects obsolete approval ids`, { timeout: 5000 }, async () => {
+    const thread = await newThread({ agent: 'claude', permissionMode: 'ask' });
+    await post(`/api/threads/${thread.id}/turns`, { text: `approval lifecycle ${scenario}` });
+    const view = await untilIdle(thread.id);
+    assert.deepEqual([view.status, view.waiting, view.waitingReason], [scenario === 'end' ? 'idle' : 'error', false, null]);
+    const list = await events(thread.id);
+    const request = list.find(e => e.type === 'approval.request')!;
+    assert.ok(request, 'the permission is received before the turn ends');
+    const resolved = list.filter(e => e.type === 'approval.resolved' && e.data.approvalId === request.data.approvalId);
+    assert.equal(resolved.length, 1);
+    assert.deepEqual(resolved[0].data.decision, { cancelled: true });
+    assert.equal((await post(`/api/approvals/${request.data.approvalId}`, { optionId: 'allow' })).status, 404);
+    assert.equal((await post(`/api/approvals/${request.data.approvalId}`, { cancel: true })).status, 404);
+    const threads = (await (await api('/api/threads')).json()) as View[];
+    assert.deepEqual([threads.find(t => t.id === thread.id)?.waiting, threads.find(t => t.id === thread.id)?.waitingReason], [false, null]);
+    const history = await (await api(`/api/threads/${thread.id}/history`)).text();
+    assert.ok(history.includes(request.data.approvalId), 'the resolved decision remains in the conversation');
+    assert.equal(history.includes('APPROVAL_LIFECYCLE_SECRET'), false, 'obsolete decision payloads are no longer loaded into history');
+    if (scenario !== 'exit') {
+      const outcome = await waitFor(async () => permissionOutcomes().find(p => p.scenario === scenario));
+      assert.equal(outcome.outcome.outcome, 'cancelled', 'cleanup sends the native cancellation answer');
+    }
+  });
+}
 
 test('the thread-list stream reports approvals, so a waiting thread shows up without polling', async () => {
   const thread = await newThread({ agent: 'claude', permissionMode: 'ask' });
@@ -1714,6 +2027,7 @@ test('queue: a waiting message can be taken back, the queue has a limit, and sto
 });
 
 test('queue: "send now" interrupts the running turn and puts that message first', async () => {
+  // An urgent queued message carries the interrupted ask, without exposing its prompt envelope.
   const thread = await newThread({ agent: 'pi' });
   await post(`/api/threads/${thread.id}/turns`, { text: 'slow start' });
   await waitFor(async () => (await events(thread.id)).find((e) => e.type === 'message.delta'));
@@ -1724,8 +2038,129 @@ test('queue: "send now" interrupts the running turn and puts that message first'
   assert.equal((await post(`/api/threads/${thread.id}/queue/${urgent.id}/now`)).status, 204);
   await untilIdle(thread.id);
   assert.deepEqual(await turnTexts(thread.id), ['slow start', 'urgent', 'later']);
+  const raw = await rawTurnTexts(thread.id);
+  assert.equal(raw[1].includes('Interrupted user request:\nslow start'), true);
+  assert.equal(raw[1].includes('Current user message:\nurgent'), true);
   const ends = (await events(thread.id)).filter((e) => e.type === 'turn.done').map((e) => e.data.stopReason);
   assert.deepEqual(ends, ['cancelled', 'end_turn', 'end_turn']);
+});
+
+test('queue: a manual stop carries the interrupted request into the next follow-up without changing visible text', async () => {
+  // The next request keeps its visible text, and a completed follow-up stops carrying old context.
+  const thread = await newThread({ agent: 'pi' });
+  await post(`/api/threads/${thread.id}/turns`, { text: 'slow original question' });
+  await waitFor(async () => (await events(thread.id)).find((e) => e.type === 'message.delta'));
+  await post(`/api/threads/${thread.id}/cancel`);
+  await untilIdle(thread.id);
+
+  await post(`/api/threads/${thread.id}/turns`, { text: 'what is it for' });
+  await untilIdle(thread.id);
+
+  assert.deepEqual(await turnTexts(thread.id), ['slow original question', 'what is it for']);
+  const raw = await rawTurnTexts(thread.id);
+  assert.equal(raw[1].includes('Interrupted user request:\nslow original question'), true);
+  assert.equal(raw[1].includes('Current user message:\nwhat is it for'), true);
+  assert.equal((await events(thread.id)).find((e) => e.type === 'turn.started' && e.data.displayText === 'what is it for')?.data.interruptedFollowup, true);
+
+  await post(`/api/threads/${thread.id}/turns`, { text: 'another topic' });
+  await untilIdle(thread.id);
+  const next = store.listEventsOfType(thread.id, 'turn.started').at(-1)!;
+  assert.equal(next.data.interruptedFollowup, undefined);
+  assert.equal(String(next.data.text).includes('[Calli interrupted-turn context]'), false);
+});
+
+test('follow-up context: carried requests remain bounded across interrupted turns', async () => {
+  // Persisted carry-over takes precedence over visible/protocol text and is capped before reuse.
+  const thread = await newThread({ agent: 'pi' });
+  const carried = 'discarded-prefix ' + 'context '.repeat(1800) + ' previous ask';
+  store.appendEvent(thread.id, 'cut', 'turn.started', { text: 'protocol-only', displayText: 'visible-only', followupContextText: carried });
+  store.appendEvent(thread.id, 'cut', 'turn.error', { code: 'interrupted' });
+
+  await post(`/api/threads/${thread.id}/turns`, { text: 'next request' });
+  await untilIdle(thread.id);
+  const first = store.listEventsOfType(thread.id, 'turn.started').at(-1)!;
+  assert.ok(String(first.data.text).includes('Interrupted user request:\n' + carried.slice(-12_000)));
+  assert.equal(String(first.data.text).includes('discarded-prefix'), false);
+  assert.equal(first.data.followupContextText, (carried.slice(-12_000) + '\n\nnext request').slice(-12_000));
+
+  store.appendEvent(thread.id, 'cut-again', 'turn.started', { text: 'another envelope', displayText: 'next request', followupContextText: first.data.followupContextText });
+  store.appendEvent(thread.id, 'cut-again', 'turn.done', { stopReason: 'cancelled' });
+  await post(`/api/threads/${thread.id}/turns`, { text: 'final request' });
+  await untilIdle(thread.id);
+  const last = store.listEventsOfType(thread.id, 'turn.started').at(-1)!;
+  assert.equal(last.data.followupContextText, (String(first.data.followupContextText) + '\n\nfinal request').slice(-12_000));
+  assert.equal(String(last.data.followupContextText).length, 12_000);
+  assert.ok(String(last.data.followupContextText).endsWith('next request\n\nfinal request'));
+});
+
+test('follow-up context: unrelated failures and internal previous turns are not carried', async () => {
+  // Only interrupted user turns are eligible; internal envelopes and ordinary errors stay out.
+  const cases: Array<{ data: Record<string, unknown>; ending: 'turn.done' | 'turn.error'; end: Record<string, unknown> }> = [
+    { data: {}, ending: 'turn.done', end: { stopReason: 'end_turn' } },
+    { data: {}, ending: 'turn.error', end: { code: 'provider_error' } },
+    ...['handover', 'coordination', 'control', 'imported', 'fromTerminal', 'voiceSummary', 'background', 'hiddenPrompt', 'proactive', 'scheduled', 'review'].map(flag => ({ data: { [flag]: true }, ending: 'turn.done' as const, end: { stopReason: 'cancelled' } })),
+    { data: { source: 'background' }, ending: 'turn.done', end: { stopReason: 'cancelled' } },
+  ];
+  for (const { data, ending, end } of cases) {
+    const thread = await newThread({ agent: 'pi' });
+    store.appendEvent(thread.id, 'cut', 'turn.started', { text: 'old request', ...data });
+    store.appendEvent(thread.id, 'cut', ending, end);
+    await post(`/api/threads/${thread.id}/turns`, { text: 'new request' });
+    await untilIdle(thread.id);
+    const start = store.listEventsOfType(thread.id, 'turn.started').at(-1)!;
+    assert.equal(start.data.interruptedFollowup, undefined, JSON.stringify({ data, end }));
+    assert.equal(String(start.data.text).includes('[Calli interrupted-turn context]'), false);
+  }
+});
+
+test('follow-up context: commands and internal current requests keep their original prompts', async () => {
+  // The latest mainline's hidden/proactive callers must not acquire an unrelated interrupted ask.
+  const cases = [
+    { text: '/fixture-command' },
+    { text: 'new request', autoContinuation: true },
+    { text: 'new request', proactive: true },
+    { text: 'new request', scheduled: true },
+    { text: 'new request', review: true },
+    { text: 'protocol request', displayText: 'channel summary' },
+  ];
+  for (const input of cases) {
+    const thread = await newThread({ agent: 'pi' });
+    store.appendEvent(thread.id, 'cut', 'turn.started', { text: 'old request' });
+    store.appendEvent(thread.id, 'cut', 'turn.done', { stopReason: 'cancelled' });
+    await manager.startTurn(thread.id, input);
+    await untilIdle(thread.id);
+    const start = store.listEventsOfType(thread.id, 'turn.started').at(-1)!;
+    assert.equal(start.data.interruptedFollowup, undefined, JSON.stringify(input));
+    assert.equal(String(start.data.text).includes('[Calli interrupted-turn context]'), false);
+    assert.equal(start.data.displayText ?? start.data.text, input.displayText ?? input.text);
+  }
+});
+
+test('follow-up context: shared prompt headers do not confuse native history matching', async () => {
+  // Native history may omit a cancelled follow-up; its common header must not match a later ask.
+  const messagesFile = join(dataDir, 'pi-followup-messages.json');
+  process.env.FAKE_PI_MESSAGES_FILE = messagesFile;
+  try {
+    const thread = await newThread({ agent: 'pi' });
+    const sessionId = 'followup-history';
+    store.updateThread(thread.id, { agentSessionId: sessionId });
+    const prefix = '[Calli interrupted-turn context]\n' + 'shared prior request '.repeat(20) + '\nCurrent user message:\n';
+    const cancelled = prefix + 'cancelled follow-up';
+    const completed = prefix + 'completed follow-up';
+    assert.equal(cancelled.slice(0, 200), completed.slice(0, 200));
+    store.appendEvent(thread.id, 'cancelled-followup', 'turn.started', { text: cancelled, displayText: 'cancelled follow-up' });
+    store.appendEvent(thread.id, 'cancelled-followup', 'turn.done', { stopReason: 'cancelled' });
+    store.appendEvent(thread.id, 'completed-followup', 'turn.started', { text: completed, displayText: 'completed follow-up' });
+    store.appendEvent(thread.id, 'completed-followup', 'turn.done', { stopReason: 'end_turn' });
+    writeFileSync(messagesFile, JSON.stringify({ [sessionId]: [
+      { role: 'user', content: completed },
+      { role: 'assistant', content: [{ type: 'text', text: 'answer' }] },
+    ] }));
+    const response = await post(`/api/threads/${thread.id}/fork`, { turnId: 'completed-followup' });
+    assert.equal(response.status, 201, await response.text());
+  } finally {
+    delete process.env.FAKE_PI_MESSAGES_FILE;
+  }
 });
 
 test('claude: work the agent starts between prompts is a turn of its own, and messages wait behind it', async () => {
@@ -1835,6 +2270,50 @@ test('videos upload as original files, stay scoped to a thread, and survive queu
   assert.equal((await api(`/api/threads/${fork.id}/attachments/${video.id}`)).status, 200);
   await api(`/api/threads/${thread.id}`, { method: 'DELETE' });
   assert.deepEqual(Buffer.from(await (await api(`/api/threads/${fork.id}/attachments/${video.id}`)).arrayBuffer()), bytes);
+});
+
+test('any file can be attached: kept under its own name, served only as bytes, and given to the agent by path', async () => {
+  const thread = await newThread({ agent: 'pi', model: 'fake/plain' });
+  const other = await newThread({ agent: 'pi' });
+  const bytes = Buffer.from('<script>alert(1)</script>\n会议记录');
+  const upload = (id: string, name: string, body: Buffer = bytes, authenticated = true) => api(`/api/threads/${id}/files`, { method: 'POST', headers: { 'Content-Type': 'text/html', 'X-File-Name': encodeURIComponent(name) }, body }, authenticated);
+  assert.equal((await upload(thread.id, 'a.txt', bytes, false)).status, 401);
+  assert.equal((await upload(thread.id, 'a.txt', Buffer.alloc(0))).status, 400);
+  const uploaded = await upload(thread.id, '../../transcript.txt');
+  assert.equal(uploaded.status, 201);
+  const file = await uploaded.json();
+  assert.deepEqual(file, { id: file.id, mimeType: 'application/octet-stream', size: bytes.length, name: 'transcript.txt' });
+  const stored = join(dataDir, 'attachments', thread.id, file.id, 'transcript.txt');
+  assert.deepEqual(readFileSync(stored), bytes, 'the name cannot climb out of its folder');
+  const downloaded = await api(`/api/threads/${thread.id}/attachments/${file.id}`);
+  assert.equal(downloaded.headers.get('content-type'), 'application/octet-stream', 'the claimed type is never served back');
+  assert.deepEqual(Buffer.from(await downloaded.arrayBuffer()), bytes);
+  assert.equal((await api(`/api/threads/${other.id}/attachments/${file.id}`)).status, 404);
+  assert.equal((await post(`/api/threads/${other.id}/turns`, { videos: [file.id] })).status, 404);
+
+  assert.equal((await post(`/api/threads/${thread.id}/turns`, { videos: [file.id] })).status, 202);
+  await untilIdle(thread.id);
+  const log = await events(thread.id);
+  const start = log.find(e => e.type === 'turn.started')!;
+  assert.deepEqual(start.data.videos, [file]);
+  assert.match(start.data.text, /The user attached 1 file\(s\)/);
+  assert.doesNotMatch(start.data.text, /video/);
+  const answer = log.filter(e => e.type === 'message.delta').map(e => e.data.text).join('');
+  assert.ok(answer.includes(stored), 'the agent gets the path with the original name');
+  assert.equal((await api(`/api/threads/${thread.id}`).then(r => r.json())).title, 'transcript.txt');
+
+  await post(`/api/threads/${thread.id}/turns`, { text: 'slow' });
+  const queued = await (await post(`/api/threads/${thread.id}/turns`, { text: '总结', videos: [file.id], queue: true })).json();
+  const waiting = (await (await api(`/api/threads/${thread.id}`)).json()).queued[0];
+  assert.equal(waiting.videos, 0);
+  assert.equal(waiting.files, 1);
+  const taken = await (await api(`/api/threads/${thread.id}/queue/${queued.id}`, { method: 'DELETE' })).json();
+  assert.deepEqual(taken.videos, [file]);
+  await manager.cancelTurn(thread.id);
+  await untilIdle(thread.id);
+  const fork = await (await post(`/api/threads/${thread.id}/fork`, {})).json();
+  await api(`/api/threads/${thread.id}`, { method: 'DELETE' });
+  assert.deepEqual(Buffer.from(await (await api(`/api/threads/${fork.id}/attachments/${file.id}`)).arrayBuffer()), bytes);
 });
 
 test('files: an image in the thread directory is served; anything else, or anywhere else, is not', async () => {
@@ -2030,12 +2509,78 @@ test('browse: folders and text files in the thread directory can be read, and no
     assert.equal((await text('src')).status, 404, 'a folder is not a file');
     assert.equal((await text('')).status, 400);
     assert.equal((await tree('src/a2.ts')).status, 404, 'a file is not a folder');
-    assert.equal((await tree('..')).status, 404);
+    const up = (await tree('..')).json() as Promise<{ root: string }>;
+    assert.equal((await up).root, realpathSync(workdir), 'the project root above the thread is itself a browse root');
+    assert.equal((await tree('../..')).status, 404, 'above the project root is outside');
     assert.equal((await tree(dataDir)).status, 404);
     assert.equal((await api(`/api/threads/${thread.id}/tree`, {}, false)).status, 401);
     assert.equal((await api(`/api/threads/${thread.id}/text?path=src/a2.ts`, { method: 'POST' })).status, 404, 'read only');
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('browse: the file browser stands on the thread directory, project directories and the home directory', async () => {
+  const second = mkdtempSync(join(tmpdir(), 'calli-second-root-'));
+  const homeCorner = mkdtempSync(join(homedir(), '.calli-home-browse-'));
+  const corner = mkdirSync(join(workdir, 'browse-roots'), { recursive: true });
+  writeFileSync(join(second, 'util.ts'), 'export const u = 1;\n');
+  writeFileSync(join(corner, 'local.txt'), 'thread file\n');
+  writeFileSync(join(homeCorner, 'note.md'), '# home note\n');
+  try {
+    assert.equal((await api('/api/workdirs', { method: 'POST', body: JSON.stringify({ path: second }) })).status, 200);
+    const thread = await newThread({ agent: 'claude', cwd: corner });
+    const tree = (path?: string) => api(`/api/threads/${thread.id}/tree${path === undefined ? '' : `?path=${encodeURIComponent(path)}`}`);
+    const roots = (await (await api(`/api/threads/${thread.id}/roots`)).json()) as { roots: Array<{ path: string; kind: string }> };
+    assert.deepEqual(roots.roots, [
+      { path: realpathSync(corner), kind: 'thread' },
+      { path: realpathSync(workdir), kind: 'project' },
+      { path: realpathSync(second), kind: 'project' },
+      { path: realpathSync(homedir()), kind: 'home' },
+    ], 'most specific first, the thread directory deduped against the project root');
+
+    const project = (await (await tree(second)).json()) as { entries: Array<{ name: string }> };
+    assert.ok(project.entries.some((e) => e.name === 'util.ts'), 'another project root is browsable');
+    const found = (await (await api(`/api/threads/${thread.id}/find?q=util&path=${encodeURIComponent(second)}`)).json()) as { paths: string[] };
+    assert.deepEqual(found.paths, ['util.ts'], 'the filter searches the root it is given');
+    const local = (await (await api(`/api/threads/${thread.id}/find?q=local`)).json()) as { paths: string[] };
+    assert.deepEqual(local.paths, ['local.txt'], 'without a path it searches the thread directory');
+
+    const homeTree = (await (await tree(homeCorner)).json()) as typeof project;
+    assert.ok(homeTree.entries.some((e) => e.name === 'note.md'), 'the home directory is browsable');
+    const note = (await (await api(`/api/threads/${thread.id}/text?path=${encodeURIComponent(join(homeCorner, 'note.md'))}`)).json()) as { text: string };
+    assert.equal(note.text, '# home note\n');
+
+    assert.equal((await tree(tmpdir())).status, 404, 'the temp root is not a browse root');
+    assert.equal((await tree('/etc')).status, 404, 'nor is the system');
+
+    // A removed project root stops being browsable at once.
+    assert.equal((await api(`/api/workdirs?path=${encodeURIComponent(second)}`, { method: 'DELETE' })).status, 200);
+    assert.equal((await tree(second)).status, 404);
+  } finally {
+    rmSync(second, { recursive: true, force: true });
+    rmSync(homeCorner, { recursive: true, force: true });
+    rmSync(corner, { recursive: true, force: true });
+  }
+});
+
+test('browse: ~ paths open, as answers and the file browser spell them', async () => {
+  const corner = mkdtempSync(join(homedir(), '.calli-tilde-'));
+  const file = join(corner, 'answer.md');
+  writeFileSync(file, '# written home\n');
+  try {
+    const thread = await newThread({ agent: 'claude' });
+    const spelled = `~/${relative(homedir(), file)}`;
+    const text = (path: string) => api(`/api/threads/${thread.id}/text?path=${encodeURIComponent(path)}`);
+    const read = await text(spelled);
+    assert.equal(read.status, 200, 'a ~ path reaches the file under the home root');
+    assert.equal(((await read.json()) as { text: string }).text, '# written home\n');
+    const tree = await api(`/api/threads/${thread.id}/tree?path=${encodeURIComponent(spelled.replace(/\/[^/]+$/, ''))}`);
+    assert.equal(tree.status, 200, 'a ~ path works for the tree as well');
+    const home = await api(`/api/threads/${thread.id}/tree?path=~`);
+    assert.equal(home.status, 200, 'a bare ~ is the home directory');
+  } finally {
+    rmSync(corner, { recursive: true, force: true });
   }
 });
 
@@ -2118,7 +2663,7 @@ test('download serves any readable file whole or by range, with the name it has'
 test('commands: agy lists and answers its own commands; the answer is a normal turn in the thread', async () => {
   const list = (await (await api(`/api/agents/agy/commands?cwd=${encodeURIComponent(workdir)}`)).json()) as Array<{ name: string; kind: string }>;
   assert.ok(list.some((c) => c.name === 'usage' && c.kind === 'command'));
-  assert.ok(list.some((c) => c.name === 'make-video' && c.kind === 'skill'));
+  assert.ok(list.some((c) => c.name === 'make-video'));
   assert.ok(!list.some((c) => c.name === 'model'));
 
   const thread = await newThread({ agent: 'agy' });
@@ -2201,6 +2746,40 @@ test('sync: turns the terminal added appear, are marked, and warn until the hub 
     assert.equal((await viewOf(thread.id)).terminalActivity, false);
   } finally {
     delete process.env.FAKE_PI_MESSAGES_FILE;
+  }
+});
+
+test('sync: a hub turn sent while the history is being read is not copied back as a terminal turn', async () => {
+  const messagesFile = join(dataDir, 'pi-terminal-messages-race.json');
+  process.env.FAKE_PI_MESSAGES_FILE = messagesFile;
+  process.env.FAKE_PI_MESSAGES_DELAY_MS = '600';
+  try {
+    const thread = await newThread({ agent: 'pi', cwd: workdir });
+    await post(`/api/threads/${thread.id}/turns`, { text: 'hello' });
+    await untilIdle(thread.id);
+
+    const syncing = api(`/api/threads/${thread.id}/sync`, { method: 'POST' });
+    await new Promise((r) => setTimeout(r, 200));
+    // The person sends while the sync is still reading; the agent records the message at once.
+    await post(`/api/threads/${thread.id}/turns`, { text: 'slow, sent mid-sync' });
+    writeFileSync(
+      messagesFile,
+      JSON.stringify({
+        'pi-session-1': [
+          { role: 'user', content: 'hello' },
+          { role: 'assistant', content: [{ type: 'text', text: 'hi there hello' }] },
+          { role: 'user', content: 'slow, sent mid-sync' },
+        ],
+      }),
+    );
+    const { added } = (await (await syncing).json()) as { added: number };
+    assert.equal(added, 0);
+    assert.equal((await events(thread.id)).filter((e) => e.data.fromTerminal === true).length, 0);
+    await api(`/api/threads/${thread.id}/cancel`, { method: 'POST' });
+    await untilIdle(thread.id);
+  } finally {
+    delete process.env.FAKE_PI_MESSAGES_FILE;
+    delete process.env.FAKE_PI_MESSAGES_DELAY_MS;
   }
 });
 
@@ -2685,50 +3264,28 @@ test('a page of history collapses a tool call\'s update burst, and the payload t
   assert.equal(unzipped.filter((e) => e.type === 'tool.update').length, 0);
 });
 
-test('handover: the agent writes the summary; the log stands in when it cannot', async () => {
+test('handover GET builds a 0-token brief from the log without running an agent turn', async () => {
   const thread = (await (await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: workdir }) })).json()) as { id: string };
   await api(`/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'hello' }) });
   await untilIdle(thread.id);
 
-  // A successor must exist and cannot be the thread's own agent.
-  assert.equal((await api(`/api/threads/${thread.id}/handover`, { method: 'POST', body: JSON.stringify({ target: 'pi' }) })).status, 400);
-  assert.equal((await api(`/api/threads/${thread.id}/handover`, { method: 'POST', body: JSON.stringify({ target: 'nobody' }) })).status, 404);
+  // Legacy POST /handover summary turn endpoint is removed.
+  assert.equal((await api(`/api/threads/${thread.id}/handover`, { method: 'POST', body: JSON.stringify({ target: 'agy' }) })).status, 404);
 
-  // The handover turn runs like any other; the fake pi echoes the prompt back.
-  const started = (await (await api(`/api/threads/${thread.id}/handover`, { method: 'POST', body: JSON.stringify({ target: 'agy' }) })).json()) as { turnId: string };
-  const written = await waitFor(async () => {
-    const r = (await (await api(`/api/threads/${thread.id}/handover?turn=${started.turnId}&target=agy`)).json()) as
-      | { pending: true }
-      | { summary: string; source: string };
-    return 'summary' in r ? r : null;
-  }, 15_000);
-  assert.equal(written.source, 'agent');
-  assert.match(written.summary, /hi there/);
-  assert.match(written.summary, /Antigravity/, 'the prompt names the successor by its label');
-
-  // Without the turn: the hub synthesizes from the log, quoting the user's asks.
-  const synthesized = (await (await api(`/api/threads/${thread.id}/handover?turn=&target=agy`)).json()) as { summary: string; source: string };
+  const synthesized = (await (await api(`/api/threads/${thread.id}/handover`)).json()) as { summary: string; source: string };
   assert.equal(synthesized.source, 'log');
-  assert.match(synthesized.summary, /1\. hello/);
-  assert.match(synthesized.summary, /Antigravity/);
-  // The hub-injected handover turn is not one of the asks.
-  assert.doesNotMatch(synthesized.summary, /请写一份交接摘要/);
+  assert.match(synthesized.summary, /最近的要求：hello/);
+  assert.ok(synthesized.summary.includes(`calli history ${thread.id}`));
 });
 
-test('the sidebar preview line: the newest ask, not a hub-injected handover turn', async () => {
+test('the sidebar preview line shows the newest user ask', async () => {
   const thread = (await (await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: workdir }) })).json()) as { id: string; preview: string | null };
   assert.equal(thread.preview, null);
   await api(`/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: '第一个问题' }) });
   await untilIdle(thread.id);
   await api(`/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: '第二个问题' }) });
   await untilIdle(thread.id);
-  let listed = (await (await api('/api/threads')).json()) as Array<{ id: string; preview: string | null }>;
-  assert.equal(listed.find((t) => t.id === thread.id)?.preview, '第二个问题');
-
-  // The handover prompt is the hub asking, not the user: the preview stays on the last real ask.
-  await api(`/api/threads/${thread.id}/handover`, { method: 'POST', body: JSON.stringify({ target: 'agy' }) });
-  await untilIdle(thread.id);
-  listed = (await (await api('/api/threads')).json()) as Array<{ id: string; preview: string | null }>;
+  const listed = (await (await api('/api/threads')).json()) as Array<{ id: string; preview: string | null }>;
   assert.equal(listed.find((t) => t.id === thread.id)?.preview, '第二个问题');
 });
 
@@ -2858,4 +3415,225 @@ test('edit refuses a stale page, a running turn, and an agent with no way to cop
   });
   assert.equal(refused.status, 400);
   assert.match(((await refused.json()) as { error: string }).error, /cannot edit/);
+});
+
+test('outputs gather what a thread changed and the pictures and files its answers name', async () => {
+  const created = await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'claude', cwd: workdir }) });
+  const thread = (await created.json()) as { id: string };
+  await api(`/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'edit file, then look at ![shot](shot.png) and [report](/srv/out/report.html)' }) });
+  await waitFor(async () => {
+    const t = (await (await api(`/api/threads/${thread.id}`)).json()) as { status: string };
+    return t.status === 'idle' ? t : null;
+  });
+  type Outputs = { changes: { files: Array<{ path: string; added: number; removed: number }>; total: number }; images: Array<{ path: string }>; files: Array<{ path: string }>; seq: number };
+  const res = await api(`/api/threads/${thread.id}/outputs`);
+  assert.equal(res.status, 200);
+  const outputs = (await res.json()) as Outputs;
+  assert.equal(outputs.changes.total, 1);
+  assert.match(outputs.changes.files[0].path, /src\/app\.ts$/);
+  assert.deepEqual([outputs.changes.files[0].added, outputs.changes.files[0].removed], [2, 1]);
+  assert.deepEqual(outputs.images.map(i => i.path), [join(workdir, 'shot.png')]);
+  assert.deepEqual(outputs.files.map(f => f.path), ['/srv/out/report.html']);
+  assert.equal((await api('/api/threads/does-not-exist/outputs')).status, 404);
+});
+
+test('outputs ignore closing tags when the fake agent echoes injected instructions', async () => {
+  const thread = await newThread({ agent: 'claude' });
+  await post(`/api/threads/${thread.id}/turns`, { text: 'hello\n<calli-tools>Use calli tools search.</calli-tools>' });
+  await untilIdle(thread.id);
+  assert.ok(store.listEventsOfType(thread.id, 'message.delta').some(ev => String(ev.data.text).includes('</calli-tools>')));
+  const response = await api(`/api/threads/${thread.id}/outputs`);
+  assert.equal(response.status, 200);
+  const outputs = await response.json() as ThreadOutputs;
+  assert.deepEqual(outputs.files, []);
+  assert.deepEqual(outputs.images, []);
+});
+
+test('outputs fixture creates previewable files, canonicalizes cwd and refreshes the overview cache', async () => {
+  const real = join(workdir, 'outputs-real');
+  const alias = join(workdir, 'outputs-alias');
+  mkdirSync(real);
+  symlinkSync(real, alias);
+  const thread = await newThread({ agent: 'claude', cwd: alias });
+  const path = `/api/threads/${thread.id}/outputs`;
+  assert.deepEqual((await (await api(path)).json() as ThreadOutputs).changes.files, []);
+  await post(`/api/threads/${thread.id}/turns`, { text: 'make outputs' });
+  await untilIdle(thread.id);
+  const response = await api(path);
+  assert.equal(response.status, 200);
+  const outputs = await response.json() as ThreadOutputs;
+  assert.equal(outputs.changes.total, 2);
+  assert.deepEqual(outputs.changes.files.map(f => [f.path, f.created]), [[join(real, 'out/chart.svg'), true], [join(real, 'out/report.html'), true]]);
+  assert.deepEqual(outputs.images.map(f => f.path), [join(real, 'out/chart.svg')]);
+  assert.deepEqual(outputs.files.map(f => f.path), [join(real, 'out/report.html')]);
+  assert.deepEqual(await (await api(path)).json(), outputs, 'cached reads keep the same metadata');
+  assert.equal((await api(path, {}, false)).status, 401);
+  assert.ok(!JSON.stringify(outputs).includes('oldText'));
+  assert.ok(!JSON.stringify(outputs).includes('<svg'));
+  const image = await api(`/api/threads/${thread.id}/files?path=${encodeURIComponent(outputs.images[0].path)}`);
+  assert.equal(image.status, 200);
+  assert.equal(image.headers.get('content-type'), 'image/svg+xml');
+  assert.equal(await image.text(), readFileSync(join(real, 'out/chart.svg'), 'utf8'));
+  const report = await api(`/api/threads/${thread.id}/text?path=${encodeURIComponent(outputs.files[0].path)}`);
+  assert.equal(report.status, 200);
+  assert.equal((await report.json()).text, readFileSync(join(real, 'out/report.html'), 'utf8'));
+  const fork = await post(`/api/threads/${thread.id}/fork`, {});
+  assert.equal(fork.status, 201);
+  const forked = await fork.json() as { id: string };
+  const copied = await (await api(`/api/threads/${forked.id}/outputs`)).json() as ThreadOutputs;
+  assert.deepEqual(copied.changes, outputs.changes);
+  assert.deepEqual(copied.images, outputs.images);
+  assert.deepEqual(copied.files, outputs.files);
+});
+
+test('outputs include imported edits and every turn beyond the history page', async () => {
+  const sessions = existsSync(process.env.FAKE_ACP_SESSIONS_FILE!) ? JSON.parse(readFileSync(process.env.FAKE_ACP_SESSIONS_FILE!, 'utf8')) as unknown[] : [];
+  writeFileSync(process.env.FAKE_ACP_SESSIONS_FILE!, JSON.stringify([...sessions, { sessionId: 'hist-outputs', cwd: workdir, title: 'outputs' }]));
+  const imported = await post('/api/threads/import', { agent: 'claude', sessionId: 'hist-outputs' });
+  assert.equal(imported.status, 201);
+  const thread = await imported.json() as { id: string };
+  const read = async () => await (await api(`/api/threads/${thread.id}/outputs`)).json() as ThreadOutputs;
+  assert.deepEqual((await read()).changes.files.map(f => [f.path, f.added, f.removed, f.created]), [[join(workdir, 'notes.md'), 1, 1, false]]);
+  for (let i = 0; i < 12; i++) {
+    const turn = `output-${i}`;
+    store.appendEvent(thread.id, turn, 'turn.started', { text: 'generate' });
+    store.appendEvent(thread.id, turn, 'tool.update', { id: 'edit', content: [{ type: 'diff', path: `out/${i}.md`, oldText: null, newText: 'line\n' }] });
+    store.appendEvent(thread.id, turn, 'message.delta', { text: `[file](out/${i}.md)` });
+    store.appendEvent(thread.id, turn, 'turn.done', {});
+  }
+  const outputs = await read();
+  assert.equal(outputs.changes.total, 13);
+  assert.equal(outputs.files.length, 12);
+  assert.equal(outputs.files.at(-1)?.path, join(workdir, 'out/0.md'));
+});
+
+test('outputs cap lists after aggregation without dropping older generated images', async () => {
+  const thread = await newThread({ agent: 'claude' });
+  store.appendEvent(thread.id, 't', 'turn.started', { text: 'generate' });
+  for (let i = 0; i < 205; i++) {
+    store.appendEvent(thread.id, 't', 'tool.update', { id: `e${i}`, content: [{ type: 'diff', path: i === 0 ? 'old.png' : `out/${i}.txt`, oldText: null, newText: 'line\n' }] });
+  }
+  store.appendEvent(thread.id, 't', 'turn.done', {});
+  const outputs = await (await api(`/api/threads/${thread.id}/outputs`)).json() as ThreadOutputs;
+  assert.equal(outputs.changes.total, 205);
+  assert.equal(outputs.changes.added, 205);
+  assert.equal(outputs.changes.files.length, 200);
+  assert.equal(outputs.files.length, 200);
+  assert.deepEqual(outputs.images.map(f => f.path), [join(workdir, 'old.png')]);
+});
+
+test('outputs refresh only disk state after 30 seconds and rebuild when the log changes', async t => {
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const thread = await newThread({ agent: 'claude' });
+  const present = join(workdir, 'outputs-present.png');
+  const absent = join(workdir, 'outputs-restored.html');
+  const directory = join(workdir, 'outputs-directory');
+  writeFileSync(present, 'image');
+  mkdirSync(directory);
+  store.appendEvent(thread.id, 't', 'turn.started', { text: 'report' });
+  store.appendEvent(thread.id, 't', 'tool.update', { id: 'e', content: [present, absent, directory].map(path => ({ type: 'diff', path, oldText: null, newText: 'line' })) });
+  store.appendEvent(thread.id, 't', 'message.delta', { text: [present, absent, directory].map(path => `[file](${path})`).join(' ') });
+  store.appendEvent(thread.id, 't', 'turn.done', {});
+  const sources = t.mock.method(store, 'outputSources');
+  const read = async () => {
+    const res = await api(`/api/threads/${thread.id}/outputs`);
+    assert.equal(res.status, 200);
+    return await res.json() as ThreadOutputs;
+  };
+  const [first, parallel] = await Promise.all([read(), read()]);
+  assert.deepEqual(parallel, first);
+  assert.equal(sources.mock.callCount(), 1, 'concurrent readers share one build');
+  assert.equal(Object.hasOwn(first.images[0], 'missing'), false);
+  assert.deepEqual(first.files.map(f => f.missing), [true, true]);
+  assert.equal(first.changes.files.find(f => f.path === absent)?.missing, true);
+  assert.equal(first.changes.files.find(f => f.path === directory)?.missing, true);
+  writeFileSync(absent, 'restored');
+  rmSync(present);
+  t.mock.timers.setTime(now + 29_999);
+  assert.deepEqual(await read(), first, 'fresh metadata avoids checking the disk again');
+  t.mock.timers.setTime(now + 30_001);
+  const refreshed = await read();
+  assert.equal(refreshed.seq, first.seq);
+  assert.equal(refreshed.images[0].missing, true);
+  assert.equal(Object.hasOwn(refreshed.files.find(f => f.path === absent)!, 'missing'), false);
+  assert.equal(refreshed.changes.files.find(f => f.path === present)?.missing, true);
+  assert.equal(Object.hasOwn(refreshed.changes.files.find(f => f.path === absent)!, 'missing'), false);
+  assert.equal(sources.mock.callCount(), 1, 'expiry reuses summaries when the log is unchanged');
+  store.appendEvent(thread.id, 'next', 'turn.started', { text: 'follow-up' });
+  store.appendEvent(thread.id, 'next', 'message.delta', { text: '[new](new.md)' });
+  store.appendEvent(thread.id, 'next', 'turn.done', {});
+  const latest = await read();
+  assert.ok(latest.seq > refreshed.seq);
+  assert.equal(latest.files[0].path, join(workdir, 'new.md'));
+  assert.equal(latest.files[0].missing, true);
+  assert.equal(sources.mock.callCount(), 2);
+});
+
+test('outputs expand home paths and their exact referenced images can be previewed', async () => {
+  const dir = mkdtempSync(join(homedir(), 'outputs-home-'));
+  const path = join(dir, 'chart.png');
+  const sibling = join(dir, 'sibling.png');
+  writeFileSync(path, Buffer.from(PNG, 'base64'));
+  writeFileSync(sibling, Buffer.from(PNG, 'base64'));
+  try {
+    const thread = await newThread({ agent: 'claude' });
+    store.appendEvent(thread.id, 't', 'turn.started', { text: 'generate' });
+    store.appendEvent(thread.id, 't', 'message.delta', { text: `![chart](~/${path.slice(homedir().length + 1)})` });
+    store.appendEvent(thread.id, 't', 'turn.done', {});
+    const outputs = await (await api(`/api/threads/${thread.id}/outputs`)).json() as ThreadOutputs;
+    assert.equal(outputs.images.length, 1);
+    assert.equal(outputs.images[0].path, path);
+    assert.equal(Object.hasOwn(outputs.images[0], 'missing'), false);
+    assert.equal((await api(`/api/threads/${thread.id}/files?path=${encodeURIComponent(path)}`)).status, 200);
+    // The home directory is a browse root, so a neighbour there is readable in its own right.
+    assert.equal((await api(`/api/threads/${thread.id}/files?path=${encodeURIComponent(sibling)}`)).status, 200);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('outputs diff references read each call through history detail using the canonical file path', async () => {
+  const dir = join(workdir, 'outputs-diff-real');
+  const alias = join(workdir, 'outputs-diff-alias');
+  mkdirSync(dir);
+  symlinkSync(dir, alias);
+  const thread = await newThread({ agent: 'claude', cwd: alias });
+  const expected = [
+    { turn: 'first', id: 'a', path: 'report.html', oldText: null, newText: 'first body' },
+    { turn: 'first', id: 'b', path: join(alias, 'report.html'), oldText: 'first body', newText: 'second body' },
+    { turn: 'second', id: 'a', path: join(dir, 'report.html'), oldText: 'second body', newText: 'final body' },
+  ];
+  const refs: ThreadOutputs['changes']['files'][number]['details'] = [];
+  let previousTurn = '';
+  for (const edit of expected) {
+    if (edit.turn !== previousTurn) {
+      if (previousTurn) store.appendEvent(thread.id, previousTurn, 'turn.done', {});
+      store.appendEvent(thread.id, edit.turn, 'turn.started', { text: 'edit' });
+      previousTurn = edit.turn;
+    }
+    const start = store.appendEvent(thread.id, edit.turn, 'tool.start', { id: edit.id, kind: 'edit' });
+    store.appendEvent(thread.id, edit.turn, 'tool.update', { id: edit.id, content: [{ type: 'diff', path: edit.path, oldText: edit.oldText, newText: 'partial' }] });
+    const update = store.appendEvent(thread.id, edit.turn, 'tool.update', { id: edit.id, content: [
+      { type: 'diff', path: edit.path, oldText: edit.oldText, newText: edit.newText },
+      { type: 'diff', path: 'other.txt', oldText: 'unrelated old', newText: 'unrelated new' },
+    ], output: 'unrelated tool output' });
+    store.appendEvent(thread.id, edit.turn, 'tool.end', { id: edit.id, status: 'completed' });
+    refs.push({ turnId: edit.turn, id: start.seq, version: update.seq });
+  }
+  store.appendEvent(thread.id, previousTurn, 'turn.done', {});
+  const res = await api(`/api/threads/${thread.id}/outputs`);
+  assert.equal(res.status, 200);
+  const outputs = await res.json() as ThreadOutputs;
+  const file = outputs.changes.files.find(f => f.path === join(dir, 'report.html'))!;
+  assert.equal(file.missing, true, 'recorded diffs survive missing disk files');
+  assert.deepEqual(file.details, refs);
+  assert.equal(Object.hasOwn(file, 'detailsTotal'), false);
+  assert.ok(!JSON.stringify(outputs).includes('oldText'));
+  for (const [i, ref] of file.details.entries()) {
+    const detail = await api(`/api/threads/${thread.id}/history/detail?turn=${ref.turnId}&id=${ref.id}&path=${encodeURIComponent(file.path)}`);
+    assert.equal(detail.status, 200);
+    const body = await detail.json() as { content: unknown[]; output?: string };
+    const edit = expected[i];
+    assert.deepEqual(body.content, [{ type: 'diff', path: edit.path, oldText: edit.oldText, newText: edit.newText }]);
+    assert.equal(body.output, undefined);
+  }
 });

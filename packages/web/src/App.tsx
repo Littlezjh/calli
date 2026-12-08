@@ -1,11 +1,24 @@
+import { useDraftWarmup } from './draft-warmup';
+import { GitPanel } from './components/GitPanel';
+import { SessionInUseNotice } from './components/SessionInUseNotice';
+import { SettingsPage, type SettingsGroup } from './components/SettingsPage';
+import { AssistantSettingsPage, assistantTitle } from './components/AssistantSettingsPage';
+import { PageNavigation, SettingsSection, usePageNavigation } from './components/PageNavigation';
 import { PushSettingsDialog } from './components/PushSettingsDialog';
+import { FeishuSettingsDialog } from './components/FeishuSettingsDialog';
+import { GeneralSettingsDialog } from './components/GeneralSettingsDialog';
 import { AutoHandoverNotice, HandoverSettingsDialog } from './components/AutoHandover';
+import { TopicSupervisionDock, topicFamilyBuckets } from './components/SupervisionFeed';
 import { useWorkSources, WorkSummary } from './extensions/work';
 import { HostIcon } from './extensions/ui';
-import { historyPage, mergeHistory, watchHistory } from './history';
+import { historyPage, mergeHistory, mergeHistoryPage, peekCachedPage, prependHistory, refreshHistoryPage, watchHistory } from './history';
+import { isOptimisticThreadId, mergeOptimisticEvents, mergeServerThreads, OptimisticSendCancelledError, runOptimisticMainSend, useOptimisticTurns, type PendingThreadCreation } from './optimistic';
+import { cachedRouterThreadId, rememberRouterThreadId } from './history-cache';
+import { useReadingPosition } from './use-reading-position';
 import type { WorkMode, WritingStage } from './api';
-import { HandoverTrail } from './components/HandoverTrail';
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
+import { forkBlocked, useThreadActions } from './components/ThreadActions';
+import { HandoffComposer, type HandoffTarget } from './components/HandoffComposer';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ComponentProps, type ReactNode } from 'react';
 import type { Theme } from './appearance';
 import {
   Api,
@@ -13,8 +26,11 @@ import {
   AuthError,
   MAX_QUEUED,
   type AgentInfo,
+  type ExternalSession,
   type PersonalSettings,
+  type GeneralSettings,
   type GoalView,
+  type HandoverTarget,
   type ModelOption,
   type Section,
   type SlashCommand,
@@ -24,21 +40,26 @@ import {
   type WorkdirsConfig,
 } from './api';
 import type { HubAction } from './commands';
-import { buildProjectOptions } from './projects';
-import { useAppearance, useInTitlebar, useIsCompact, useListSwipe, useStoredFlag } from './hooks';
+import { buildProjectOptions, projectRoot } from './projects';
+import { rootRows, withWorkdirs } from './workdirs';
+import { isBounce, useAppHistory } from './appHistory';
+import { useAppearance, useChatChromeOverlap, useInTitlebar, useIosStatusBarReset, useIsCompact, useListSwipe, useMinWidth, useStoredFlag } from './hooks';
+import { useModelPreferences } from './model-preferences';
 import { useHosts } from './hosts';
 import type { PreparedImage } from './images';
 import { restoreVideos, type PreparedVideo } from './videos';
-import { attentionCount, pageTitle, threadNotices } from './notices';
+import { attentionCount, pageTitle } from './notices';
 import { folderName } from './paths';
 import { ThreadPlace } from './components/ThreadPlace';
 import { PERMISSION_LABELS, PERMISSION_ORDER, permissionHint, startingPermission } from './permissions';
-import { buildTimeline, toMarkdown, turnPreviews, type StoredEvent } from './timeline';
+import { buildTimeline, noteImageKey, toMarkdown, turnPreviews, type NoteImage, type StoredEvent, type Timeline } from './timeline';
 import { newerBuildAvailable } from './version';
 import { AppearancePanel } from './components/AppearancePanel';
 import { ActionSheet, type SheetTarget } from './components/ActionSheet';
 import { ArchivePanel } from './components/ArchivePanel';
-import { Composer, prefillComposerDraft, type DraftNote } from './components/Composer';
+import { Composer, prefillComposerDraft, replaceAutomaticComposerReference, useDraftKeys, type DraftNote } from './components/Composer';
+import { HandToAssistant, type MessageSnapshot } from './components/MessageActions';
+import { pendingThreadReference, type ContextReference } from './context-references';
 import { CollaborationMenu } from './components/CollaborationMenu';
 import { DirectoryPicker } from './components/DirectoryPicker';
 import { Dialog } from './components/Dialog';
@@ -50,23 +71,39 @@ import { TerminalPanel } from './components/TerminalPanel';
 import { DesktopPanel } from './components/DesktopPanel';
 import { FilesPanel, type FilesTarget } from './components/FilesPanel';
 import { PreviewPanel } from './components/PreviewPanel';
+import { DockPanel } from './components/DockPanel';
+import { PictureDock } from './components/PictureDock';
+import { makeImageNote, quotedImageNumbersOf } from './components/NoteImageThumb';
 import { fileRef } from './files';
 import { AddAgentDialog } from './components/AddAgentDialog';
 import { OnboardingDialog } from './components/OnboardingDialog';
 import { ObservabilityPage } from './components/ObservabilityPage';
+import { MachineUsagePage } from './components/MachineUsagePage';
 import { QuotaBoard } from './components/QuotaBoard';
-import { SelectionMenu } from './components/SelectionMenu';
-import { AgentPanel, TeamCard } from './components/AgentPanel';
+import { QuotaNavigation, quotaPushed } from './quota-reading';
+import { noteSource, SelectionMenu } from './components/SelectionMenu';
+import { AgentPanel } from './components/AgentPanel';
+import { memberProgress, ThreadOverview, type OverviewSection } from './components/ThreadOverview';
+import { RightRail } from './components/RightRail';
+import { prepareOverview } from './overview-reading';
+import { ChangeDiffDialog } from './components/ChangeDiffDialog';
 import { AgentsPage } from './components/AgentsPage';
-import type { AgentMention, Coordination, MemberDefault, SearchHit } from './api';
-import { Popover as CoordinationPopover } from './components/Popover';
+import type { AgentMention, ChangedFile, Coordination, MemberDefault, SearchHit } from './api';
+import { Popover } from './components/Popover';
 import { SideChat } from './components/SideChat';
 import { McpPage } from './components/McpPage';
 import { TeamsPage } from './components/TeamsPage';
 import { teamRecipient } from './teams';
-import type { TeamSummary } from './api';
+import type { PetStatus, PlanQuota, TeamSummary } from './api';
+import { ExploreDialog } from './components/ExploreDialog';
+import { needsExplore, exploreSummary } from './personal-explore';
+import { Pet, PetBustImage, PetPortrait, usePetBust } from './components/Pet';
+import { PersonalSettingsDialog } from './components/PersonalSettingsDialog';
+import { buildDesk } from './desk';
 import { SkillsPage } from './components/SkillsPage';
 import { SchedulesPage } from './components/SchedulesPage';
+import { AssistantHome } from './components/AssistantPanel';
+import { ConversationSkeleton } from './components/ConversationSkeleton';
 import { TodosPage } from './components/TodosPage';
 import { ActivityPage } from './components/ActivityPage';
 import { ExtensionsPage } from './components/ExtensionsPage';
@@ -74,27 +111,31 @@ import { VoiceOrb, VoiceControls } from './components/VoiceOrb';
 import { useVoiceSession } from './voice-session';
 import type { ExtensionNavEntry } from './components/Sidebar';
 import type { ExtensionState } from '@calli/extension-api';
-import type { ConnectionState } from '@calli/extension-api/web';
+import type { ConnectionState, MachineState } from '@calli/extension-api/web';
+import { ThreadPeek } from './components/ThreadPeek';
+import { RemoteThreadMenu } from './extensions/RemoteThreadMenu';
 import { ExtensionView } from './extensions/ExtensionView';
-import { threadSummaries } from './extensions/project';
+import { machineSummaries, threadMachine, parseThreadLink } from './extensions/project';
 import { createThreadFeed } from './extensions/thread-feed';
-import { cachedThreads, rememberThreads } from './thread-cache';
-import { clampSidebarWidth, projectDir, savedSidebarWidth, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, type HostSource } from './sidebar';
+import { cachedAgentMarks, cachedThreads, rememberAgentMarks, rememberThreads } from './thread-cache';
+import { cachedAgents, cachedDraft, cachedModels, cachedPet, rememberAgents, rememberDraft, rememberModels, rememberPetBust, rememberPetStatus, type BesideDraft } from './host-cache';
+import { clampSidebarWidth, defaultSidebarWidth, forkGroupsByRoot, ownRows, projectDir, savedSidebarWidth, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, type HostSource } from './sidebar';
 import { enabledViews, extensionHash, looksLikeExtensionRoute, resolveExtensionRoute } from './extensions/routes';
-import { AgentPicker, type DiscoveredAccount, type DiscoveredAgent, effortsForModel, imagesBlocked, imagesNote, modelName, speedsForModel, ModelPicker, PermissionPicker, UsageMeter, WorkspacePicker } from './components/Pickers';
+import { AgentPicker, type DiscoveredAccount, type DiscoveredAgent, effortsForModel, imagesBlocked, imagesNote, modelName, resolveModel, speedsForModel, ModelPicker, PermissionPicker, UsageMeter, WorkspacePicker } from './components/Pickers';
 import { Sidebar, SIDEBAR_SHORTCUT } from './components/Sidebar';
-import { forkBlocked, useThreadActions } from './components/ThreadActions';
-import { MergedHistory } from './components/MergedHistory';
-import { HandoverComposer } from './components/HandoverComposer';
+import { ThreadView } from './components/ThreadView';
+import { currentPlan, PlanButton } from './components/PlanPanel';
 import { WritingBar } from './components/WritingBar';
-import { handoverHistoryKey, latestHandoverThread } from './handover';
 import { TurnRuler } from './components/TurnRuler';
 import { NewProjectDialog, ProjectPicker, RootsDialog } from './components/Projects';
 import { NoteMarks, type NoteMark } from './components/NoteMarks';
-import { Toast, type ToastState } from './components/Toast';
 import { ConnectDialog, DemoBar } from './components/ConnectDialog';
 import { DemoApi, DemoError } from './demo/DemoApi';
-import { IconCheck, IconBell, AgentMark, IconActivity, IconAgents, IconArchive, IconArrowDown, IconBack, IconClose, IconEdit, IconFiles, IconFolder, IconGauge, IconGlobe, IconImport, IconList, IconMenu, IconMore, IconPalette, IconPlus, IconPuzzle, IconServer, IconSidebar, IconSignIn, IconSignOut, IconSparkle, IconTerminal, IconLanguage, IconWaveform } from './components/icons';
+import { EMPTY_MODEL_PREFERENCE, type DraftModelPreference } from '../../daemon/src/model-preferences';
+import { ThreadQuickSwitch } from './components/ThreadQuickSwitch';
+import { IconCheck, IconBell, AgentMark, IconActivity, IconAgents, IconArchive, IconArrowLeft, IconArrowDown, IconBack, IconClose, IconEdit, IconFolder, IconGauge, IconGlobe, IconImport, IconList, IconMenu, IconSettings, IconMore, IconOverview, IconPalette, IconPlus, IconPuzzle, IconServer, IconSidebar, IconSignIn, IconSignOut, IconSparkle, IconTerminal, IconTrace, IconLanguage, IconWaveform, IconSideChat, IconWorktree } from './components/icons';
+import { StatReadings } from './components/SessionStats';
+import { ThreadTracePanel } from './components/TracePanel';
 import { chooseLocale, locale, LOCALES, localeChoice, t } from './i18n';
 
 const sleep = (ms: number, signal: AbortSignal) =>
@@ -117,10 +158,27 @@ const GESTURE_GRACE_MS = 1500;
 /** How often, at most, the page asks whether a newer build is being served. */
 const UPDATE_CHECK_MS = 30_000;
 
+/**
+ * How often the plan-exhausted card retries the quota-aware takeover target while no target is
+ * available: quota windows move fast enough that the next sample may have one again.
+ */
+const TAKEOVER_RETRY_MS = 30_000;
+
+const timelineCache = new WeakMap<StoredEvent[], Timeline>();
+function buildCachedTimeline(events: StoredEvent[], speech: Parameters<typeof buildTimeline>[1]): Timeline {
+  if (speech?.length) return buildTimeline(events, speech);
+  const cached = timelineCache.get(events);
+  if (cached) return cached;
+  const timeline = buildTimeline(events);
+  timelineCache.set(events, timeline);
+  return timeline;
+}
+
 const isNearBottom = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX;
 
 /** The plan page's address. Threads have none: the main area showing a thread is the plain URL. */
 const TODOS_HASH = '#/todos';
+const DESK_HASH = '#/desk';
 const SKILLS_HASH = '#/skills';
 const TEAMS_HASH = '#/teams';
 const AGENTS_HASH = '#/agents';
@@ -128,15 +186,26 @@ const MCP_HASH = '#/mcp';
 const SCHEDULES_HASH = '#/schedules';
 const ACTIVITY_HASH = '#/activity';
 const OBSERVABILITY_HASH = '#/observability';
+const MACHINES_HASH = '#/machines';
 const EXTENSIONS_HASH = '#/extensions';
 /** The hub's own pages. Any other `#/…` may be an extension's view; see extensions/routes.ts. */
-const CORE_ROUTES = [AGENTS_HASH, TEAMS_HASH, TODOS_HASH, SKILLS_HASH, MCP_HASH, SCHEDULES_HASH, ACTIVITY_HASH, OBSERVABILITY_HASH, EXTENSIONS_HASH];
+const CORE_ROUTES = ['#/settings', AGENTS_HASH, TEAMS_HASH, TODOS_HASH, DESK_HASH, SKILLS_HASH, MCP_HASH, SCHEDULES_HASH, ACTIVITY_HASH, OBSERVABILITY_HASH, MACHINES_HASH, EXTENSIONS_HASH];
 
-type MainView = 'agents' | 'teams' | 'thread' | 'todos' | 'schedules' | 'activity' | 'observability' | 'skills' | 'mcp' | 'extensions' | 'ext';
+type MainView = 'settings' | 'agents' | 'teams' | 'thread' | 'todos' | 'desk' | 'schedules' | 'activity' | 'observability' | 'machines' | 'skills' | 'mcp' | 'extensions' | 'ext';
+
+function quotaAccount(path: string): string | undefined {
+  if (!path.startsWith('quota/')) return undefined;
+  try { return decodeURIComponent(path.slice('quota/'.length)); } catch { return path.slice('quota/'.length); }
+}
 
 /** The page an address opens; null for none (a thread). Skills and MCP are the hub's own machinery, which the demo has none of. */
 function viewForHash(hash: string, connected: boolean): MainView | null {
+  if (hash.startsWith('#/schedules/')) return 'schedules';
+  if (hash.startsWith('#/machines/')) return 'machines';
+  if (hash === '#/settings' || hash.startsWith('#/settings/')) return 'settings';
   if (hash.startsWith('#/thread/')) return null;
+  // The desk's address may name the drawer tab it was left on (#/desk/desk, #/desk/sessions…).
+  if (hash === DESK_HASH || hash.startsWith(`${DESK_HASH}/`)) return 'desk';
   switch (hash) {
     case TODOS_HASH:
       return 'todos';
@@ -146,6 +215,8 @@ function viewForHash(hash: string, connected: boolean): MainView | null {
       return 'activity';
     case OBSERVABILITY_HASH:
       return connected ? 'observability' : null;
+    case MACHINES_HASH:
+      return 'machines';
     case AGENTS_HASH:
       return connected ? 'agents' : null;
     case TEAMS_HASH:
@@ -166,167 +237,20 @@ const SIDEBAR_HIDDEN_KEY = 'calli.sidebar.hidden';
 const SIDEBAR_WIDTH_KEY = 'calli.sidebar.width';
 const SIDEBAR_KEYBOARD_STEP = 16;
 
+/**
+ * How wide a window must be for the overview to stand beside the conversation instead of opening
+ * over it. The panel needs 364px to the right of the column; making that room costs the column
+ * 348px, and below this width what is left reads like a phone column (under 550px at the line),
+ * so a narrower window gets the old popover, closed by default, instead.
+ */
+export const OVERVIEW_DOCK_MIN_WIDTH = 1240;
+/** The overview's standing panel, remembered on this device: open until the person closes it. */
+const OVERVIEW_OPEN_KEY = 'calli.overview.open';
+
 /** What members of each instance start with, remembered on this device for the next team. */
 const MEMBER_DEFAULTS_KEY = 'calli.coord.defaults';
-
 /** A plan the user chose to leave be, by thread: the proposal's key, so a reload does not ask again. */
 const PLAN_SKIP_KEY = 'calli:plan-skipped';
-
-const QUICK_SWITCH_SIDE = 10;
-const QUICK_SWITCH_HOLD_MS = 360;
-
-function ThreadQuickSwitch({ threads, selectedId, agents, onSelect }: {
-  threads: Thread[];
-  selectedId: string;
-  agents: AgentInfo[];
-  onSelect: (id: string) => void;
-}) {
-  const selectedIndex = threads.findIndex((thread) => thread.id === selectedId);
-  const items = useMemo(() => selectedIndex < 0 ? [] : threads.slice(Math.max(0, selectedIndex - QUICK_SWITCH_SIDE), Math.min(threads.length, selectedIndex + QUICK_SWITCH_SIDE + 1)), [threads, selectedIndex]);
-  const root = useRef<HTMLDivElement>(null);
-  const rows = useRef(new Map<string, HTMLButtonElement>());
-  const panel = useRef<HTMLDivElement>(null);
-  const timer = useRef<number | null>(null);
-  const lastY = useRef(0);
-  const tapOpenAtPointerDown = useRef(false);
-  const [tapOpen, setTapOpen] = useState(false);
-  const [press, setPress] = useState<{ pointerId: number; open: boolean; targetId: string } | null>(null);
-  const agentById = useMemo(() => new Map(agents.map((agent) => [agent.id, agent])), [agents]);
-  const open = tapOpen || (press?.open ?? false);
-  const clearTimer = () => {
-    if (timer.current !== null) window.clearTimeout(timer.current);
-    timer.current = null;
-  };
-  const targetAt = (y: number) => {
-    const panelRect = panel.current?.getBoundingClientRect();
-    // The floating trigger sits below the list. A hold-and-release without sliding should not
-    // jump to the nearest row above the finger.
-    if (!panelRect || y < panelRect.top || y > panelRect.bottom) return selectedId;
-    const visible = items
-      .map((thread) => ({ thread, el: rows.current.get(thread.id) }))
-      .filter((row): row is { thread: Thread; el: HTMLButtonElement } => Boolean(row.el));
-    if (!visible.length) return selectedId;
-    let best = visible[0];
-    let bestDistance = Infinity;
-    for (const row of visible) {
-      const rect = row.el.getBoundingClientRect();
-      if (y >= rect.top && y <= rect.bottom) return row.thread.id;
-      const distance = Math.abs(y - (rect.top + rect.bottom) / 2);
-      if (distance < bestDistance) {
-        best = row;
-        bestDistance = distance;
-      }
-    }
-    return best.thread.id;
-  };
-  const updateTarget = (y: number) => {
-    if (!panel.current) return;
-    setPress((current) => current && current.open ? { ...current, targetId: targetAt(y) } : current);
-  };
-  const reset = (el?: HTMLElement, pointerId?: number) => {
-    clearTimer();
-    if (el && pointerId !== undefined && el.hasPointerCapture(pointerId)) el.releasePointerCapture(pointerId);
-    setPress(null);
-  };
-  useEffect(() => () => clearTimer(), []);
-  useEffect(() => {
-    if (!tapOpen) return;
-    const onPointerDown = (e: PointerEvent) => {
-      if (root.current && !root.current.contains(e.target as Node)) setTapOpen(false);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setTapOpen(false);
-    };
-    document.addEventListener('pointerdown', onPointerDown, true);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown, true);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [tapOpen]);
-  if (selectedIndex < 0 || items.length <= 1) return null;
-  return (
-    <div className={`quick-switch${open ? ' open' : ''}`} ref={root}>
-      <button
-        type="button"
-        className="quick-switch-button"
-        aria-label={t('quickSwitch.handle')}
-        aria-expanded={open}
-        onPointerDown={(e) => {
-          if (e.pointerType === 'mouse' && e.button !== 0) return;
-          e.preventDefault();
-          e.currentTarget.setPointerCapture(e.pointerId);
-          tapOpenAtPointerDown.current = tapOpen;
-          lastY.current = e.clientY;
-          setPress({ pointerId: e.pointerId, open: false, targetId: selectedId });
-          clearTimer();
-          timer.current = window.setTimeout(() => {
-            timer.current = null;
-            setPress((current) => current?.pointerId === e.pointerId ? { ...current, open: true } : current);
-            requestAnimationFrame(() => updateTarget(lastY.current));
-          }, QUICK_SWITCH_HOLD_MS);
-        }}
-        onPointerMove={(e) => {
-          if (press?.pointerId !== e.pointerId) return;
-          e.preventDefault();
-          lastY.current = e.clientY;
-          updateTarget(e.clientY);
-        }}
-        onPointerUp={(e) => {
-          if (press?.pointerId !== e.pointerId) return;
-          e.preventDefault();
-          const targetId = press.open ? press.targetId : null;
-          reset(e.currentTarget, e.pointerId);
-          if (targetId) {
-            setTapOpen(false);
-            if (targetId !== selectedId) onSelect(targetId);
-          } else {
-            setTapOpen(!tapOpenAtPointerDown.current);
-          }
-        }}
-        onPointerCancel={(e) => {
-          if (press?.pointerId === e.pointerId) reset(e.currentTarget, e.pointerId);
-        }}
-      >
-        <IconList size={20} />
-      </button>
-      {open && (
-        <div className="quick-switch-panel" ref={panel} role="listbox" aria-label={t('quickSwitch.sessions')}>
-          {items.map((thread) => {
-            const agent = agentById.get(thread.agent);
-            const target = press?.open ? press.targetId === thread.id : thread.id === selectedId;
-            const current = thread.id === selectedId;
-            const place = thread.scratch ? t('projects.none') : folderName(projectDir(thread).cwd);
-            return (
-              <button
-                type="button"
-                key={thread.id}
-                ref={(el) => { if (el) rows.current.set(thread.id, el); else rows.current.delete(thread.id); }}
-                className={`quick-switch-card${current ? ' current' : ''}${target ? ' target' : ''}`}
-                role="option"
-                aria-selected={target}
-                onClick={() => {
-                  setTapOpen(false);
-                  if (thread.id !== selectedId) onSelect(thread.id);
-                }}
-              >
-                <span className="quick-switch-title">{thread.title}</span>
-                <span className="quick-switch-meta">
-                  {agent?.icon && <AgentMark path={agent.icon} size={13} />}
-                  <span>{agent?.label ?? thread.agent}</span>
-                  <span>{place}</span>
-                  {thread.status === 'running' && <span className="dot running" aria-label={t('status.running')} />}
-                  {thread.waiting && <span className="dot waiting" aria-label={t('notices.unknown.label')} />}
-                  {thread.unread && !current && <span className="dot unread" aria-label={t('sidebar.unread')} />}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
-}
 
 function savedMemberDefaults(key: string): Record<string, MemberDefault> {
   try {
@@ -337,26 +261,43 @@ function savedMemberDefaults(key: string): Record<string, MemberDefault> {
   }
 }
 
+function fitDraftModelPreference(value: DraftModelPreference, models: ModelOption[], effortLevels: string[], canSpeed: boolean): DraftModelPreference {
+  const resolved = value.model && models.length > 0 ? resolveModel(models, value.model) : undefined;
+  const impliedEffort = value.model && resolved && resolved.id !== value.model ? value.model.slice(resolved.id.length + 1) : null;
+  const model = value.model && models.length > 0 ? (resolved?.id ?? null) : value.model;
+  const levels = effortsForModel(models, model, effortLevels);
+  const rawEffort = value.effort ?? impliedEffort;
+  const effort = rawEffort && (levels.includes(rawEffort) || (models.length === 0 && effortLevels.length === 0)) ? rawEffort : null;
+  const speeds = speedsForModel(models, model);
+  const speed = canSpeed && value.speed && (models.length === 0 || speeds.some((option) => option.id === value.speed)) ? value.speed : null;
+  return { model, effort, speed };
+}
+
 /** The model and thinking effort for one instance's members: a quiet mark until something is chosen. */
-function MemberModel({ agent, models, value, permission, onNeed, onChange, onPermission }: {
-  agent: AgentInfo; models: ModelOption[]; value: MemberDefault; onNeed: (agent: string) => void; onChange: (value: MemberDefault) => void;
+function MemberModel({ agent, models, value, permission, part, onNeed, onChange, onPermission }: {
+  agent: AgentInfo; models: ModelOption[]; value: MemberDefault; onNeed: (agent: string, refresh?: boolean) => void; onChange: (value: MemberDefault) => void;
   /** The level in force, and how to change it; left out where the agent has no levels. */
   permission?: string; onPermission?: (mode: string) => void;
+  /** One half only, drawn as the composer's own control rather than a quiet line: a member's box sits like the lead's. */
+  part?: 'permission' | 'model';
 }) {
-  useEffect(() => { onNeed(agent.id); }, [agent.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (part !== 'permission') onNeed(agent.id); }, [agent.id]); // eslint-disable-line react-hooks/exhaustive-deps
   const efforts = agent.capabilities.effortLevels ?? [];
+  const quiet = part ? undefined : agent.label;
   return (<>
-    {permission && onPermission && <PermissionPicker quietFor={agent.label} modes={agent.capabilities.permissionModes} value={permission} canAsk={agent.capabilities.approvals ?? true} onChange={onPermission} />}
-    <ModelPicker
-      quietFor={agent.label}
+    {part !== 'model' && permission && onPermission && <PermissionPicker quietFor={quiet} modes={agent.capabilities.permissionModes} value={permission} canAsk={agent.capabilities.approvals ?? true} onChange={onPermission} />}
+    {part !== 'permission' && <ModelPicker
+      quietFor={quiet}
+      catalog={agent.capabilities.modelCatalog}
       models={models}
       model={value.model}
       efforts={efforts}
       effort={value.effort}
+      onOpen={() => onNeed(agent.id, true)}
       // An effort the newly picked model does not take goes back to the default with it.
       onModel={(model) => onChange({ ...value, model, effort: value.effort && effortsForModel(models, model, efforts).includes(value.effort) ? value.effort : null })}
       onEffort={(effort) => onChange({ ...value, effort })}
-    />
+    />}
   </>);
 }
 
@@ -387,9 +328,12 @@ interface AppProps {
 }
 
 /** What is open when the app starts over on another machine: the phone's thread list, the machines panel, or a thread of that machine. */
-export type AppStart = 'list' | 'machines' | { thread: string };
+export type AppStart = 'list' | 'machines' | { thread: string } | { draft: { project?: string } };
 
-export function App({ token, onToken, connect, hostId = null, onHost, start, showcase }: AppProps) {
+export function App(props: AppProps) { return <PageNavigation><Hub {...props} /></PageNavigation>; }
+
+function Hub({ token, onToken, connect, hostId = null, onHost, start, showcase }: AppProps) {
+  const navigate = usePageNavigation();
   // Asking for the token, and why: what was being done, or why the old one stopped working.
   const [connectAsk, setConnectAsk] = useState<{ reason?: string } | null>(connect ?? null);
   // Looking at another machine, every call is answered by its daemon, through the hub.
@@ -401,18 +345,23 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const api = useMemo<Api>(() => showcase?.api ?? (token ? new Api(token, '', hostId) : new DemoApi()), [token, hostId, hostUp, showcase?.api]);
   const demo = api.demo;
-  const [hostsOpen, setHostsOpen] = useState(start === 'machines');
   // A machine that was removed (here or on another device) has nothing to show: back to the hub's own.
   useEffect(() => {
-    if (hostId && hostsLoaded && !host) onHost?.(null, hostsOpen ? 'machines' : undefined);
-  }, [hostId, hostsLoaded, host, onHost, hostsOpen]);
+    if (hostId && hostsLoaded && !host) onHost?.(null, window.location.hash.startsWith('#/settings/machines') ? 'machines' : undefined);
+  }, [hostId, hostsLoaded, host, onHost]);
+
+  // What this device last read from a machine stands in until the machine answers, so nothing jumps
+  // when the app starts over on it. Demo and showcase lists are not the hub's and are not kept.
+  const keepThreads = Boolean(token) && !showcase;
 
   const [teamDefinitions, setTeamDefinitions] = useState<TeamSummary[]>([]);
   const reloadTeams = useCallback(() => { if (!api.demo) void api.teams().then(setTeamDefinitions).catch(() => setTeamDefinitions([])); }, [api]);
   useEffect(reloadTeams, [reloadTeams]);
   const [draftTeam, setDraftTeam] = useState<string | null>(null);
   useEffect(() => setDraftTeam(null), [api]);
-  const [agents, setAgents] = useState<AgentInfo[]>([]);
+  const [agents, setAgents] = useState<AgentInfo[]>(() => (keepThreads ? cachedAgents(hostId) ?? [] : []));
+  /** Whether this machine's agents have been read: until then the sidebar marks rows from what this device last saw. */
+  const [agentsKnown, setAgentsKnown] = useState(false);
   /** CLIs on PATH that look like extra agents, offered in the picker. */
   const [discovered, setDiscovered] = useState<DiscoveredAgent[]>([]);
   /** Accounts of multi-account agents already signed in here, offered in the picker. */
@@ -421,27 +370,53 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   // Each project root and whether it was added from the page; and whether threads can be in no project.
   const [roots, setRoots] = useState<Array<{ path: string; removable: boolean }>>([]);
   const [scratchAvailable, setScratchAvailable] = useState(false);
-  // A new thread in no project: the hub gives it a scratch folder.
-  const [draftScratch, setDraftScratch] = useState(false);
+  // A new thread in no project: the hub gives it a scratch folder. What this machine was last left
+  // in opens there again, rather than snapping to its first choice.
+  const [draftScratch, setDraftScratch] = useState(() => !(typeof start === 'object' && 'draft' in start && start.draft.project !== undefined) && keepThreads && cachedDraft(hostId)?.scratch === true);
   const [projectDialog, setProjectDialog] = useState<'new' | 'roots' | null>(null);
   const applyWorkdirs = useCallback((c: WorkdirsConfig) => {
     setWorkdirs(c.workdirs);
-    setRoots(c.roots ?? c.workdirs.map((path) => ({ path, removable: false })));
+    setRoots(rootRows(c));
     setScratchAvailable(c.scratch === true);
   }, []);
   // The list last read from this machine stands in until the live one arrives: switching machines
-  // must not flash an empty sidebar. Demo and showcase lists are not the hub's and are not kept.
-  const keepThreads = Boolean(token) && !showcase;
+  // must not flash an empty sidebar.
   const [threads, setThreads] = useState<Thread[]>(() => (keepThreads ? cachedThreads(hostId)?.threads ?? [] : []));
   /** Whether there is any list to show yet, cached or live: until then an empty one means "not read", not "none". */
   const [threadsKnown, setThreadsKnown] = useState(() => !keepThreads || cachedThreads(hostId) !== null);
   const [sections, setSections] = useState<Section[]>([]);
   const [todos, setTodos] = useState<Todo[]>([]);
+  const [todosLoading, setTodosLoading] = useState(true);
+  const [todosError, setTodosError] = useState('');
+  // Her shape as this device last saw her, so she is on the first frame rather than popping in.
+  const [keptPet] = useState(() => (keepThreads ? cachedPet(hostId) : null));
+  const [petStatus, setPetStatus] = useState<PetStatus | null>(() => keptPet ? { installing: false, error: null, ...keptPet.status } : null);
+  const petBust = usePetBust(api, petStatus, keptPet?.bust ? { url: api.petFrame(keptPet.status.id, 'idle', 0), bust: keptPet.bust } : null);
+  useEffect(() => {
+    if (api.demo) return; let live = true;
+    // An older hub has no pets endpoint: the sidebar keeps its plain icon.
+    void api.pet().then(status => { if (live) setPetStatus(status); }).catch(() => undefined);
+    return () => { live = false; };
+  }, [api]);
   const [schedules, setSchedules] = useState<Schedule[]>([]);
   /** What the main area shows: a thread (or the blank one a new thread starts from), one of the hub's pages, or an extension's view. */
   // Those pages have addresses of their own, so a reload or a bookmark lands back on them.
   const [threadLink, setThreadLink] = useState(() => window.location.hash.startsWith('#/thread/') ? window.location.hash : null);
-  const [view, setView] = useState<MainView>(() => viewForHash(window.location.hash, Boolean(token)) ?? 'thread');
+  const [schedulePath, setSchedulePath] = useState(() => window.location.hash.startsWith('#/schedules/') ? window.location.hash.slice('#/schedules/'.length) : '');
+  const [machinePath, setMachinePath] = useState(() => window.location.hash.startsWith('#/machines/') ? window.location.hash.slice('#/machines/'.length) : '');
+  /** The desk drawer's tab in the address, so a reload lands with the drawer as it was left. */
+  // The assistant home puts its entries in this bar rather than a second bar of its own.
+  const [deskSlot, setDeskSlot] = useState<HTMLDivElement | null>(null);
+  const [deskPath, setDeskPath] = useState(() => /^#\/desk\/(desk|sessions|matters)$/.test(window.location.hash) ? window.location.hash.slice('#/desk/'.length) : '');
+  const [settingsPath, setSettingsPath] = useState(() => start === 'machines' ? 'machines' : window.location.hash.replace(/^#\/settings\/?/, ''));
+  // `list`: the phone's thread list was open, so closing settings goes back to it.
+  const settingsOrigin = useRef<{ view: MainView; thread: string | null; hash: string; scroll: number; pinned: boolean; entry: string; list: boolean } | null>(null);
+  // The hub's "back" (what the top-left button does), run when a back swipe reaches the history
+  // floor, and the address the app entry goes back to afterwards. See appHistory.ts.
+  const appBack = useRef<() => boolean>(() => false);
+  const appHref = useRef(window.location.pathname + window.location.search + window.location.hash);
+  useAppHistory(appBack, appHref);
+  const [view, setView] = useState<MainView>(() => start === 'machines' ? 'settings' : (typeof start === 'object' ? 'thread' : viewForHash(window.location.hash, Boolean(token)) ?? 'thread'));
   /** The address of the extension view asked for. Which view that is waits for the list of extensions. */
   const [extTarget, setExtTarget] = useState<string | null>(() => (viewForHash(window.location.hash, Boolean(token)) === 'ext' ? window.location.hash : null));
   /** The extension catalog and what is installed on the machine on screen; null until read. */
@@ -449,8 +424,12 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   /** How the list stream is doing, and when the thread list was last read: how extension views tell whether what they show may be stale. */
   const [connection, setConnection] = useState<ConnectionState>('reconnecting');
   const [observedAt, setObservedAt] = useState<string | null>(null);
+  const pinnedThreadIds = useRef(new Set<string>());
+  const pendingCreations = useRef(new Map<string, PendingThreadCreation>());
+  const optimistic = useOptimisticTurns();
   const threadFeed = useMemo(() => createThreadFeed(api, (list, at) => {
-    setThreads(list);
+    for (const thread of list) pinnedThreadIds.current.delete(thread.id);
+    setThreads(prev => mergeServerThreads(list, prev, pinnedThreadIds.current));
     setObservedAt(at);
     setThreadsKnown(true);
     if (keepThreads) rememberThreads(hostId, list, at ?? new Date().toISOString());
@@ -459,6 +438,11 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
     threadFeed.start();
     return () => threadFeed.dispose();
   }, [threadFeed]);
+  // The marks this device last saw on this machine stand in until its agents are read, so rows do
+  // not flash from text to icons on every switch.
+  const [keptMarks] = useState(() => (keepThreads ? cachedAgentMarks(hostId) : null));
+  const sidebarAgents = agentsKnown ? agents : keptMarks;
+  useEffect(() => { if (keepThreads && agentsKnown) rememberAgentMarks(hostId, agents); }, [keepThreads, agentsKnown, hostId, agents]);
   // Every machine's threads in one list. A device setting, so it stays on as the app starts over
   // on another machine; with no other machine there is nothing to merge.
   const [allHosts, setAllHosts] = useStoredFlag('calli.sidebar.allHosts');
@@ -476,9 +460,17 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
     // What this device last read stands in at once; the machines are asked again behind it.
     setElsewhere(targets.map((x): HostSource => {
       const kept = cachedThreads(x.id);
-      return { hostId: x.id, label: x.label, state: !x.online ? 'offline' : kept ? 'cached' : 'loading', at: kept?.at ?? null, threads: kept?.threads ?? [] };
+      return { hostId: x.id, label: x.label, state: !x.online ? 'offline' : kept ? 'cached' : 'loading', at: kept?.at ?? null, threads: kept?.threads ?? [], agents: cachedAgentMarks(x.id) };
     }));
     const update = (id: string | null, change: (s: HostSource) => HostSource) => setElsewhere((prev) => prev.map((s) => (s.hostId === id ? change(s) : s)));
+    // Agents change rarely: read once per machine, not every round.
+    for (const x of targets.filter((x) => x.online)) {
+      new Api(token, '', x.id).agents().then((list) => {
+        if (!alive) return;
+        rememberAgentMarks(x.id, list);
+        update(x.id, (s) => ({ ...s, agents: list }));
+      }, () => undefined);
+    }
     const read = () => {
       for (const x of targets.filter((x) => x.online)) {
         new Api(token, '', x.id).threads().then(
@@ -496,26 +488,106 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
     const timer = setInterval(() => { if (!document.hidden) read(); }, 20_000);
     return () => { alive = false; clearInterval(timer); };
   }, [merging, token, hostId, hostsKey]);
+  // This machine's agent sessions that are not threads yet, mixed into the list by their time.
+  // A page at a time (a machine can hold hundreds), refreshed on the daemon's own scan cadence
+  // while someone is looking; importing one makes it the thread it opens.
+  const [externalSessions, setExternalSessions] = useState<ExternalSession[]>([]);
+  const [externalCursor, setExternalCursor] = useState<string | null>(null);
+  const [externalLoaded, setExternalLoaded] = useState(0);
+  const [externalState, setExternalState] = useState<'off' | 'loading' | 'ready' | 'failed'>('off');
+  const [externalError, setExternalError] = useState<{ message: string; retry?: () => void } | null>(null);
+  const [importingExternal, setImportingExternal] = useState<string | null>(null);
+  const externalScope = api.demo ? 'demo' : hostId ?? '';
+  useEffect(() => {
+    // The merged every-machine view lists threads only; so does a machine that cannot be asked.
+    if (api.demo || merging) { setExternalSessions([]); setExternalCursor(null); setExternalLoaded(0); setExternalState('off'); return; }
+    let alive = true;
+    const read = async () => {
+      if (document.hidden) return;
+      setExternalState((old) => (old === 'off' ? 'loading' : old));
+      try {
+        const page = await api.localSessions(null, Math.max(externalLoaded, 60));
+        if (!alive) return;
+        setExternalSessions(page.sessions);
+        setExternalCursor(page.nextCursor);
+        setExternalLoaded(page.sessions.length);
+        setExternalState('ready');
+        setExternalError(null);
+      } catch (e) {
+        if (!alive || e instanceof AuthError) return;
+        setExternalState('failed');
+      }
+    };
+    void read();
+    const timer = setInterval(read, 60_000);
+    return () => { alive = false; clearInterval(timer); };
+    // `externalLoaded` grows only through "show more", which re-reads deliberately.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, externalScope, merging]);
+  const loadMoreExternal = () => {
+    if (!externalCursor) return;
+    setExternalState('loading');
+    api.localSessions(externalCursor)
+      .then((page) => {
+        setExternalSessions((prev) => {
+          const seen = new Set(prev.map((s) => `${s.agent}:${s.sessionId}`));
+          return [...prev, ...page.sessions.filter((s) => !seen.has(`${s.agent}:${s.sessionId}`))];
+        });
+        setExternalCursor(page.nextCursor);
+        setExternalLoaded((n) => n + page.sessions.length);
+        setExternalState('ready');
+      })
+      .catch(() => setExternalState('failed'));
+  };
+  const importExternal = (session: ExternalSession) => {
+    const key = `${session.agent}:${session.sessionId}`;
+    setExternalError(null);
+    setImportingExternal(key);
+    api.importSession(session.agent, session.sessionId)
+      .then((thread) => {
+        setThreads((prev) => [thread, ...prev.filter((t) => t.id !== thread.id)]);
+        setExternalSessions((prev) => prev.filter((s) => `${s.agent}:${s.sessionId}` !== key));
+        setSelectedId(thread.id);
+        setImportingExternal(null);
+      })
+      .catch((e) => {
+        setImportingExternal(null);
+        // A bad token ends the session; anything else is said beside the rows, where the click was.
+        if (e instanceof AuthError) handleError(e);
+        else setExternalError({ message: t('sidebar.externalFailed', session.title || session.cwd), retry: () => importExternal(session) });
+      });
+  };
   // Folders last chosen for members on each machine, offered first next time.
   const recentRemoteDirs = (host: string): string[] => { try { return JSON.parse(localStorage.getItem(`calli.collab.dirs.${host}`) ?? '[]'); } catch { return []; } };
   const rememberRemoteDir = (host: string, cwd: string) => localStorage.setItem(`calli.collab.dirs.${host}`, JSON.stringify([cwd, ...recentRemoteDirs(host).filter((d) => d !== cwd)].slice(0, 5)));
-  const [remotePick, setRemotePick] = useState<{ host: string; api: Api; machine: string; roots: string[]; selected: string; choose: (cwd: string) => void } | null>(null);
+  /** While set, the roots dialog stands in for the picker: its rows, with each root's own remove flag. */
+  const [remotePick, setRemotePick] = useState<{ host: string; api: Api; machine: string; roots: string[]; selected: string; manage: Array<{ path: string; removable: boolean }> | null; choose: (cwd: string) => void } | null>(null);
   // Instances on the other machines, for a collaboration led from this hub: each with that machine's folders.
-  const [remoteAgents, setRemoteAgents] = useState<Array<AgentInfo & { host: string; directories: string[] }>>([]);
+  const [remoteAgents, setRemoteAgents] = useState<Array<AgentInfo & { host: string; directories: string[]; name: string; machine: string }>>([]);
   useEffect(() => {
     if (hostId || !token || api.demo) { setRemoteAgents([]); return; }
     let alive = true;
     void Promise.all(hostsRef.current.filter((h) => h.status === 'online').map(async (h) => {
       const remote = new Api(token, '', h.id);
       const [list, config] = await Promise.all([remote.agents(), remote.workdirs()]).catch((): [AgentInfo[], { workdirs: string[] }] => [[], { workdirs: [] }]);
-      return list.filter((a) => a.available).map((a) => ({ ...a, id: `${a.id}@${h.id}`, label: `${a.label} · ${h.label}`, host: h.id, directories: config.workdirs }));
+      return list.filter((a) => a.available).map((a) => ({ ...a, id: `${a.id}@${h.id}`, name: a.label, machine: h.label, label: `${a.label} · ${h.label}`, host: h.id, directories: config.workdirs }));
     })).then((lists) => { if (alive) setRemoteAgents(lists.flat()); });
     return () => { alive = false; };
   }, [token, hostId, hostsKey, api]);
+  /** A machine's folder list changed from the page: the open picker and every cached agent of that
+      machine carry it on, so the next picker starts from the fresh list instead of a stale copy. */
+  const applyRemoteWorkdirs = useCallback((host: string, config: WorkdirsConfig) => {
+    setRemotePick((p) => (p && p.host === host ? { ...p, roots: config.workdirs } : p));
+    setRemoteAgents((list) => withWorkdirs(list, host, config));
+  }, []);
+  /** The machine's own rows for the roots dialog, which then stands in for the picker until closed. */
+  const openRemoteRoots = (host: string, config: WorkdirsConfig) => {
+    applyRemoteWorkdirs(host, config);
+    setRemotePick((p) => (p && p.host === host ? { ...p, manage: rootRows(config) } : p));
+  };
   /** Bumped by daemon broadcasts, so the open plan page reloads. */
   const [personal, setPersonal] = useState<PersonalSettings | null>(null);
   const [personalError, setPersonalError] = useState('');
-  const [pushSettingsOpen, setPushSettingsOpen] = useState(false);
   const reloadPersonal = useCallback(() => {
     if (api.demo) return; setPersonalError('');
     void api.personalSettings().then(setPersonal).catch(e => setPersonalError(String(e)));
@@ -524,8 +596,26 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   const [todosKey, setTodosKey] = useState(0);
   /** The same, for the open scheduled-task page. */
   const [schedulesKey, setSchedulesKey] = useState(0);
-  const [selectedId, setSelectedId] = useState<string | null>(typeof start === 'object' ? start.thread : showcase?.initialThreadId ?? null);
-  const [singleSegmentId, setSingleSegmentId] = useState<string | null>(null);
+  // Explicit navigation wins even when the startup preference or thread list arrives late.
+  const startupPending = useRef(!demo && !showcase && start === undefined && !window.location.hash);
+  const [startupSettings, setStartupSettings] = useState<GeneralSettings | null>(null);
+  const [selectedId, setSelectedIdState] = useState<string | null>(typeof start === 'object' && 'thread' in start ? start.thread : showcase?.initialThreadId ?? null);
+  // The thread on screen, kept in sync both on render and synchronously inside setSelectedId so
+  // fast async flows (e.g. optimistic creation settling before React commits) never read stale ids.
+  const shownThread = useRef<string | null>(selectedId);
+  shownThread.current = selectedId;
+  const setSelectedId = useCallback((id: string | null) => {
+    startupPending.current = false;
+    shownThread.current = id;
+    setSelectedIdState(id);
+  }, []);
+  useEffect(() => {
+    if (api.demo || !startupPending.current) return;
+    let live = true;
+    void api.generalSettings().then(value => { if (live) setStartupSettings(value); })
+      .catch(() => { if (live) setStartupSettings({ startupPage: 'new-thread', autoArchiveDays: null }); });
+    return () => { live = false; };
+  }, [api]);
   const [coordination, setCoordination] = useState<Coordination | null>(null);
   const memberDefaultsKey = hostId ? `${MEMBER_DEFAULTS_KEY}:${hostId}` : MEMBER_DEFAULTS_KEY;
   const [memberDefaults, setMemberDefaults] = useState(() => savedMemberDefaults(memberDefaultsKey));
@@ -540,11 +630,18 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   const [historyRevision, setHistoryRevision] = useState(0);
   /** Bumped when an edit replaced the conversation, so the page is read again from its start. */
   const [historyEpoch, setHistoryEpoch] = useState(0);
-  const [draftAgent, setDraftAgent] = useState('');
-  const [draftCwd, setDraftCwd] = useState('');
-  // A new thread may start in a git worktree of its directory; offered only when the directory is in a repository.
-  const [draftWorktree, setDraftWorktree] = useState(false);
+  // A new thread opens where this machine's last one was left: the choice this device kept stands
+  // until the machine's own answer says otherwise.
+  const keptDraft = keepThreads ? cachedDraft(hostId) : null;
+  const explicitDraftProject = typeof start === 'object' && 'draft' in start ? start.draft.project : undefined;
+  const [draftAgent, setDraftAgent] = useState(() => keptDraft?.agent ?? '');
+  const [draftCwd, setDraftCwd] = useState(() => explicitDraftProject ?? keptDraft?.cwd ?? '');
+  // Restoring a workspace restores its exact selection, never a removed read attachment.
+  const [draftWorktree, setDraftWorktree] = useState(() => explicitDraftProject === undefined && !keptDraft?.scratch && keptDraft?.worktree === true);
   const [worktreeOffer, setWorktreeOffer] = useState<{ cwd: string; branch: string | null; changes: number } | null>(null);
+  // A new thread beside an existing one: its exact directory and worktree, until another directory is picked.
+  const [draftBeside, setDraftBeside] = useState<BesideDraft | null>(() => explicitDraftProject === undefined ? keptDraft?.beside ?? null : null);
+  const beside = draftBeside?.cwd === draftCwd && !draftScratch && !draftTeam ? draftBeside : null;
   const [draftSectionId, setDraftSectionId] = useState<string | null>(null);
   const [draftWorkMode, setDraftWorkMode] = useState<WorkMode>('execute');
   const [modeBusy, setModeBusy] = useState(false);
@@ -552,21 +649,40 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   const [draftWriting, setDraftWriting] = useState<WritingStage | null>(null);
   const [writingBusy, setWritingBusy] = useState(false);
   const [draftPermission, setDraftPermission] = useState('auto_edit');
-  const [draftModel, setDraftModel] = useState<string | null>(null);
-  const [draftEffort, setDraftEffort] = useState<string | null>(null);
-  const [draftSpeed, setDraftSpeed] = useState<string | null>(null);
-  const [modelsByAgent, setModelsByAgent] = useState<Record<string, ModelOption[]>>({});
+  const modelPreferences = useModelPreferences(api, error => setError(message(error)));
+  const [modelsByAgent, setModelsByAgent] = useState<Record<string, ModelOption[]>>(() => (keepThreads ? cachedModels(hostId) ?? {} : {}));
+  const draftCaps = agents.find(agent => agent.id === draftAgent)?.capabilities;
+  const draftChoice = fitDraftModelPreference(modelPreferences.preferences[draftAgent] ?? EMPTY_MODEL_PREFERENCE,
+    modelsByAgent[draftAgent] ?? [], draftCaps?.effortLevels ?? [], Boolean(draftCaps?.speed));
+  const { model: draftModel, effort: draftEffort, speed: draftSpeed } = draftChoice;
+  const consumeDraftWarmup = useDraftWarmup(api, !selectedId && view === 'thread' && !draftTeam && !draftWorktree && !beside?.worktree
+    && !draftCollaboration && !draftWriting && draftAgent && draftCaps?.prewarm && modelPreferences.status === 'ready'
+    && (draftCwd || draftScratch) ? {
+      agent: draftAgent, cwd: draftScratch ? '' : draftCwd, scratch: draftScratch,
+      permissionMode: draftPermission, workMode: draftWorkMode,
+      model: draftModel, effort: draftEffort, speed: draftSpeed,
+    } : null);
   const modelVersions = useRef<Record<string, number>>({});
   const [commandsByKey, setCommandsByKey] = useState<Record<string, SlashCommand[]>>({});
   const [drawer, setDrawer] = useState(start === 'list');
-  const [sidebarWidth, setSidebarWidth] = useState(() => {
-    if (showcase) return savedSidebarWidth(null);
+  const [chosenSidebarWidth, setSidebarWidth] = useState<number | null>(() => {
+    if (showcase) return null;
     try {
       return savedSidebarWidth(window.localStorage.getItem(SIDEBAR_WIDTH_KEY));
     } catch {
-      return savedSidebarWidth(null);
+      return null;
     }
   });
+  // Without a dragged width the list follows the window. The state changes only when the width it
+  // gives does, so resizing the window does not render the app on every frame.
+  const [fittedSidebarWidth, setFittedSidebarWidth] = useState(() => defaultSidebarWidth(window.innerWidth));
+  useEffect(() => {
+    if (chosenSidebarWidth !== null) return;
+    const fit = () => setFittedSidebarWidth(defaultSidebarWidth(window.innerWidth));
+    window.addEventListener('resize', fit);
+    return () => window.removeEventListener('resize', fit);
+  }, [chosenSidebarWidth]);
+  const sidebarWidth = chosenSidebarWidth ?? fittedSidebarWidth;
   const [sidebarDrag, setSidebarDrag] = useState<{ pointerId: number; startX: number; startWidth: number } | null>(null);
   const rememberSidebarWidth = useCallback((width: number) => {
     if (showcase) return;
@@ -644,7 +760,7 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
     const onKey = (e: KeyboardEvent) => {
       if (e.code === 'KeyS' && e.shiftKey && (e.metaKey || e.ctrlKey) && !e.altKey) {
         e.preventDefault();
-        toggleSidebar();
+        if (!document.querySelector('.settings-page')) toggleSidebar();
       }
     };
     window.addEventListener('keydown', onKey);
@@ -653,24 +769,26 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   const listOpen = drawer && compact;
   useListSwipe(compact, listOpen, setDrawer);
   const [confirmSignOut, setConfirmSignOut] = useState(false);
-  /** Where the settings menu opened from, while it is open. */
-  const [settingsAt, setSettingsAt] = useState<{ x: number; y: number } | null>(null);
-  const [appearance, setAppearance, theme] = useAppearance(showcase ? 'calli.showcase.appearance' : undefined, showcase ? { mode: showcase.theme, palette: 'paper' } : undefined);
-  const [appearanceOpen, setAppearanceOpen] = useState(false);
+  const [appearance, setAppearance, theme] = useAppearance(showcase ? 'calli.showcase.appearance' : undefined, showcase ? { mode: showcase.theme, palette: 'pure' } : undefined);
   // An error belongs to the thread (or new-thread page) it happened in, so other threads stay clean.
   // The closure keeps the thread that was open when the failing request started.
   const [errorState, setErrorState] = useState<{ text: string; thread: string | null } | null>(null);
   const setError = (text: string | null) => setErrorState(text ? { text, thread: selectedId } : null);
   const error = errorState && errorState.thread === selectedId ? errorState.text : null;
-  const [toast, setToast] = useState<ToastState | null>(null);
+  // What a thread is busy with that has no trace of its own yet (naming it, copying it): a quiet
+  // line by its title until the result lands. Confirmations that the screen already shows are not said.
+  const [busyLine, setBusyLine] = useState<{ threadId: string; message: string } | null>(null);
+  // A thread just archived: its row is gone, so the undo is offered where the row was noticed.
+  const [archivedUndo, setArchivedUndo] = useState<{ thread: Thread; nonce: number } | null>(null);
+  // The daemon serves a newer build than the page runs: a row under the header offers the reload.
+  const [newVersion, setNewVersion] = useState(false);
   const [showDirPicker, setShowDirPicker] = useState(false);
-  const [archiveOpen, setArchiveOpen] = useState(false);
   const [archiveKey, setArchiveKey] = useState(0);
-  const [importOpen, setImportOpen] = useState(false);
   const [statusOpen, setStatusOpen] = useState(false);
   const [termOpen, setTermOpen] = useState(false);
   // Minimized keeps the connection: coming back shows the same desktop at once, without reconnecting.
   const [desktop, setDesktop] = useState<'closed' | 'open' | 'minimized'>('closed');
+  const [desktopControl, setDesktopControl] = useState(true);
   // Whether the machine shows a desktop (a VNC server runs on it): its entries appear only then.
   const [hasDesktop, setHasDesktop] = useState(false);
   useEffect(() => {
@@ -685,14 +803,14 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   }, [api, demo]);
   /** The terminal a login started; null attaches to the newest live one. */
   const [terminalTarget, setTerminalTarget] = useState<string | null>(null);
-  /** The agent whose plan usage the quota panel shows. */
-  /** The quota dashboard, over every agent that can report usage. */
-  const [handoverSettingsOpen, setHandoverSettingsOpen] = useState(false);
-  const [quotaOpen, setQuotaOpen] = useState(false);
   const [observabilityTab, setObservabilityTab] = useState<'usage' | 'diagnostics'>('usage');
   const [observabilityFocus, setObservabilityFocus] = useState<string | undefined>(undefined);
   // Bumped on every visit so the page opens on the requested tab, even when it is already showing.
   const [observabilityKey, setObservabilityKey] = useState(0);
+  // Bumped on every visit so the page opens on its list, even when it is already showing.
+  const [machineKey, setMachineKey] = useState(0);
+  /** The thread the machines page was opened from; the browser's back returns to it. */
+  const machinesOrigin = useRef<string | null>(null);
   /** Other agent CLIs found on this host, added from the settings menu — not the picker. */
   const [addAgentOpen, setAddAgentOpen] = useState(false);
   const [onboardOpen, setOnboardOpen] = useState(false);
@@ -710,40 +828,73 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   // Text handed back to the composer: messages that were waiting when the user pressed stop.
   const [restore, setRestore] = useState<{ text: string; nonce: number; mentions?: AgentMention[] } | null>(null);
   // Text quoted out of a message by selecting it.
-  const composerDraftKey = hostId ? `host:${hostId}:${selectedId ?? (draftTeam ? `new:team:${draftTeam}` : 'new')}` : selectedId ?? (draftTeam ? `new:team:${draftTeam}` : 'new');
+  const [handoffTarget, setHandoffTarget] = useState<HandoffTarget | null>(null);
+  const handoffActive = Boolean(selectedId && handoffTarget?.thread.id === selectedId);
+  const composerDraftKey = handoffActive ? (hostId ? `host:${hostId}:handoff:${selectedId}` : `handoff:${selectedId}`) : (hostId ? `host:${hostId}:${selectedId ?? (draftTeam ? `new:team:${draftTeam}` : 'new')}` : selectedId ?? (draftTeam ? `new:team:${draftTeam}` : 'new'));
+  const draftKeys = useDraftKeys();
+  const [draftGeneration, setDraftGeneration] = useState(0);
+  const draftGenerationRef = useRef(0);
+  const composerScope = JSON.stringify([composerDraftKey, draftGeneration]);
+  const composerScopeRef = useRef(composerScope); composerScopeRef.current = composerScope;
   const [noteSignal, setNoteSignal] = useState<{ draftKey: string; note: DraftNote & { nonce: number } } | null>(null);
+  const pendingNoteId = useRef<string | null>(null);
+  pendingNoteId.current = noteSignal?.note.id ?? null;
+  const [messageReference, setMessageReference] = useState<{ scope: string; value: ContextReference; nonce: number } | null>(null);
+  const [assistantMessage, setAssistantMessage] = useState<MessageSnapshot | null>(null);
+  const messageAssistantApi = useMemo(() => hostId === null ? api : new Api(token), [api, hostId, token]);
+  const messageSnapshot = async (text: string, turnId: string, threadId?: string): Promise<MessageSnapshot> => {
+    const source = await api.thread(threadId ?? selectedId!);
+    return { text, turnId, sourceId: source.id, title: host ? `${host.label} · ${source.title}` : source.title, path: source.cwd };
+  };
   const consumeNote = useCallback((id: string) => {
     setNoteSignal((current) => current?.note.id === id ? null : current);
   }, []);
   // Where each noted passage stands in the conversation, for as long as its note waits in the box.
   const noteRanges = useRef(new Map<string, Range>());
+  const notesByTarget = useRef(new Map<string, DraftNote[]>());
   const [noteMarks, setNoteMarks] = useState<NoteMark[]>([]);
   // Notes waiting in the box, and a tick each time one is picked out of the file panel — the phone's
   // full-screen page cannot show the box, so it counts them at its foot instead.
   const [noteCount, setNoteCount] = useState(0);
+  const [notesTick, setNotesTick] = useState(0);
   const [filesNotePulse, setFilesNotePulse] = useState(0);
-  const onNotesChange = useCallback((notes: DraftNote[]) => {
-    const ranges = noteRanges.current;
-    for (const id of [...ranges.keys()]) if (!notes.some((n) => n.id === id)) ranges.delete(id);
-    setNoteCount(notes.length);
-    setNoteMarks(notes.flatMap((n, i) => {
-      const range = ranges.get(n.id);
-      return range ? [{ id: n.id, n: i + 1, range }] : [];
-    }));
+  const onNotesChangeFor = useCallback((target: string, notes: DraftNote[]) => {
+    if (notes.length) notesByTarget.current.set(target, notes);
+    else notesByTarget.current.delete(target);
+    const allIds = new Set<string>();
+    const marks: NoteMark[] = [];
+    let total = 0;
+    for (const list of notesByTarget.current.values()) {
+      total += list.length;
+      list.forEach((n, i) => {
+        allIds.add(n.id);
+        const range = noteRanges.current.get(n.id);
+        if (range) marks.push({ id: n.id, n: i + 1, range });
+      });
+    }
+    for (const id of [...noteRanges.current.keys()]) if (!allIds.has(id) && id !== pendingNoteId.current) noteRanges.current.delete(id);
+    setNoteCount(total); setNotesTick((v) => v + 1); setNoteMarks(marks);
   }, []);
+  const onNotesChange = useCallback((notes: DraftNote[]) => onNotesChangeFor(composerDraftKey, notes), [composerDraftKey, onNotesChangeFor]);
+  const quotedImageNumbers = useMemo(() => quotedImageNumbersOf(notesByTarget.current.get(composerDraftKey) ?? []), [composerDraftKey, notesTick]);
+  const quoteImage = useCallback((image: NoteImage) => setNoteSignal({ draftKey: composerDraftKey, note: makeImageNote(image) }), [composerDraftKey]);
+  useEffect(() => () => onNotesChangeFor(composerDraftKey, []), [composerDraftKey, onNotesChangeFor]);
   // The passage a side chat was opened for, if one is open.
   const [sideAsk, setSideAsk] = useState<{ text: string; nonce: number; source?: Thread } | null>(null);
   // A message waiting for the user to confirm sending into a session the terminal also used.
-  const [pendingSend, setPendingSend] = useState<{ text: string; images: PreparedImage[]; videos?: PreparedVideo[]; mentions?: AgentMention[]; resolve: () => void; reject: (e: unknown) => void } | null>(null);
+  const [pendingSend, setPendingSend] = useState<{ text: string; images: PreparedImage[]; videos?: PreparedVideo[]; mentions?: AgentMention[]; references: string[]; resolve: () => void; reject: (e: unknown) => void } | null>(null);
   const [pageHidden, setPageHidden] = useState(() => document.hidden);
   const baseTitle = useRef(document.title);
-  const seenThreads = useRef<Thread[] | null>(null);
 
-  const voice = useVoiceSession(api, selectedId, hostId);
-  const timeline = useMemo(() => buildTimeline(events,
+  const voice = useVoiceSession(api, isOptimisticThreadId(selectedId) ? null : selectedId, hostId);
+  const displayEvents = useMemo(() => mergeOptimisticEvents(events, optimistic.turns, selectedId), [events, optimistic.turns, selectedId]);
+  const timeline = useMemo(() => buildCachedTimeline(displayEvents,
     voice.state.messagesThreadId === selectedId ? voice.state.messages : []),
-  [events, selectedId, voice.state.messages, voice.state.messagesThreadId]);
+  [displayEvents, selectedId, voice.state.messages, voice.state.messagesThreadId]);
   const turnPreviewMap = useMemo(() => turnPreviews(timeline.items), [timeline.items]);
+  // The newest turn's plan sits in the top bar, so the conversation does not show it twice.
+  const topPlan = useMemo(() => currentPlan(timeline.items), [timeline.items]);
+  const threadItems = useMemo(() => topPlan ? timeline.items.filter((item) => item !== topPlan) : timeline.items, [timeline.items, topPlan]);
   /** The thread's native goal. Live events say it when they can; otherwise what the hub last said. */
   const [goalFetched, setGoalFetched] = useState<GoalView | null>(null);
   const goalView = useMemo(() => {
@@ -757,14 +908,41 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   const lastSent = useMemo(() => {
     for (let i = timeline.items.length - 1; i >= 0; i--) {
       const item = timeline.items[i];
-      if (item.kind === 'user' && !item.coordination && !item.key.startsWith('voice:')) return { turnId: item.turnId, text: item.text };
+      if (item.kind === 'user' && !item.coordination && !item.optimistic && !item.key.startsWith('voice:')) return { turnId: item.turnId, text: item.text };
     }
     return null;
   }, [timeline.items]);
   const selected = threads.find((t) => t.id === selectedId) ?? null;
-  const latestSegment = selected ? latestHandoverThread(selected, threads) : null;
-  const viewingEarlier = Boolean(selected && latestSegment && latestSegment.id !== selected.id);
-  const mergedHandover = !api.demo && singleSegmentId !== selectedId && Boolean(selected?.handover?.mode === 'continue' || viewingEarlier);
+  // A thread address opened before the list arrives keeps the thread's shape, not a new thread's, so nothing jumps.
+  const threadPending = !selected && (Boolean(threadLink) || (Boolean(selectedId) && !threadsKnown));
+  // Her own conversation is told apart by the hub's answer, never by its agent or title.
+  const [routerThreadId, setRouterThreadId] = useState<string | null>(() => (api.demo ? null : cachedRouterThreadId(api.host)));
+  useEffect(() => {
+    if (api.demo) { setRouterThreadId(null); return; }
+    let live = true;
+    const cached = cachedRouterThreadId(api.host);
+    if (cached) setRouterThreadId(current => current ?? cached);
+    void api.petRouter().then(router => {
+      if (!live) return;
+      rememberRouterThreadId(api.host, router.threadId);
+      setRouterThreadId(router.threadId);
+    }).catch(() => undefined);
+    return () => { live = false; };
+  }, [api, threads.length]);
+  const onRouterThread = Boolean(selected && routerThreadId === selected.id);
+  // Her portrait heads the conversation; once it scrolls away the title carries her face instead.
+  const [portraitAway, setPortraitAway] = useState(false);
+  const routerTitle = portraitAway && petBust
+    ? <span className="topbar-pet"><PetBustImage bust={petBust} height={22} slot={22} /><span>{t('pet.name')}</span></span>
+    : t('pet.name');
+  const selectDraftAgent = (id: string, list = agents) => {
+    const caps = list.find(item => item.id === id)?.capabilities;
+    setDraftAgent(id);
+    setDraftWorkMode('execute');
+    if (caps) setDraftPermission(startingPermission(caps));
+  };
+  // Returning to the new-thread page also picks up choices made on another device.
+  useEffect(() => { if (!selectedId) void modelPreferences.refresh(); }, [selectedId]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     let cancelled = false;
     if (!api || !selected?.coordination) { setCoordination(null); return; }
@@ -772,11 +950,14 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
     return () => { cancelled = true; };
   }, [api, selectedId, threads]);
   useEffect(() => { setAgentsOpen(false); setDraftCollaboration(false); setCollaborationDirectories([]); }, [selectedId, hostId]);
+  const onSettings = view === 'settings';
+  const onDesk = view === 'desk' && !selectedId;
   const onTodos = view === 'todos' && !selectedId;
   const onSchedules = view === 'schedules' && !selectedId;
   const onActivity = view === 'activity' && !selectedId;
   const onAgents = view === 'agents' && !selectedId;
   const onObservability = view === 'observability' && !selectedId;
+  const onMachines = view === 'machines';
   const onTeams = view === 'teams' && !selectedId;
   const onSkills = view === 'skills' && !selectedId;
   const onMcp = view === 'mcp' && !selectedId;
@@ -786,7 +967,7 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   const extOpen = onExt && extensions && extTarget ? resolveExtensionRoute(extTarget, extensions) : null;
   const extName = extOpen ? extensions?.find((e) => e.manifest.id === extOpen.extensionId)?.manifest.name[locale()] ?? extOpen.extensionId : '';
   /** The name of the page the main area shows instead of a thread, for the top bar; null on a thread. */
-  const viewTitle = onObservability ? t('obs.title') : onAgents ? t('agents.title') : onTeams ? t('teams.title') : onTodos
+  const viewTitle = onSettings ? t('sidebar.settings') : onDesk ? t('desk.title') : onObservability ? t('obs.title') : onMachines ? t('hosts.machines') : onAgents ? t('agents.title') : onTeams ? t('teams.title') : onTodos
     ? t('todos.title')
     : onSchedules
       ? t('sidebar.schedules')
@@ -802,12 +983,20 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
                 ? (extOpen?.view.title[locale()] ?? '')
                 : null;
   const onPage = viewTitle !== null;
+  useEffect(() => { if (handoffTarget && (onPage || selectedId !== handoffTarget.thread.id)) setHandoffTarget(null); }, [handoffTarget, onPage, selectedId]);
   // What an extension view is handed: the summaries of the threads the page holds, and how fresh they are.
   const connectionShown: ConnectionState = api.demo || (host && !hostUp) ? 'offline' : connection;
-  const workSources = useWorkSources(api, extensions, Boolean(selectedId) || onExt, onExt ? extOpen?.extensionId : undefined, selectedId ?? undefined);
+  const workSources = useWorkSources(api, extensions, (Boolean(selectedId) && !isOptimisticThreadId(selectedId)) || onExt, onExt ? extOpen?.extensionId : undefined, selectedId && !isOptimisticThreadId(selectedId) ? selectedId : undefined);
+  const machineSources = useMemo<HostSource[]>(() => [{
+    hostId, label: host?.label ?? t('hosts.local'), threads, agents: sidebarAgents,
+    state: connectionShown === 'offline' ? 'offline' : connectionShown === 'live' ? 'live' : threadsKnown ? 'cached' : 'loading',
+    at: observedAt ?? (keepThreads ? cachedThreads(hostId)?.at ?? null : null),
+  }, ...(merging ? elsewhere : [])], [hostId, host?.label, threads, sidebarAgents, connectionShown, threadsKnown, observedAt, keepThreads, merging, elsewhere]);
   const extInputs = useMemo(
-    () => (onExt ? { workSources, threads: threadSummaries(threads, selectedId), connection: connectionShown, observedAt: api.demo ? null : observedAt, agents, extension: extensions?.find(e => e.manifest.id === extOpen?.extensionId) ?? null } : null),
-    [workSources, onExt, threads, selectedId, connectionShown, observedAt, agents, api.demo, extensions, extOpen?.extensionId],
+    () => (onExt ? { workSources, threads: machineSummaries(machineSources, selectedId, merging),
+      machines: machineSources.map((source): MachineState => ({ id: source.hostId, label: source.label, state: source.state, observedAt: source.at })),
+      connection: connectionShown, observedAt: api.demo ? null : observedAt, agents, extension: extensions?.find(e => e.manifest.id === extOpen?.extensionId) ?? null } : null),
+    [workSources, onExt, machineSources, merging, selectedId, connectionShown, observedAt, agents, api.demo, extensions, extOpen?.extensionId],
   );
 
   // An extension view that is not there (never installed, removed, switched off, or an address
@@ -849,11 +1038,12 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   const extWant = onExt ? (extOpen ? extensionHash(extOpen) : extTarget ?? '') : '';
   useEffect(() => {
     if (threadLink) return;
-    const want = onObservability ? OBSERVABILITY_HASH : onAgents ? AGENTS_HASH : onTeams ? TEAMS_HASH : onTodos ? TODOS_HASH : onSchedules ? SCHEDULES_HASH : onActivity ? ACTIVITY_HASH : onSkills ? SKILLS_HASH : onMcp ? MCP_HASH : onExtensions ? EXTENSIONS_HASH : extWant;
+    const want = onSettings ? `#/settings${settingsPath ? `/${settingsPath}` : ''}` : onDesk ? `${DESK_HASH}${deskPath ? `/${deskPath}` : ''}` : onObservability ? OBSERVABILITY_HASH : onMachines ? `${MACHINES_HASH}${machinePath ? `/${machinePath}` : ''}` : onAgents ? AGENTS_HASH : onTeams ? TEAMS_HASH : onTodos ? TODOS_HASH : onSchedules ? `${SCHEDULES_HASH}${schedulePath ? `/${schedulePath}` : ''}` : onActivity ? ACTIVITY_HASH : onSkills ? SKILLS_HASH : onMcp ? MCP_HASH : onExtensions ? EXTENSIONS_HASH : extWant;
     if (window.location.hash !== want) {
       window.history.replaceState(window.history.state, '', want || window.location.pathname + window.location.search);
     }
-  }, [onObservability, onAgents, onTeams, onTodos, onActivity, onSkills, onSchedules, onMcp, onExtensions, extWant, threadLink]);
+    appHref.current = window.location.pathname + window.location.search + window.location.hash;
+  }, [schedulePath, machinePath, deskPath, onSettings, settingsPath, onDesk, onObservability, onMachines, onAgents, onTeams, onTodos, onActivity, onSkills, onSchedules, onMcp, onExtensions, extWant, threadLink]);
 
   // Whether the directory a new thread would start in is a git repository. Asked once per directory picked.
   useEffect(() => {
@@ -876,21 +1066,40 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   // An address typed or followed while the page is open. Signing in or out changes what may be
   // opened, so the listener is renewed with the token.
   useEffect(() => {
-    const onHash = () => {
+    const onHash = (event: HashChangeEvent) => {
+      // A landing on the history floor is the back gesture, not an address followed (appHistory.ts).
+      if (isBounce()) return;
       const hash = window.location.hash;
-      if (hash.startsWith('#/thread/')) { setThreadLink(hash); return; }
-      setThreadLink(null);
-      const next = viewForHash(hash, Boolean(token));
-      if (!next) return;
-      // An address no enabled extension claims is let through too: it lands on the thread view.
-      setSelectedId(null);
-      setView(next);
-      if (next === 'ext') setExtTarget(hash);
-      setDrawer(false);
+      const apply = () => {
+        startupPending.current = false;
+        window.history.replaceState(window.history.state, '', hash || window.location.pathname + window.location.search);
+        if (hash.startsWith('#/thread/')) { setThreadLink(hash); return; }
+        setThreadLink(null);
+        const next = viewForHash(hash, Boolean(token));
+        if (!next) {
+          // Back to a plain thread address. The settings origin may already have restored the
+          // view while a close was still landing (the origin is consumed on first render away
+          // from settings), so keep whatever is already a thread view and only replace a page.
+          const origin = settingsOrigin.current;
+          setView(v => v === 'thread' ? v : origin?.view ?? 'thread');
+          if (origin?.thread) setSelectedId(origin.thread);
+          setDrawer(false);
+          return;
+        }
+        if (next !== 'settings') setSelectedId(null);
+        setView(next);
+        if (next === 'schedules') setSchedulePath(hash.startsWith('#/schedules/') ? hash.slice('#/schedules/'.length) : '');
+      if (next === 'machines') setMachinePath(hash.startsWith('#/machines/') ? hash.slice('#/machines/'.length) : '');
+        if (next === 'desk') setDeskPath(hash.startsWith(`${DESK_HASH}/`) ? hash.slice('#/desk/'.length) : '');
+        if (next === 'settings') setSettingsPath(hash.replace(/^#\/settings\/?/, ''));
+        if (next === 'ext') setExtTarget(hash);
+        setDrawer(false);
+      };
+      if (!navigate(apply)) window.history.replaceState(window.history.state, '', event.oldURL);
     };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
-  }, [token]);
+  }, [token, navigate]);
 
   // Both spellings of the thread's directory; kept stable so the thread view is not re-rendered for nothing.
   const threadRoots = useMemo(() => (selected ? [selected.cwd, selected.cwdReal] : []), [selected?.cwd, selected?.cwdReal]);
@@ -930,7 +1139,20 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   }, [timeline, planSkip]);
   const waitingOn = waiting[0] ?? null;
 
-  const topLevelThreads = useMemo(() => threads.filter((t) => !t.coordination || t.coordination.rootId === t.id || !threads.some((r) => r.id === t.coordination!.rootId)), [threads]);
+  const topLevelThreads = useMemo(() => ownRows(threads), [threads]);
+  // Her conversation is reached through her, from the sidebar's own row and the desk, not listed twice.
+  const listedThreads = useMemo(() => routerThreadId ? topLevelThreads.filter((t) => t.id !== routerThreadId) : topLevelThreads, [topLevelThreads, routerThreadId]);
+
+  useEffect(() => {
+    if (!startupPending.current || !startupSettings) return;
+    if (startupSettings.startupPage === 'recent-thread' && !observedAt) return;
+    startupPending.current = false;
+    if (startupSettings.startupPage === 'recent-thread') {
+      const recent = topLevelThreads.filter(thread => !thread.archivedAt)
+        .reduce<Thread | null>((latest, thread) => !latest || thread.updatedAt > latest.updatedAt ? thread : latest, null);
+      if (recent) { shownThread.current = recent.id; setSelectedIdState(recent.id); setDrawer(false); }
+    }
+  }, [startupSettings, observedAt, topLevelThreads]);
 
   // Members are listed under their lead in the sidebar, not as threads of their own.
   const teamMembers = useMemo(() => {
@@ -940,30 +1162,25 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
     }
     return byLead;
   }, [threads]);
+  const forkMembers = useMemo(() => forkGroupsByRoot(threads), [threads]);
 
-  // A takeover under way, from the button on a turn that failed because the plan ran out.
+  // A lightweight fork continuation under way, from the button on a turn that failed because the plan ran out.
   const [takingOver, setTakingOver] = useState(false);
+  const [takeoverTarget, setTakeoverTarget] = useState<{ threadId: string; target: HandoverTarget | null } | null>(null);
+  // Arming or cancelling a "wait for the quota and continue" watch on that same turn.
+  const [resumeBusy, setResumeBusy] = useState(false);
+  const [autoRetryBusy, setAutoRetryBusy] = useState(false);
+  const [advanceBusy, setAdvanceBusy] = useState(false);
   const scrollerRef = useRef<HTMLDivElement>(null);
-  // Whether the margin beside the conversation is wide enough to hold the team's card.
   const mainRef = useRef<HTMLElement>(null);
-  const [roomy, setRoomy] = useState(false);
-  useEffect(() => {
-    const el = mainRef.current;
-    if (!el) return;
-    const read = () => {
-      const column = parseFloat(getComputedStyle(el).getPropertyValue('--content-w')) || 760;
-      setRoomy((el.clientWidth - column) / 2 >= 272);
-    };
-    read();
-    const watch = new ResizeObserver(read);
-    watch.observe(el);
-    return () => watch.disconnect();
-  });
+  useChatChromeOverlap(mainRef, true);
+  useIosStatusBarReset(`${selectedId ?? ''}:${view}:${listOpen}:${theme}`);
   const [agentsStart, setAgentsStart] = useState<string | null>(null);
   const stickToBottom = useRef(true);
-  // The thread on screen, for answers that arrive after the user has moved on.
-  const shownThread = useRef<string | null>(null);
-  shownThread.current = selectedId;
+  const [jump, setJump] = useState<{ threadId: string; turnId: string } | null>(null);
+  const readingPosition = useReadingPosition(scrollerRef, stickToBottom, selectedId, events, `${historyEpoch}:${onSettings}`, Boolean(jump));
+  const shownApi = useRef(api);
+  shownApi.current = api;
   // Whether the user has a hand on the scroller, and when they last did.
   const gesture = useRef({ held: false, at: 0 });
 
@@ -1004,12 +1221,23 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
     void reloadExtensions();
     return () => { extensionRequest.current++; };
   }, [reloadExtensions]);
-  const reloadTodos = useCallback(() => api?.todos().then(setTodos).catch(() => undefined), [api]);
+  const todosRequest = useRef(0);
+  const reloadTodos = useCallback(async () => {
+    const request = ++todosRequest.current;
+    try {
+      const value = await api.todos();
+      if (request === todosRequest.current) { setTodos(value); setTodosError(''); }
+    } catch (e) { if (request === todosRequest.current) setTodosError(String(e)); }
+    finally { if (request === todosRequest.current) setTodosLoading(false); }
+  }, [api]);
+  useEffect(() => {
+    setTodosLoading(true); setTodosError(''); setTodos([]); void reloadTodos();
+    return () => { todosRequest.current++; };
+  }, [reloadTodos]);
   const reloadSchedules = useCallback(
     () => api?.schedules().then(setSchedules).catch(() => setSchedules([])),
     [api],
   );
-  const dismissToast = useCallback(() => setToast(null), []);
 
   // Initial data once we have a token.
   useEffect(() => {
@@ -1017,24 +1245,26 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
     let cancelled = false;
     (async () => {
       try {
-        const [a, c, , s, td, sc] = await Promise.all([
+        const [a, c, , s, sc] = await Promise.all([
           api.agents(),
           api.workdirs(),
           threadFeed.read(),
           api.sections(),
-          api.todos().catch(() => []),
           api.schedules().catch(() => []),
         ]);
         if (cancelled) return;
         setAgents(a);
+        setAgentsKnown(true);
         applyWorkdirs(c);
         setSections(s);
-        setTodos(td);
         setSchedules(sc);
+        // What was kept only stands while the machine still offers it; a gone scratch folder or
+        // instance falls back rather than keeping a choice that cannot start.
+        if (draftScratch && c.scratch !== true) setDraftScratch(false);
         setDraftCwd((cur) => cur || c.workdirs[0] || '');
         const first = a.find((x) => x.available && !x.hidden);
-        setDraftAgent(first?.id ?? '');
-        if (first) setDraftPermission(startingPermission(first.capabilities));
+        const kept = draftAgent && a.some((x) => x.id === draftAgent && !x.hidden) ? draftAgent : first?.id ?? '';
+        selectDraftAgent(kept, a);
         if (!demo) {
           const dismissed = localStorage.getItem('calli_onboard_dismissed') === '1';
           const needsOnboard = a.length === 0 || a.filter((x) => x.available).length === 0;
@@ -1062,6 +1292,18 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
     // handleError only touches state setters, so it is stable enough to leave out.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api]);
+
+  // What a machine said is what its next cold start opens with. Written as it changes, not per
+  // event: unchanged answers must not touch storage.
+  useEffect(() => { if (keepThreads && agentsKnown) rememberAgents(hostId, agents); }, [keepThreads, agentsKnown, hostId, agents]);
+  useEffect(() => { if (keepThreads) rememberModels(hostId, modelsByAgent); }, [keepThreads, hostId, modelsByAgent]);
+  useEffect(() => { if (keepThreads && petStatus) rememberPetStatus(hostId, petStatus); }, [keepThreads, hostId, petStatus]);
+  useEffect(() => { if (keepThreads && petBust && petStatus?.installed) rememberPetBust(hostId, petBust); }, [keepThreads, hostId, petBust, petStatus]);
+  useEffect(() => {
+    if (!keepThreads || selected || !draftAgent) return;
+    rememberDraft(hostId, { agent: draftAgent, cwd: draftScratch ? '' : draftCwd, scratch: draftScratch && scratchAvailable,
+      worktree: !draftScratch && !draftTeam && draftWorktree, ...(beside ? { beside } : {}) });
+  }, [keepThreads, hostId, selected, draftAgent, draftCwd, draftScratch, scratchAvailable, draftTeam, draftWorktree, beside]);
 
   // Thread-list changes, pushed by the daemon. Refresh is debounced.
   useEffect(() => {
@@ -1094,7 +1336,10 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
             '/api/stream',
             (ev) => {
               if (ev.type === 'extensions.changed') void reloadExtensions();
-              else if (ev.type === 'agent.modelsChanged') {
+              else if (ev.type === 'quota.updated') {
+                const { agent, quota } = ev.data as { agent: string; quota: PlanQuota };
+                quotaPushed(api, agent, quota);
+              } else if (ev.type === 'agent.modelsChanged') {
                 const { agent, models } = ev.data as { agent: string; models: ModelOption[] };
                 modelVersions.current[agent] = (modelVersions.current[agent] ?? 0) + 1;
                 setModelsByAgent(previous => ({ ...previous, [agent]: models }));
@@ -1129,9 +1374,7 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
     if (showcase) return;
     if (Date.now() - updateAskedAt.current < UPDATE_CHECK_MS) return;
     updateAskedAt.current = Date.now();
-    void newerBuildAvailable().then((newer) => {
-      if (newer) setToast({ message: t('app.newVersion'), action: { label: t('preview.refresh'), run: () => window.location.reload() }, sticky: true });
-    });
+    void newerBuildAvailable().then((newer) => { if (newer) setNewVersion(true); });
   };
 
   const historyCursor = useRef<number | null>(null);
@@ -1139,21 +1382,35 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   // The card reads the goal from events once they arrive; this covers goals older than the page.
   useEffect(() => {
     setGoalFetched(null);
-    if (!api || !selectedId) return;
+    if (!api || !selectedId || isOptimisticThreadId(selectedId)) return;
     let active = true;
     api.threadGoal(selectedId).then(value => { if (active) setGoalFetched(value.goal); }).catch(() => undefined);
     return () => { active = false; };
   }, [api, selectedId, historyEpoch]);
   useEffect(() => {
-    setEvents([]); setHistoryTurnIds([]); setHasOlder(false); setLoadingOlder(false); setHistoryReady(false);
-    setEventsLoading(Boolean(api && selectedId)); historyCursor.current = null; olderRequest.current = null;
+    if (isOptimisticThreadId(selectedId)) {
+      setEvents([]); setHistoryTurnIds([]); setHasOlder(false); setLoadingOlder(false);
+      setHistoryReady(true); setEventsLoading(false); historyCursor.current = null; olderRequest.current = null;
+      return;
+    }
+    const cached = api && selectedId ? peekCachedPage(api, selectedId)?.page ?? null : null;
+    if (cached) {
+      setEvents(cached.events); setHistoryTurnIds(cached.turnIds ?? []); setHasOlder(cached.hasOlder);
+      setLoadingOlder(false); setHistoryReady(true); setEventsLoading(false);
+      setHistoryRevision(cached.snapshotSeq); historyCursor.current = cached.nextCursor; olderRequest.current = null;
+    } else {
+      const hasOpt = optimistic.hasForThread(selectedId);
+      setEvents([]); setHistoryTurnIds([]); setHasOlder(false); setLoadingOlder(false);
+      setHistoryReady(hasOpt); setEventsLoading(Boolean(api && selectedId) && !hasOpt); historyCursor.current = null; olderRequest.current = null;
+    }
     if (!api || !selectedId) return;
     const ctrl = new AbortController();
     stickToBottom.current = true; setAtBottom(true);
     void watchHistory(api, selectedId, ctrl.signal, {
-      chain: mergedHandover,
+      pinned: selectedId === routerThreadId,
       page: page => {
-        setEvents(page.events); setHistoryTurnIds(page.turnIds ?? []); setEventsLoading(false); setHistoryReady(true);
+        setEvents(page.events); optimistic.reconcile(selectedId, page.events);
+        setHistoryTurnIds(page.turnIds ?? []); setEventsLoading(false); setHistoryReady(true);
         setHistoryRevision(page.snapshotSeq);
         historyCursor.current = page.nextCursor; setHasOlder(page.hasOlder);
       },
@@ -1166,13 +1423,13 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
         }
         // Everything the page has seen is part of the history it may edit against.
         setHistoryRevision((revision) => batch.reduce((latest, ev) => Math.max(latest, ev.seq), revision));
-        setEvents(previous => mergeHistory(previous, batch));
+        setEvents(previous => { const next = mergeHistory(previous, batch); optimistic.reconcile(selectedId, next); return next; });
       },
       error: error => { setEventsLoading(false); handleError(error); },
     });
     return () => ctrl.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, selectedId, mergedHandover, historyEpoch]);
+  }, [api, selectedId, historyEpoch]);
 
   /** Prepends the page of turns before the loaded ones, keeping the scroll position on the same content. */
   const loadOlder = async () => {
@@ -1180,20 +1437,19 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
     const first = historyCursor.current ?? 0;
     if (!api || !id || loadingOlder || olderRequest.current || first <= 1) return;
     const request = {}; olderRequest.current = request;
+    // 加载历史已经是向上阅读的意图，不等待下一次 scroll 事件才解除贴底。
+    stickToBottom.current = false;
     setLoadingOlder(true);
     try {
-      const page = await historyPage(api, id, first, undefined, mergedHandover);
+      const page = await historyPage(api, id, first);
       const older = page.events;
       // The answer is for the thread that asked; another one may be open by now.
       if (shownThread.current !== id || olderRequest.current !== request) return;
       setHasOlder(page.hasOlder); historyCursor.current = page.nextCursor;
-      const el = scrollerRef.current;
-      const fromBottom = el ? el.scrollHeight - el.scrollTop : 0;
-      setEvents((prev) => mergeHistory(older, prev));
-      // New content lands above the viewport; stay on the same row while it inserts.
-      requestAnimationFrame(() => {
-        if (el && !stickToBottom.current && !jump) el.scrollTop = el.scrollHeight - fromBottom;
-      });
+      stickToBottom.current = false;
+      const firstTurn = older.find(event => event.type === 'turn.started') ?? older[0];
+      readingPosition.preparePrepend(firstTurn?.seq);
+      setEvents((prev) => prependHistory(older, prev));
     } catch (e) {
       if (olderRequest.current === request) { setJump(null); handleError(e); }
     } finally {
@@ -1201,29 +1457,45 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
     }
   };
 
+  // Settings keep the active conversation in memory; coming back restores its reading position.
+  useLayoutEffect(() => {
+    if (onSettings) return;
+    const origin = settingsOrigin.current;
+    settingsOrigin.current = null;
+    const el = scrollerRef.current;
+    if (!origin || origin.thread !== selectedId || !el) return;
+    stickToBottom.current = origin.pinned;
+    el.scrollTop = origin.pinned ? el.scrollHeight : origin.scroll;
+    setAtBottom(isNearBottom(el));
+  }, [onSettings, selectedId]);
+
   // Keep the view pinned to the bottom while the user has not scrolled up.
   useEffect(() => {
     const el = scrollerRef.current;
     if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
-  }, [events]);
+  }, [displayEvents, selected?.autoHandover?.state]);
 
   // Screenshots and slow-rendering blocks grow the thread after the scroll above, which used to
   // leave a reopened thread parked at the top. Watching the thread's height keeps it pinned. The
   // scroller is watched too: a phone keyboard shrinks it and would hide the newest lines.
   useEffect(() => {
     const el = scrollerRef.current;
-    const content = el?.querySelector('.merged-history, .thread');
+    const content = el?.querySelector('.thread');
     if (!el || !content) return;
     const ro = new ResizeObserver(() => {
-      if (stickToBottom.current) el.scrollTop = el.scrollHeight;
+      if (stickToBottom.current) { readingPosition.capture(); el.scrollTop = el.scrollHeight; }
       // Growth below an unpinned view moves nothing, so no scroll event reports that the view
       // has fallen behind; the jump button has to learn it here.
-      else setAtBottom(isNearBottom(el));
+      else {
+        // 图片和图表可能在分页补偿后才长高，持续保持正在阅读的正文位置。
+        readingPosition.restore();
+        setAtBottom(isNearBottom(el));
+      }
     });
     ro.observe(content);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [selectedId, mergedHandover]);
+  }, [selected?.id, eventsLoading, onSettings]);
 
   // A phone keyboard does not resize the page: it covers the bottom of it, and the browser pans
   // what is left (the visual viewport) over the page to keep the focused field in sight. So the
@@ -1309,15 +1581,16 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   const onScroll = () => {
     const el = scrollerRef.current;
     if (!el) return;
+    if (readingPosition.didRestore()) { setAtBottom(isNearBottom(el)); return; }
     const near = isNearBottom(el);
     const byHand = gesture.current.held || Date.now() - gesture.current.at < GESTURE_GRACE_MS;
     if (near) stickToBottom.current = true;
     else if (byHand) stickToBottom.current = false;
+    readingPosition.capture();
     setAtBottom(near);
   };
 
   // The turn a search led to: shown once it is on the page, which for an old turn means fetching back to it.
-  const [jump, setJump] = useState<{ threadId: string; turnId: string } | null>(null);
   useEffect(() => {
     if (!jump || jump.threadId !== selectedId || eventsLoading) return;
     const scope = scrollerRef.current?.querySelector(`[data-history-thread="${CSS.escape(jump.threadId)}"]`) ?? scrollerRef.current;
@@ -1326,6 +1599,7 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
       stickToBottom.current = false;
       setAtBottom(false);
       row.scrollIntoView({ block: 'start' });
+      readingPosition.capture();
       row.classList.add('found');
       setTimeout(() => row.classList.remove('found'), 2200);
       setJump(null);
@@ -1350,7 +1624,8 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   };
 
   // The agent and directory the composer is talking to: the thread's, or the draft's for a new thread.
-  const activeAgent = selected?.agent ?? draftAgent;
+  const draftTeamDefinition = draftTeam ? teamDefinitions.find(team => team.id === draftTeam) : undefined;
+  const activeAgent = selected?.agent ?? draftTeamDefinition?.entryAgent ?? draftAgent;
   const activeCwd = selected?.cwd ?? draftCwd;
   const commandsKey = `${activeAgent}\n${activeCwd}`;
   const lastFocusModelRefresh = useRef<{ agent: string; at: number } | null>(null);
@@ -1360,23 +1635,26 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
     if (!force && lastFocusModelRefresh.current?.agent === activeAgent && now - lastFocusModelRefresh.current.at < 1000) return;
     lastFocusModelRefresh.current = { agent: activeAgent, at: now };
     const version = modelVersions.current[activeAgent] ?? 0;
+    // Opening the picker refreshes optional metadata instead of reusing the cached catalog.
     void api
-      .models(activeAgent)
+      .models(activeAgent, force)
       .then((list) => {
         if ((modelVersions.current[activeAgent] ?? 0) === version) setModelsByAgent(prev => ({ ...prev, [activeAgent]: list }));
       })
-      .catch(() => undefined);
+      .catch(error => { if (force) handleError(error); });
   }, [api, activeAgent]);
 
   // Models of an agent other than the thread's own, for choosing what its members start with.
   const modelsAsked = useRef(new Set<string>());
-  const needModels = (agent: string) => {
-    if (!api || modelsByAgent[agent] || modelsAsked.current.has(agent)) return;
+  const needModels = (agent: string, refresh = false) => {
+    if (!api || modelsAsked.current.has(agent) || (!refresh && modelsByAgent[agent])) return;
     modelsAsked.current.add(agent);
     const version = modelVersions.current[agent] ?? 0;
-    api.models(agent).then((list) => {
+    // An instance of another machine is asked there, under the id it has on that machine.
+    const remote = remoteAgents.find((a) => a.id === agent);
+    (remote && token ? new Api(token, '', remote.host).models(agent.slice(0, -(remote.host.length + 1)), refresh) : api.models(agent, refresh)).then((list) => {
       if ((modelVersions.current[agent] ?? 0) === version) setModelsByAgent(prev => ({ ...prev, [agent]: list }));
-    }).catch(() => { modelsAsked.current.delete(agent); });
+    }).catch(error => { if (refresh) handleError(error); }).finally(() => { modelsAsked.current.delete(agent); });
   };
 
   // Models for that agent, loaded once per agent.
@@ -1436,10 +1714,12 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
 
   const loadImage = useCallback(
     (attachmentId: string) => {
-      if (!api || !selectedId) return Promise.reject(new Error('no thread'));
+      const local = optimistic.imageBlob(attachmentId);
+      if (local) return Promise.resolve(local);
+      if (!api || !selectedId || isOptimisticThreadId(selectedId)) return Promise.reject(new Error('no thread'));
       return api.attachment(selectedId, attachmentId);
     },
-    [api, selectedId],
+    [api, selectedId, optimistic.imageBlob],
   );
 
   const loadFile = useCallback(
@@ -1450,21 +1730,106 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
     [api, selectedId],
   );
 
-  // The file panel: what it shows, for the thread on screen. Switching threads closes it.
+  // The file panel may browse any thread; switching the conversation closes it.
   const [filesThreadId, setFilesThreadId] = useState<string | null>(null);
+  const [filesDraftKey, setFilesDraftKey] = useState<string | null>(null);
   const [files, setFiles] = useState<FilesTarget | null>(null);
+  const activeFilesThreadId = filesThreadId ?? selected?.id ?? null;
+  const filesThread = threads.find(thread => thread.id === activeFilesThreadId) ?? (activeFilesThreadId === selected?.id ? selected : null);
+  /** The thread's trace, beside the conversation on a desktop, a page of its own on a phone. */
+  const [traceOpen, setTraceOpen] = useState(false);
+  const [gitOpen, setGitOpen] = useState(false);
+  useLayoutEffect(() => { setGitOpen(false); }, [selectedId, api]);
+  useEffect(() => { if (files || traceOpen || agentsOpen) setGitOpen(false); }, [files, traceOpen, agentsOpen]);
   const filesSeq = useRef(0);
-  useEffect(() => { setFiles(null); setFilesThreadId(null); }, [selectedId]);
+  useEffect(() => { setFiles(null); setFilesThreadId(null); setFilesDraftKey(null); setTraceOpen(false); }, [selectedId, onDesk]);
+
+  // The overview: closed by default to keep the reading canvas clean, opening beside the conversation
+  // on wide screens or as a popover on narrower ones, with the user's choice remembered here.
+  const overviewDock = useMinWidth(OVERVIEW_DOCK_MIN_WIDTH) && !onPage;
+  const [overviewOpen, setOverviewOpen] = useStoredFlag(OVERVIEW_OPEN_KEY, false);
+  const [overviewDetail, setOverviewDetail] = useState<{ api: Api; threadId: string; section: OverviewSection; returnToPreview: boolean } | null>(null);
+  const [overviewSignal, setOverviewSignal] = useState(0);
+  const [overviewLoading, setOverviewLoading] = useState(false);
+  const activeOverviewDetail = overviewDetail?.api === api && overviewDetail?.threadId === selectedId && !onPage ? overviewDetail : null;
+  const openDesktop = (control = true) => {
+    if (desktop === 'closed') setDesktopControl(control);
+    setDrawer(false);
+    setFiles(null);
+    setTraceOpen(false);
+    setGitOpen(false);
+    setAgentsOpen(false);
+    setOverviewDetail(null);
+    setPreview(null);
+    setDiffFile(null);
+    setPicture(null);
+    setTermOpen(false);
+    setDesktop('open');
+  };
+  // Auxiliary panels share one edge. Putting the desktop away preserves its connection.
+  useEffect(() => {
+    if (files || traceOpen || gitOpen || agentsOpen || activeOverviewDetail) setDesktop(value => value === 'open' ? 'minimized' : value);
+  }, [files, traceOpen, gitOpen, agentsOpen, activeOverviewDetail]);
+  // The list of a handover chain stays open as another segment is picked from it, beside the conversation it switches.
+  useLayoutEffect(() => { setOverviewDetail(d => d && d.api === api && d.threadId === selectedId && !onPage ? d : null); setOverviewSignal(0); }, [api, selectedId, onPage]);
+  const closeOverviewDetail = () => {
+    setOverviewDetail(null);
+    if (overviewDock && !activeOverviewDetail?.returnToPreview) setOverviewOpen(false);
+    else if (!overviewDock && activeOverviewDetail?.returnToPreview) setOverviewSignal(signal => signal + 1);
+  };
   // A page the agent wrote, rendered in a sandboxed iframe.
   const [preview, setPreview] = useState<{ threadId: string; path: string } | null>(null);
+  const [diffFile, setDiffFile] = useState<{ threadId: string; file: ChangedFile } | null>(null);
+  const [picture, setPicture] = useState<{ threadId: string; path: string; name: string } | null>(null);
+  /** A side panel takes the same edge as the overview, so the panel steps aside while one is open —
+   *  but the person's own switch is left alone: it comes back when the side panel closes. */
+  const dockOpen = !compact && Boolean(activeOverviewDetail || preview || diffFile || picture || termOpen);
+  const sideOpen = Boolean(agentsOpen && coordination) || Boolean(files) || traceOpen || gitOpen || dockOpen;
+  // One panel at a time in the column: whichever opens last takes it, and the other steps out.
+  const sideKeys = Boolean(agentsOpen && coordination) || Boolean(files) || traceOpen || gitOpen;
+  const wasSide = useRef(false);
+  const wasDock = useRef(false);
+  useEffect(() => {
+    if (sideKeys && !wasSide.current) { setPreview(null); setDiffFile(null); setPicture(null); setOverviewDetail(null); setTermOpen(false); }
+    if (dockOpen && !wasDock.current) { setFiles(null); setTraceOpen(false); setAgentsOpen(false); setGitOpen(false); }
+    if (dockOpen && !wasDock.current) setDesktop(value => value === 'open' ? 'minimized' : value);
+    wasSide.current = sideKeys; wasDock.current = dockOpen;
+  }, [sideKeys, dockOpen]);
+  // The room is kept while a linked thread is still on its way, so the column does not narrow when it lands.
+  const overviewRoom = overviewDock && overviewOpen && !sideOpen && desktop !== 'open' && !activeOverviewDetail && Boolean(selected || threadPending) && hostUp;
+  const overviewShown = overviewRoom && Boolean(selected) && !isOptimisticThreadId(selected?.id);
+  /** Only the person turns the standing panel off; the switch above remembers it. */
+  const closeOverview = useCallback(() => { if (overviewDock) setOverviewOpen(false); }, [overviewDock, setOverviewOpen]);
   const openFileLink = useCallback(
-    async (raw: string) => {
-      if (!api || !selectedId) throw new Error('no thread');
+    async (raw: string, threadId?: string, draftKey?: string) => {
+      const targetId = threadId ?? selectedId;
+      if (!api || !targetId) throw new Error('no thread');
       const ref = fileRef(raw);
       // Asked first, so a file the thread cannot show falls back to copying its path.
-      const file = await api.threadText(selectedId, ref.path);
-      setFilesThreadId(selectedId);
+      let file;
+      try {
+        file = await api.threadText(targetId, ref.path);
+      } catch (error) {
+        // The link may name a folder: stand the file browser's tree in it instead.
+        if (error instanceof ApiError && error.status === 404) {
+          try {
+            const listing = await api.threadTree(targetId, ref.path);
+            setFilesThreadId(targetId);
+            setFilesDraftKey(draftKey ?? null);
+            setAgentsOpen(false);
+            setTraceOpen(false);
+            setFiles({ path: null, folder: listing.path, seq: ++filesSeq.current });
+            return;
+          } catch {
+            // Not a folder either: the original error stands.
+          }
+        }
+        throw error;
+      }
+      setFilesThreadId(targetId);
+      setFilesDraftKey(draftKey ?? null);
       setAgentsOpen(false);
+      setTraceOpen(false);
       setFiles({ path: file.path, line: ref.line, file, seq: ++filesSeq.current });
     },
     [api, selectedId],
@@ -1483,27 +1848,18 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
 
   // The thread on screen is being read. With the page in the background, nothing is.
   const viewingId = pageHidden ? null : selectedId;
-
-  // Say so when something happens in a thread that is not on screen, and keep a count in the tab title.
+  // Keep a count of threads that want attention in the tab title; the sidebar rows carry it inside
+  // the app. What happens off-screen is not announced over the page.
   useEffect(() => {
-    const before = seenThreads.current;
-    seenThreads.current = threads;
     document.title = pageTitle(baseTitle.current, attentionCount(threads, viewingId));
-    if (!before) return;
-    const notice = threadNotices(before, threads, viewingId).at(-1);
-    if (notice) {
-      setToast({
-        message: notice.message,
-        action: {
-          label: notice.action,
-          run: () => {
-            setSelectedId(notice.threadId);
-            setDrawer(false);
-          },
-        },
-      });
-    }
   }, [threads, viewingId]);
+
+  // The undo for an archive waits a while, then the offer goes; the archive page still has the thread.
+  useEffect(() => {
+    if (!archivedUndo) return;
+    const timer = window.setTimeout(() => setArchivedUndo(null), 8000);
+    return () => window.clearTimeout(timer);
+  }, [archivedUndo]);
 
   // Looking at a thread marks it read, on every device.
   const selectedUnread = Boolean(selected?.unread);
@@ -1519,20 +1875,41 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   const openThread = (thread: Thread, draft?: string) => {
     if (draft !== undefined) prefillComposerDraft(hostId ? `host:${hostId}:${thread.id}` : thread.id, draft);
     setThreads((prev) => [thread, ...prev.filter((t) => t.id !== thread.id)]);
-    setSingleSegmentId(null);
     setSelectedId(thread.id);
     setView('thread');
     setDrawer(false);
     void refreshThreads(); // the server decides the order
   };
 
+  /**
+   * Opens the thread a message names by id, whole or as the short prefix the assistant cites.
+   * A thread outside the list (archived, on another screen) is still fetched and opened; an id
+   * nothing answers is left to the error banner rather than quietly doing nothing.
+   */
+  const openThreadById = (id: string) => {
+    const known = threads.find(t => t.id === id);
+    if (known) { openThread(known); return; }
+    const ref = id.toLowerCase();
+    const prefixed = threads.filter(t => t.id.toLowerCase().startsWith(ref));
+    if (prefixed.length === 1) { openThread(prefixed[0]!); return; }
+    if (api) void api.thread(id).then(openThread).catch(handleError);
+  };
+
+  const autotitleExt = extensions?.find((e) => e.manifest.id === 'autotitle');
+  const boardExt = extensions?.find((e) => e.manifest.id === 'board');
   const threadActions = useThreadActions({
-    api,
+    api, routerThreadId,
+    autotitle: Boolean(autotitleExt?.source === 'builtin' && autotitleExt.installed && autotitleExt.enabled),
+    board: Boolean(boardExt?.source === 'builtin' && boardExt.installed && boardExt.enabled),
     agents,
     sections,
     todos,
     onTodosChange: reloadTodos,
     onThreadOpen: openThread,
+    onOpenHandoff: (target) => {
+      setHandoffTarget(target);
+      if (target.thread.id !== selectedId || onPage) openThread(target.thread);
+    },
     onMarkedUnread: (thread) => {
       if (thread.id === selectedId) setSelectedId(null);
     },
@@ -1555,8 +1932,21 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
       void refreshThreads();
     },
     onOpenTerminal: () => (demo ? askToConnect() : openTerminal()),
+    onOpenDesktop: hasDesktop && hostUp && !onPage ? () => openDesktop() : undefined,
+    onNewBeside: (thread) => newThread({ beside: thread }),
+    onOpenGit: () => { setFiles(null); setTraceOpen(false); setAgentsOpen(false); setGitOpen(true); },
+    onOpenFiles: (thread) => {
+      setAgentsOpen(false);
+      setTraceOpen(false);
+      setFilesThreadId(thread.id);
+      setFiles({ path: null, seq: ++filesSeq.current });
+    },
+    // The bar hands its trace mark to the menu on a wide screen; a phone reaches it from the
+    // overview panel's foot.
+    onOpenTrace: compact ? undefined : () => { setAgentsOpen(false); setFiles(null); setTraceOpen(true); },
     onError: handleError,
-    toast: setToast,
+    onBusy: setBusyLine,
+    onArchived: (thread) => setArchivedUndo({ thread, nonce: Date.now() }),
     // The open thread is already in memory; copying it straight away keeps the browser's
     // "this came from a click" window, which the plain-http copy fallback depends on.
     // Only when all of it is: a long thread has older turns that were never loaded, and the copy
@@ -1568,79 +1958,60 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
     },
   });
 
-  // A new thread is created by its first message, or by starting voice on the draft.
+  // A new thread is created by starting voice on the draft (messages go through runOptimisticMainSend).
   const createDraftThread = async (isNewThread: boolean) => {
     const t = await api.createThread({
-      agent: draftAgent,
-      cwd: draftCwd,
-      permissionMode: draftPermission,
-      workMode: draftWorkMode,
-      model: draftModel,
-      effort: draftEffort,
-      speed: draftSpeed,
+      warmupId: consumeDraftWarmup(), agent: draftAgent, cwd: draftCwd, permissionMode: draftPermission,
+      workMode: draftWorkMode, model: draftModel, effort: draftEffort, speed: draftSpeed,
       ...(draftSectionId && isNewThread ? { sectionId: draftSectionId } : {}),
-      ...(draftScratch ? { scratch: true } : draftWorktree && offer ? { worktree: true } : {}),
+      ...(draftScratch ? { scratch: true } : beside ? { besideThread: beside.threadId } : draftWorktree && offer ? { worktree: true } : {}),
     });
     const id = t.id;
-    if (draftWriting) {
-      const updated = await api.setWriting(id, draftWriting);
-      setThreads(prev => [updated, ...prev.filter(v => v.id !== updated.id)]);
-      setDraftWriting(null);
-    }
-    setSelectedId(id);
-    setDraftSectionId(null);
-    // Every worktree is a new branch; the next thread starts in place unless asked again.
-    setDraftWorktree(false);
+    pinnedThreadIds.current.add(id);
+    const added = draftWriting ? await api.setWriting(id, draftWriting) : t;
+    if (draftWriting) setDraftWriting(null);
+    setThreads(prev => [added, ...prev.filter(v => v.id !== added.id)]);
+    setSelectedId(id); setDraftSectionId(null); setDraftWorktree(false);
     return id;
   };
 
-  const performSend = async (text: string, images: PreparedImage[], isNewThread: boolean, mentions?: AgentMention[], videos: PreparedVideo[] = []) => {
+  const performSend = async (text: string, images: PreparedImage[], isNewThread: boolean, mentions?: AgentMention[], videos: PreparedVideo[] = [], references: string[] = []) => {
     setError(null);
     try {
-      let id = selectedId;
-      if (!id && draftTeam) {
-        if (images.length || videos.length) throw new Error(t('teams.attachments'));
-        const task = await api.dispatchTeam(draftTeam, text, draftCwd);
-        setSelectedId(task.threadId); setDraftTeam(null); setDraftSectionId(null);
-        setView('thread'); void refreshThreads(); return;
-      }
-      if (!id) id = await createDraftThread(isNewThread);
-      // Bringing an agent in with @ is itself the request to collaborate; there is no switch to find first.
-      const collaboration = (draftCollaboration || mentions?.length) && !selected?.coordination
-        ? { directories: collaborationDirectories.length ? collaborationDirectories : undefined, defaults: startingDefaults, permission: memberPermission } : undefined;
-      stickToBottom.current = true;
-      // "queue" only matters while a turn is running: then the message waits instead of being refused.
-      await api.startTurn(
-        id,
-        text,
-        images.map(({ data, mimeType }) => ({ data, mimeType })),
-        { queue: true, mentions, collaboration, videos: await Promise.all(videos.map(async video => (await api.uploadVideo(id!, video.file)).id)) },
-      );
-      void refreshThreads();
+      await runOptimisticMainSend({
+        api, selectedId, selected, running, events, draftTeam, draftAgent, draftCwd, draftScratch, draftPermission, draftWorkMode,
+        draftModel, draftEffort, draftSpeed, draftSectionId, draftWorktree, draftWriting, hasWorktreeOffer: Boolean(offer),
+        besideThreadId: beside?.threadId, draftCollaboration, collaborationDirectories, startingDefaults, memberPermission,
+        text, images, isNewThread, mentions, videos, references, teamAttachmentsError: t('teams.attachments'), consumeDraftWarmup,
+        setThreads, setSelectedId, setView, setDraftWriting, setDraftSectionId, setDraftWorktree, setDraftTeam,
+        pinnedThreadIds, shownThread, stickToBottom, optimistic, pendingCreations, refreshThreads: () => { void refreshThreads(); },
+      });
     } catch (e) {
-      // The composer keeps the draft; the dialog says it will still be there.
-      if (e instanceof DemoError) {
-        if (showcase) showcase.onInstall();
-        else setConnectAsk({ reason: t('app.connectToSend') });
-      }
+      if (e instanceof OptimisticSendCancelledError) throw e;
+      if (e instanceof DemoError) { if (showcase) showcase.onInstall(); else setConnectAsk({ reason: t('app.connectToSend') }); }
       else handleError(e);
       throw e;
     }
   };
 
-  const send = async (text: string, images: PreparedImage[], mentions?: AgentMention[], videos: PreparedVideo[] = []) => {
+  const send = async (text: string, images: PreparedImage[], mentions?: AgentMention[], videos: PreparedVideo[] = [], references: string[] = []) => {
     // The terminal wrote to this session after the hub last did. Both sides writing the same session
     // interleaves turns, so ask before joining in again.
     // The composer keeps the draft and its pictures until this settles, so backing out loses nothing.
     if (selectedId && selected?.terminalActivity) {
-      return new Promise<void>((resolve, reject) => setPendingSend({ text, images, videos, mentions, resolve, reject }));
+      return new Promise<void>((resolve, reject) => setPendingSend({ text, images, videos, mentions, references, resolve, reject }));
     }
-    await performSend(text, images, true, mentions, videos);
+    await performSend(text, images, true, mentions, videos, references);
   };
 
   // Stopping means stopping: messages that were waiting are not sent. Their text goes back in the box.
   const stop = () => {
     if (!selectedId) return;
+    if (isOptimisticThreadId(selectedId)) {
+      const pending = pendingCreations.current.get(selectedId);
+      if (pending) pending.cancelled = true;
+      return;
+    }
     api
       .cancel(selectedId)
       .then(({ dropped, mentions }) => {
@@ -1657,107 +2028,233 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
     if (!selectedId) throw new Error(t('composer.noThread'));
     const taken = await api.removeQueued(selectedId, queuedId);
     refreshThreads();
-    return { ...taken, videos: await restoreVideos(api, selectedId, taken.videos) };
+    // The text goes back in the box now; videos and files follow once they are downloaded again.
+    return { ...taken, videos: restoreVideos(api, selectedId, taken.videos) };
   };
 
   const sendQueuedNow = (queuedId: string) => {
     if (selectedId) api.sendQueuedNow(selectedId, queuedId).then(refreshThreads).catch(handleError);
   };
 
-  const decide = (approvalId: string, optionId: string | null) => {
+  const decide = async (approvalId: string, optionId: string | null) => {
+    const id = selectedId;
     const body = optionId === null ? { cancel: true as const } : { optionId };
-    api.decide(approvalId, body).catch(handleError);
-  };
-
-  const pick = (id: string) => {
-    setSingleSegmentId(null);
-    setSelectedId(id);
-    setDrawer(false);
-  };
-
-  // Marked from an extension view: the stream brings the change back to the list.
-  const setThreadDone = async (id: string, done: boolean) => {
+    const reconcile = async () => {
+      if (!id || api.demo) return false;
+      const page = await refreshHistoryPage(api, id);
+      if (shownThread.current === id && shownApi.current === api) {
+        setEvents(previous => shownThread.current === id && shownApi.current === api ? mergeHistoryPage(previous, page) : previous);
+        setHistoryRevision(revision => Math.max(revision, page.snapshotSeq));
+      }
+      return page.events.some(ev => ev.type === 'approval.resolved' && ev.data.approvalId === approvalId);
+    };
     try {
-      await api.updateThread(id, { done });
+      await api.decide(approvalId, body);
     } catch (e) {
-      handleError(e);
+      // A timeout or another tab's decision is ambiguous: trust the server's summary, not a guess.
+      if (!(e instanceof DemoError || e instanceof AuthError || e instanceof ApiError && e.details.code === 'host_offline')) {
+        if (await reconcile().catch(() => false)) return;
+      }
+      // Keep ordinary submission errors beside the decision, not in a second global banner.
+      if (e instanceof DemoError || e instanceof AuthError || e instanceof ApiError && e.details.code === 'host_offline') handleError(e);
       throw e;
     }
+    if (!api.demo && !await reconcile().catch(() => false)) throw new Error(t('sheet.approval.syncError'));
+  };
+
+  const pick = (id: string) => navigate(() => {
+    setView('thread'); setSelectedId(id); setDrawer(false);
+  });
+
+  const openSettings = (path = '') => {
+    if (onSettings && settingsPath === path) return;
+    navigate(() => {
+      if (!onSettings) {
+        settingsOrigin.current = { view, thread: selectedId, hash: window.location.hash, scroll: scrollerRef.current?.scrollTop ?? 0, pinned: stickToBottom.current, entry: path, list: listOpen };
+      }
+      setThreadLink(null); setView('settings'); setSettingsPath(path); setDrawer(false);
+    });
+  };
+  // The address follows the page (see the address effect); no history entry is pushed for a
+  // level, so closing has nothing to walk back down.
+  const closeSettings = () => navigate(() => {
+    const origin = settingsOrigin.current;
+    setSettingsPath(''); setView(origin?.view ?? 'thread'); setSelectedId(origin?.thread ?? null); setThreadLink(null);
+    setDrawer(Boolean(origin?.list));
+  });
+
+  // The hub's "back", for a back swipe or the browser's back button (see appHistory.ts): the same
+  // steps as the top-left button, one at a time. Nothing left to undo hands the swipe to the browser.
+  appBack.current = () => {
+    if (desktop === 'open') { setDesktop('minimized'); return true; }
+    if (listOpen) { setDrawer(false); return true; }
+    if (!compact && diffFile) { setDiffFile(null); return true; }
+    if (!compact && preview) { setPreview(null); return true; }
+    if (!compact && picture) { setPicture(null); return true; }
+    if (termOpen) { setTermOpen(false); setTerminalTarget(null); return true; }
+    if (activeOverviewDetail) { closeOverviewDetail(); return true; }
+    if (onSettings) {
+      if (settingsPath.includes('/')) openSettings(settingsPath.slice(0, settingsPath.lastIndexOf('/')));
+      else if (settingsPath && !(settingsOrigin.current?.entry === 'quota' && settingsPath === 'quota')) openSettings('');
+      else closeSettings();
+      return true;
+    }
+    if (onSchedules && schedulePath) { openSchedules(''); return true; }
+    if (onMachines) {
+      if (machinePath) { openMachines(''); return true; }
+      setView('thread'); setSelectedId(machinesOrigin.current);
+      return true;
+    }
+    if (compact) { setDrawer(true); return true; }
+    return false;
+  };
+
+  const [peek, setPeek] = useState<{ machine: string | null; api: Api; thread: Thread; returnFocus: HTMLElement | null } | null>(null);
+  useEffect(() => { if (!onExt) setPeek(null); }, [onExt]);
+  const [remoteMenu, setRemoteMenu] = useState<{ machine: string | null; api: Api; thread: Thread; x: number; y: number } | null>(null);
+  const openMachineMenu = (id: string, at: { x: number; y: number }) => {
+    const machine = threadMachine(machineSources, id);
+    const thread = machineSources.flatMap(source => source.threads).find(thread => thread.id === id)!;
+    if (machine === hostId) threadActions.openThreadMenu(thread, at.x, at.y);
+    else setRemoteMenu({ machine, api: new Api(token, '', machine), thread, ...at });
+  };
+  const threadApi = (id: string) => {
+    const machine = threadMachine(machineSources, id);
+    return machine === hostId ? api : new Api(token, '', machine);
+  };
+  const updateMachineThread = (machine: string | null, updated: Thread) => {
+    const apply = (list: Thread[]) => updated.archivedAt ? list.filter(t => t.id !== updated.id)
+      : list.some(t => t.id === updated.id) ? list.map(t => t.id === updated.id ? updated : t) : [updated, ...list];
+    if (machine === hostId) setThreads(apply);
+    else setElsewhere(sources => sources.map(source => source.hostId === machine ? { ...source, threads: apply(source.threads) } : source));
+  };
+  const patchBoardThread = async (id: string, patch: { done?: boolean; stage?: 'backlog' | 'doing' | 'blocked' | 'review' }) => {
+    const machine = threadMachine(machineSources, id);
+    updateMachineThread(machine, await threadApi(id).updateThread(id, patch));
+  };
+  const openBoardThread = (id: string) => {
+    const machine = threadMachine(machineSources, id);
+    if (machine === hostId) pick(id);
+    else onHost?.(machine, { thread: id });
   };
 
   // The plan page takes the place of a thread, so no thread is open while it is.
-  const openTodos = () => {
+  // `finds` lays the new finds out on arrival, for a matter her conversation asked the person to confirm.
+  const [deskFinds, setDeskFinds] = useState(false);
+  const openDesk = (finds = false) => navigate(() => {
+    setSelectedId(null); setView('desk'); setDrawer(false); setDeskFinds(finds);
+  });
+  // She now sits over every page; the desk still feeds her what to say and what to step back from.
+  const petGreeting = useMemo(() => {
+    if (!onDesk || todosLoading || todosError) return null;
+    const desk = buildDesk(todos, new Date());
+    return { you: desk.quadrants.now.length, first: desk.first[0]?.todo.text ?? null };
+  }, [onDesk, todos, todosLoading, todosError]);
+  const [deskSpread, setDeskSpread] = useState(false);
+  // The caret for her composer: the pet's talk entry bumps it, wherever the person is.
+  const [chatFocus, setChatFocus] = useState(0);
+  // A matter her reply named: the desk opens that pile, wherever the person is when they tap it.
+  const [revealTodo, setRevealTodo] = useState<string | null>(null);
+  const openTodoFromPet = (id: string) => {
+    if (!onDesk) openDesk(false);
+    setRevealTodo(id);
+  };
+  const [exploreOpen, setExploreOpen] = useState(false);
+  const [setupNeeded, setSetupNeeded] = useState<boolean | null>(null);
+  const [setupNotice, setSetupNotice] = useState<{ text: string; at: number } | null>(null);
+  useEffect(() => {
+    let live = true;
+    setSetupNeeded(needsExplore(personal, null, null));
+    if (api.demo || !personal?.agent) return;
+    void Promise.all([api.personalProfile(), api.larkChannel()]).then(([profile, lark]) => {
+      if (live) setSetupNeeded(needsExplore(personal, profile.isTemplate, lark));
+    }).catch(() => undefined);
+    return () => { live = false; };
+  }, [api, personal]);
+  const openExplore = () => navigate(() => setExploreOpen(true));
+  const openTodos = () => navigate(() => {
     setSelectedId(null);
     setView('todos');
     setDrawer(false);
-  };
-  const openSchedules = () => {
+  });
+  const openSchedules = (path = '') => navigate(() => {
+    setSchedulePath(path);
     setSelectedId(null);
     setView('schedules');
     setDrawer(false);
-  };
+  });
 
-  const openActivity = () => {
+  const openActivity = () => navigate(() => {
     setSelectedId(null);
     setView('activity');
     setDrawer(false);
-  };
+  });
 
-  const openObservability = (tab: 'usage' | 'diagnostics', focusAgent?: string) => {
+  const openObservability = (tab: 'usage' | 'diagnostics', focusAgent?: string) => navigate(() => {
     setSelectedId(null);
     setObservabilityTab(tab);
     setObservabilityFocus(focusAgent);
     setObservabilityKey((n) => n + 1);
     setView('observability');
     setDrawer(false);
-  };
+  });
+
+  const openMachines = (path = '') => navigate(() => {
+    // Where the browser's back lands when the page itself is left: the thread it was opened from.
+    if (view !== 'machines') machinesOrigin.current = selectedId;
+    setSelectedId(null);
+    setMachinePath(path);
+    setMachineKey((n) => n + 1);
+    setView('machines');
+    setDrawer(false);
+  });
 
   const reloadAgents = async () => {
     if (!api) return;
     const list = await api.agents();
     setAgents(list);
-    setDraftAgent((prev) => (list.some((a) => a.id === prev && !a.hidden) ? prev : list.find((a) => a.available && !a.hidden)?.id ?? ''));
+    if (!list.some((a) => a.id === draftAgent && !a.hidden)) {
+      selectDraftAgent(list.find((a) => a.available && !a.hidden)?.id ?? '', list);
+    }
   };
 
-  const openAgents = () => { setSelectedId(null); setView('agents'); setDrawer(false); void reloadAgents().catch(handleError); };
+  const openAgents = () => { openSettings('agents'); void reloadAgents().catch(handleError); };
 
-  const openTerminal = () => { setTerminalTarget(null); setTermOpen(true); };
+  const openTerminal = () => {
+    setPreview(null);
+    setDiffFile(null);
+    setPicture(null);
+    setOverviewDetail(null);
+    setTerminalTarget(null);
+    setTermOpen(true);
+  };
 
   /** Starts an instance's CLI login in a fresh terminal and shows that terminal. */
   const openAgentLogin = async (agent: AgentInfo) => {
     const { terminalId } = await api.loginAgentTerminal(agent.id);
+    setPreview(null);
+    setDiffFile(null);
+    setPicture(null);
+    setOverviewDetail(null);
     setTerminalTarget(terminalId);
     setTermOpen(true);
-    setToast({ message: t('agents.loginStarted') });
   };
 
-  const openTeams = () => { setSelectedId(null); setView('teams'); setDrawer(false); reloadTeams(); };
+  const openTeams = () => { openSettings('teams'); reloadTeams(); };
 
-  const openSkills = () => {
-    setSelectedId(null);
-    setView('skills');
-    setDrawer(false);
-  };
+  const openSkills = () => openSettings('skills');
 
-  const openMcp = () => {
-    setSelectedId(null);
-    setView('mcp');
-    setDrawer(false);
-  };
+  const openMcp = () => openSettings('mcp');
 
-  const openExtensions = () => {
-    setSelectedId(null);
-    setView('extensions');
-    setDrawer(false);
-  };
+  const openExtensions = () => openSettings('extensions');
 
   /** Opens an extension's view by its address, the way the sidebar entry and a bookmark do. */
-  const openExtensionView = (hash: string) => {
+  const openExtensionView = (hash: string) => navigate(() => {
     setSelectedId(null);
     setExtTarget(hash);
     setView('ext');
     setDrawer(false);
-  };
+  });
   // Views enabled extensions pin, after the hub's own entries.
   const extensionNav: ExtensionNavEntry[] = enabledViews(extensions ?? [])
     .filter((v) => v.view.sidebar?.pinned)
@@ -1769,18 +2266,41 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
       onOpen: () => openExtensionView(extensionHash(v)),
     }));
 
-  const newThread = (opts: { cwd?: string; sectionId?: string | null; scratch?: boolean } = {}) => {
+  const newThread = (opts: { cwd?: string; sectionId?: string | null; scratch?: boolean; beside?: Thread } = {}) => navigate(() => {
+    void modelPreferences.refresh();
     if (showcase) { showcase.onInstall(); return; }
+    const targetKey = hostId ? `host:${hostId}:${opts.beside || !draftTeam ? 'new' : `new:team:${draftTeam}`}` : opts.beside || !draftTeam ? 'new' : `new:team:${draftTeam}`;
+    // Directory selection and visible read attachments are separate; restoring the former never recreates the latter.
+    replaceAutomaticComposerReference(targetKey, opts.beside ? pendingThreadReference(opts.beside) : null);
+    const generation = ++draftGenerationRef.current;
+    composerScopeRef.current = JSON.stringify([targetKey, generation]);
+    setDraftGeneration(generation);
+    setMessageReference(null); setNoteSignal(null); setRestore(null);
     setSelectedId(null);
     setView('thread');
     setDrawer(false);
+    // A plain "new thread" after one beside a worktree goes back to the project, not into the worktree.
+    if (draftBeside && opts.cwd === undefined && !opts.beside && draftCwd === draftBeside.cwd) setDraftCwd(draftBeside.project);
+    setDraftBeside(null);
+    if (opts.beside) {
+      const project = projectDir(opts.beside).cwd;
+      const root = opts.beside.worktree ? project : projectRoot(opts.beside.cwd);
+      setDraftBeside({ threadId: opts.beside.id, cwd: opts.beside.cwd, project: root,
+        worktree: opts.beside.worktree?.branch ?? (root !== opts.beside.cwd ? folderName(opts.beside.cwd) : null) });
+      setDraftCwd(opts.beside.cwd);
+      setDraftScratch(false);
+      setDraftWorktree(false);
+      setDraftTeam(null);
+      setDraftSectionId(opts.beside.sectionId ?? null);
+      return;
+    }
     if (opts.cwd !== undefined) {
       setDraftCwd(opts.cwd);
       setDraftScratch(false);
     }
     if (opts.scratch) setDraftScratch(true);
     setDraftSectionId(opts.sectionId ?? null);
-  };
+  });
 
   // A turn a search found: its thread is opened and the conversation is brought to that turn. An
   // archived thread comes back out of the archive, as it does when opened from anywhere else.
@@ -1791,7 +2311,6 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
       if (thread.archivedAt) {
         thread = await api.updateThread(hit.threadId, { archived: false });
         setArchiveKey((k) => k + 1);
-        setToast({ message: t('app.unarchived') });
       }
       openThread(thread);
       setJump({ threadId: hit.threadId, turnId: hit.turnId });
@@ -1802,20 +2321,32 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
 
   useEffect(() => {
     if (!threadLink || !token) return;
-    if (hostId) { onHost?.(null); return; }
+    const link = parseThreadLink(threadLink);
+    if (!link) { setThreadLink(null); return; }
+    if (link.machine !== null) {
+      if (!hostsLoaded) return;
+      if (!hosts.some(host => host.id === link.machine)) {
+        setThreadLink(null); setError(t('app.machineNotFound'));
+        window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+        return;
+      }
+    }
+    if (hostId !== link.machine) { onHost?.(link.machine); return; }
     let active = true;
-    let id: string;
-    try { id = decodeURIComponent(threadLink.slice('#/thread/'.length)); }
-    catch { id = ''; }
+    const { id } = link;
     void api.thread(id).then(async thread => {
       if (!active) return;
       if (thread.archivedAt) {
         thread = await api.updateThread(id, { archived: false });
         if (active) setArchiveKey(key => key + 1);
       }
-      if (active) openThread(thread);
+      if (active) {
+        openThread(thread);
+        const previewPath = new URLSearchParams(threadLink.split('?')[1]).get('preview');
+        if (previewPath) setPreview({ threadId: id, path: previewPath });
+      }
     }).catch(() => {
-      if (active) setToast({ message: t('app.threadNotFound') });
+      if (active) setError(t('app.threadNotFound'));
     }).finally(() => {
       if (active) {
         setThreadLink(null);
@@ -1823,7 +2354,7 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
       }
     });
     return () => { active = false; };
-  }, [api, token, hostId, threadLink]);
+  }, [api, token, hostId, threadLink, hostsLoaded, hosts]);
 
   // A session that is already a thread may have been archived since; opening it brings it back.
   const openImported = async (threadId: string) => {
@@ -1832,10 +2363,8 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
       if (thread.archivedAt) {
         thread = await api.updateThread(threadId, { archived: false });
         setArchiveKey((k) => k + 1);
-        setToast({ message: t('app.unarchived') });
       }
       openThread(thread);
-      setImportOpen(false);
     } catch (e) {
       handleError(e);
     }
@@ -1845,6 +2374,8 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   const agentLabel = (id: string) => agents.find((a) => a.id === id)?.label ?? id;
   const capsOf = (id: string) => agents.find((a) => a.id === id)?.capabilities;
   const activeCaps = capsOf(activeAgent);
+  const sideAgent = sideAsk?.source?.agent ?? activeAgent;
+  const sideAgentInfo = agents.find((a) => a.id === sideAgent);
   const models = modelsByAgent[activeAgent] ?? [];
   const permissionModes = activeCaps?.permissionModes ?? [];
   const effortLevels = activeCaps?.effortLevels ?? [];
@@ -1893,7 +2424,7 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   };
 
   const permission = selected ? selected.permissionMode : draftPermission;
-  const model = selected ? selected.model : draftModel;
+  const model = selected ? selected.model : draftTeam ? draftTeamDefinition?.entryModel ?? null : draftModel;
   const effort = selected ? selected.effort : draftEffort;
   const speed = selected ? selected.speed ?? null : draftSpeed;
 
@@ -1921,14 +2452,19 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   };
 
   const updateSelected = (patch: { speed?: string | null; permissionMode?: string; model?: string | null; effort?: string | null }) => {
-    if (!selected) return;
+    if (!selected || isOptimisticThreadId(selected.id)) return;
     // Shown at once: a control that waits for the round trip snaps back to the old value first.
     const id = selected.id;
     const before = { permissionMode: selected.permissionMode, model: selected.model, effort: selected.effort, speed: selected.speed };
     setThreads((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
     api
-      .updateThread(id, patch)
-      .then((updated) => setThreads((prev) => prev.map((t) => (t.id === updated.id ? updated : t))))
+      .updateThread(id, { ...patch, rememberModelChoice: true })
+      .then((updated) => {
+        setThreads((prev) => prev.map((t) => (t.id === updated.id ? updated : t)));
+        if (patch.model !== undefined || patch.effort !== undefined || patch.speed !== undefined) {
+          void modelPreferences.refresh();
+        }
+      })
       .catch((e) => {
         setThreads((prev) => prev.map((t) => (t.id === id ? { ...t, ...before } : t)));
         handleError(e);
@@ -1936,14 +2472,7 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   };
 
   const pickAgent = (id: string) => {
-    setDraftAgent(id);
-    setDraftWorkMode('execute');
-    setDraftSpeed(null);
-    setDraftModel(null);
-    setDraftEffort(null);
-    // Each agent starts at its own level: one that cannot ask starts where it can work.
-    const caps = capsOf(id);
-    if (caps) setDraftPermission(startingPermission(caps));
+    selectDraftAgent(id);
   };
 
   // Adds a discovered CLI as its own instance and selects it for the new thread.
@@ -1968,8 +2497,7 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
     setAgents(freshList);
     const first = freshList.find((x) => x.available && !x.hidden);
     if (!draftAgent || !freshList.some((x) => x.id === draftAgent && !x.hidden)) {
-      setDraftAgent(first?.id ?? '');
-      if (first) setDraftPermission(startingPermission(first.capabilities));
+      selectDraftAgent(first?.id ?? '', freshList);
     }
     if (api) {
       api.discoverAgents().then(setDiscovered).catch(() => undefined);
@@ -2006,11 +2534,16 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
       : []),
     ...(selected
       ? [
+          { id: 'new-beside', label: t('actions.newBeside'), hint: t('app.cmd.newBeside'), keywords: ['new', 'here', 'same', 'worktree', 'clear', '新线程', '同目录'] },
+          ...(!selected.archivedAt
+            ? [
+                { id: 'fork', label: t('sidebar.fork'), hint: t('app.cmd.fork'), keywords: ['fork', 'branch', 'clone', 'worktree', '分叉'] },
+                { id: 'handoff', label: t('actions.handoffContinue'), hint: t('app.cmd.handoff'), keywords: ['handoff', 'handover', 'continue', 'relay', 'switch', '接力', '续跑', '交接'] },
+                { id: 'done', label: selected.doneAt ? t('actions.unmarkDone') : t('actions.markDone'), hint: selected.doneAt ? t('app.cmd.undone') : t('app.cmd.done'), keywords: ['done', 'complete', 'finish', 'reopen', '完成'] },
+              ]
+            : []),
           { id: 'rename', label: t('actions.rename'), hint: t('app.cmd.rename'), keywords: ['rename', 'name'] },
           { id: 'pin', label: selected.pinned ? t('actions.unpin') : t('actions.pin'), hint: t('app.cmd.pin'), keywords: ['pin'] },
-          ...(activeCaps?.fork && !forkBlocked(selected)
-            ? [{ id: 'fork', label: t('sidebar.fork'), hint: t('app.cmd.fork'), keywords: ['fork', 'branch', 'clone'] }]
-            : []),
           { id: 'export', label: t('app.cmd.exportLabel'), hint: t('app.cmd.export'), keywords: ['export', 'copy'] },
           { id: 'archive', label: t('actions.archive'), hint: t('app.cmd.archive'), keywords: ['archive'] },
         ]
@@ -2026,8 +2559,8 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
     if (id === 'new') return newThread();
     if (id === 'status') return setStatusOpen(true);
     if (id === 'term') return openTerminal();
-    if (id === 'desktop') return setDesktop('open');
-    if (id === 'usage') return setQuotaOpen(true);
+    if (id === 'desktop') return openDesktop();
+    if (id === 'usage') return openSettings('quota');
     if (id === 'activity') return openActivity();
     if (id === 'skills') return openSkills();
     if (id === 'mcp') return openMcp();
@@ -2035,9 +2568,10 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
     if (id === 'export' && selected) return threadActions.copyConversation(selected);
     if (id === 'model') return setModelSignal((n) => n + 1);
     if (id === 'permission') return setPermissionSignal((n) => n + 1);
-    if (id === 'import') return setImportOpen(true);
-    if (id === 'appearance') return setAppearanceOpen(true);
-    if (selected && (id === 'rename' || id === 'pin' || id === 'fork' || id === 'archive')) threadActions.run(id, selected);
+    if (id === 'import') return openSettings('import');
+    if (id === 'appearance') return openSettings('appearance');
+    if (selected && (id === 'rename' || id === 'pin' || id === 'done' || id === 'fork' || id === 'handoff' || id === 'archive')) threadActions.run(id, selected);
+    if (selected && id === 'new-beside') return newThread({ beside: selected });
   };
 
   // The hub has its own controls for these; going through the agent would leave them out of sync.
@@ -2045,18 +2579,18 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   // agent's raw /goal everywhere, as the phone's compact menu already did.
   const hiddenCommands = [...(models.length ? ['model'] : []), ...(effortLevels.length ? ['effort'] : []), ...(activeCaps?.quota ? ['usage'] : []), ...(activeCaps?.goal ? ['goal'] : [])];
 
-  const attachBlocked = !selected && draftTeam ? t('teams.attachments') : !activeCaps?.images ? t('app.noImages', agentLabel(activeAgent)) : imagesBlocked(models, model);
+  const attachBlocked = !selected && draftTeam && !draftTeamDefinition?.entryAgent ? t('teams.entryUnavailable') : !activeCaps?.images ? t('app.noImages', agentLabel(activeAgent)) : imagesBlocked(models, model);
 
   // The top bar names a thread's agent and directory, so the composer does not repeat them: its
   // strip is only for choosing them, before the thread exists.
-  const header = selected ? null : (
+  const header = selected || threadPending ? null : (
     <>
       <AgentPicker api={api} agents={agents} teams={teamDefinitions} value={draftTeam ? `team:${draftTeam}` : draftAgent} onChange={value => { const id = teamRecipient(value); setDraftTeam(id); if (id) { setDraftScratch(false); setDraftWorktree(false); setDraftCollaboration(false); } else pickAgent(value); }} accounts={accounts} onAddAccount={addAccount} />
       <ProjectPicker
         projects={projectOptions}
         machineLabel={host?.label ?? (hostId ? t('app.remoteMachine') : t('hosts.local'))}
         remote={Boolean(hostId)}
-        cwd={draftCwd}
+        cwd={beside?.worktree ? beside.project : draftCwd}
         scratch={draftScratch}
         scratchAvailable={scratchAvailable && !draftTeam}
         onPick={(cwd) => {
@@ -2072,9 +2606,16 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
         hosts={hosts}
         current={hostId}
         onPick={(id) => { if (id !== hostId) onHost(id); }}
-        onManage={() => setHostsOpen(true)}
+        onManage={() => openSettings('machines')}
       />}
-      {offer && !draftScratch && !draftTeam && <WorkspacePicker branch={offer.branch} changes={offer.changes} worktree={draftWorktree} onChange={setDraftWorktree} />}
+      {beside?.worktree && (
+        <button className="context-chip beside-chip" title={beside.cwd} aria-label={t('app.besideWorktreeLeave', beside.worktree)} onClick={() => { setDraftCwd(beside.project); setDraftBeside(null); }}>
+          <IconWorktree size={13} />
+          <span>{beside.worktree}</span>
+          <IconClose size={12} />
+        </button>
+      )}
+      {offer && !draftScratch && !draftTeam && !beside?.worktree && <WorkspacePicker branch={offer.branch} changes={offer.changes} worktree={draftWorktree} onChange={setDraftWorktree} />}
       {draftSectionId && sections.some((s) => s.id === draftSectionId) && (
         <button
           className="context-chip"
@@ -2090,11 +2631,12 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
   );
 
   // The team's own choices once there is a team; until then, what this device remembers. A hidden
-  // instance is not offered to a new team; one already in a running coordination stays.
+  // instance is not offered; one already in a running coordination stays, and instances that joined
+  // the hub after it started are offered alongside them.
   const leading = Boolean(coordination && selected && coordination.rootId === selected.id);
-  const teamAgents = agents.filter((a) => a.available && a.capabilities.coordination && (leading ? coordination!.agents.includes(a.id) : !a.hidden));
+  const teamAgents = agents.filter((a) => a.available && a.capabilities.coordination && (leading ? coordination!.agents.includes(a.id) || !a.hidden : !a.hidden));
   const teamDefaults: Record<string, MemberDefault> = leading ? coordination!.defaults ?? {} : memberDefaults;
-  const startingDefaults = Object.fromEntries(Object.entries(memberDefaults).filter(([id]) => teamAgents.some((a) => a.id === id)));
+  const startingDefaults = Object.fromEntries(Object.entries(memberDefaults).filter(([id]) => teamAgents.some((a) => a.id === id) || remoteAgents.some((a) => a.id === id)));
   const setMemberDefault = (agent: string, value: MemberDefault) => {
     const remembered = { ...memberDefaults, [agent]: value };
     setMemberDefaults(remembered);
@@ -2122,13 +2664,14 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
 
   const collaborationOptions: AgentMention[] = (!draftTeam && !selected?.coordination?.team && (selected?.coordination ? selected.coordination.rootId === selected.id : activeCaps?.coordination)) ? [
             ...(coordination?.members.map(m => ({ id: m.id, label: m.name, kind: 'member' as const })) ?? []),
-            // A hidden instance cannot be picked for new work; members of a running coordination stay.
-            ...agents.filter(a => a.available && a.capabilities.coordination && (coordination ? coordination.agents.includes(a.id) : !a.hidden)).map(a => ({ id: a.id, label: a.label, kind: 'agent' as const })),
-            ...remoteAgents.map(a => ({ id: a.id, label: a.label, kind: 'agent' as const, host: a.host, directories: [...new Set([...recentRemoteDirs(a.host), ...a.directories])] })),
+            // An instance hidden on purpose stays out; the roster follows the hub's live list, so
+            // instances that joined after the collaboration started are offered here too.
+            ...agents.filter(a => a.available && a.capabilities.coordination && (coordination ? coordination.agents.includes(a.id) || !a.hidden : !a.hidden)).map(a => ({ id: a.id, label: a.label, kind: 'agent' as const })),
+            ...remoteAgents.map(a => ({ id: a.id, label: a.label, name: a.name, machine: a.machine, kind: 'agent' as const, host: a.host, directories: [...new Set([...recentRemoteDirs(a.host), ...a.directories])] })),
           ] : [];
   const collaborationIcon = (m: AgentMention) => [...agents, ...remoteAgents].find((a) => a.id === (m.kind === 'agent' ? m.id : coordination?.members.find((v) => v.id === m.id)?.thread?.agent))?.icon;
 
-  const collaborationControl = (select: (mention: AgentMention) => void, chosen: AgentMention[]) => (!draftTeam && !selected?.coordination?.team && (activeCaps?.coordination || selected?.coordination) && <CoordinationPopover label={t('app.collab')} panelClassName="coord-picker-panel" triggerClassName={`tool-btn coord-tool${selected?.coordination || draftCollaboration ? ' on' : ''}`} triggerLabel={t('app.collab')} triggerTitle={selected?.coordination || draftCollaboration ? t('app.collabOn') : t('app.collab')} trigger={<><IconAgents size={16} /><span>{t('app.collab')}</span></>}>
+  const collaborationControl: NonNullable<ComponentProps<typeof Composer>['collaboration']> = (select, chosen, anchorRef, openSignal) => (<Popover label={t('app.collab')} panelClassName="coord-picker-panel" anchorRef={anchorRef} openSignal={openSignal}>
       {close => <CollaborationMenu options={collaborationOptions} selected={chosen} icon={collaborationIcon}
         onSelect={mention => { close(); select(mention); }}
         unavailable={selected?.coordination && !leading ? t('app.collabBack') : t('app.collabNone')}
@@ -2157,7 +2700,7 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
         </>}
         {selected?.coordination && <button className="pop-item compact" onClick={() => { setAgentsOpen(true); setFiles(null); close(); }}>{t('team.view')}</button>}
       </div>} />}
-    </CoordinationPopover>);
+    </Popover>);
 
   const left = (<>
     <PermissionPicker
@@ -2169,88 +2712,201 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
     />
   </>);
 
-  // Who takes over when the thread's agent has run out of plan: another instance of the same agent
-  // first (its own account, the same tools), otherwise any other agent that is up.
-  const current = agents.find((a) => a.id === selected?.agent);
-  const others = agents.filter((a) => a.available && !a.hidden && a.id !== selected?.agent);
-  const successor = others.find((a) => current?.adapter && a.adapter === current.adapter) ?? others[0] ?? null;
-  // The same moment, from the box: with the thread's agent out of plan, an @ hands it over.
+  // When the thread's agent has run out of plan, the one-click takeover must use the
+  // daemon's quota-aware order, not just the next visible instance in the list.
   const lastItem = timeline.items[timeline.items.length - 1];
+  const sessionInUse = selected?.status === 'error' && selected.failure?.code === 'session_in_use';
   const outOfPlan = Boolean(selected && !running && lastItem?.kind === 'error' && lastItem.planExhausted
     && (!selected.coordination || selected.coordination.rootId === selected.id));
+  useEffect(() => {
+    if (!selected || !outOfPlan || api.demo) { setTakeoverTarget(null); return; }
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    setTakeoverTarget(null);
+    // Quota windows move fast (a running successor can cross the threshold and come back within
+    // minutes), so an empty answer is retried while the card is up instead of hiding the button
+    // until the thread is reopened.
+    const probe = () => {
+      if (!alive) return;
+      void api.autoHandover(selected.id).then(value => {
+        if (!alive) return;
+        if (value.targets[0]) setTakeoverTarget({ threadId: selected.id, target: value.targets[0] });
+        else timer = setTimeout(probe, TAKEOVER_RETRY_MS);
+      }).catch(() => { if (alive) timer = setTimeout(probe, TAKEOVER_RETRY_MS); });
+    };
+    probe();
+    return () => { alive = false; if (timer) clearTimeout(timer); };
+  }, [api, api.demo, outOfPlan, selected?.id]);
+  const takeoverChoice = selected && takeoverTarget?.threadId === selected.id ? takeoverTarget.target : null;
+  const takeoverLabel = takeoverChoice ? [agents.find(a => a.id === takeoverChoice.agent)?.label ?? takeoverChoice.agent, takeoverChoice.model].filter(Boolean).join(' · ') : undefined;
 
   const teamWaiting = Boolean(coordination?.members.some((m) => m.thread?.waiting));
-  const teamRunning = coordination?.members.filter((m) => m.thread?.status === 'running').length ?? 0;
   const teamShown = Boolean(selected?.coordination && (selected.coordination.rootId !== selected.id || selected.coordination.children > 0) && !onPage && hostUp);
+  // The overview is a panel from one top-bar button now; the button carries only what asks for the
+  // person. The team it opens is the lead's own (a member's thread has none to show).
+  const overviewTeam = teamShown && coordination?.rootId === selected?.id ? coordination : null;
+  const teamNeeds = overviewTeam?.members.filter((member) => memberProgress(member) === 'need').length ?? 0;
+  // The conversation's turns, for naming the section each change belongs to in the diff dialog.
+  const turnOrder = useMemo(() => {
+    const seen = new Set<string>();
+    const order: string[] = [];
+    for (const item of timeline.items) {
+      if (!item.turnId || seen.has(item.turnId)) continue;
+      seen.add(item.turnId);
+      order.push(item.turnId);
+    }
+    return order;
+  }, [timeline.items]);
+  // One file's whole change history, opened from the changes group; read only while it is open.
   // A member's own thread: it was sent from the lead's, which is where its way back goes.
-  const atMember = Boolean(teamShown && selected!.coordination!.rootId !== selected!.id);
+  // A lead's earlier segments are retired seats of its own team, not members: they carry no "back to the lead" line.
+  const atMember = Boolean(teamShown && selected!.coordination!.rootId !== selected!.id && !selected!.coordination!.retired);
   // Where the thread runs, beside its title; a page or a team task names itself instead.
   const placeShown = Boolean(selected && !viewTitle && !(host && !hostUp) && !selected.coordination?.team && !atMember);
   const leadTitle = atMember ? threads.find((v) => v.id === selected!.coordination!.rootId)?.title ?? '' : '';
-  const teamNote = teamWaiting ? t('app.teamWaiting') : teamRunning ? t('team.running', teamRunning) : selected?.coordination?.paused ? t('team.paused') : '';
 
   // Older daemons advertise /compact before they expose the dedicated capability.
   const canCompact = activeCaps?.compact ?? (commandsByKey[commandsKey] ?? []).some((command) => command.name === 'compact' && command.kind !== 'skill');
+  // The agent's own context breakdown command, when its list has one (Claude Code's /context).
+  const hasContextCommand = (commandsByKey[commandsKey] ?? []).some((command) => command.name === 'context' && command.kind !== 'skill');
 
   const right = (
     <>
       {selected && (timeline.usage || canCompact) && <UsageMeter
+        key={selected.id}
         usage={timeline.usage}
+        sample={timeline.lastSample}
+        api={api}
+        threadId={selected.id}
         onCompact={canCompact ? () => send('/compact', []) : undefined}
+        onContext={hasContextCommand ? () => send('/context', []) : undefined}
         running={running}
         compactQueued={selected.queued?.some((message) => message.text.trim() === '/compact')}
         compactDisabled={(selected.queued?.length ?? 0) >= MAX_QUEUED}
       />}
       <ModelPicker
-      models={models}
-      model={model}
-      efforts={effortLevels}
-      effort={effort}
-      speed={speed}
-      onSpeed={activeCaps?.speed ? v => selected ? updateSelected({ speed: v }) : setDraftSpeed(v) : undefined}
-      onDiagnose={() => openObservability('diagnostics', activeAgent)}
-      openSignal={modelSignal}
-      onOpen={() => refreshActiveModels(true)}
-      onModel={(v) => {
-        if (selected) return updateSelected({ model: v }); // the daemon drops an effort the new model lacks
-        setDraftModel(v);
-        if (draftSpeed && !speedsForModel(models, v).some(s => s.id === draftSpeed)) setDraftSpeed(null);
-        if (draftEffort && !effortsForModel(models, v, effortLevels).includes(draftEffort)) setDraftEffort(null);
-      }}
-      onEffort={(v) => (selected ? updateSelected({ effort: v }) : setDraftEffort(v))}
+        preferenceStatus={!selected ? modelPreferences.status : undefined}
+        onRetryPreference={() => void modelPreferences.refresh()}
+        catalog={activeCaps?.modelCatalog}
+        models={models}
+        model={model}
+        efforts={effortLevels}
+        effort={effort}
+        speed={speed}
+        onSpeed={activeCaps?.speed ? v => selected ? updateSelected({ speed: v }) : modelPreferences.change(draftAgent, { model: draftModel, speed: v }) : undefined}
+        onDiagnose={() => openObservability('diagnostics', activeAgent)}
+        openSignal={modelSignal}
+        onOpen={() => refreshActiveModels(true)}
+        onModel={(v) => {
+          if (selected) return updateSelected({ model: v });
+          modelPreferences.change(draftAgent, { model: v });
+        }}
+        onEffort={(v) => selected ? updateSelected({ effort: v }) : modelPreferences.change(draftAgent, { model: draftModel, effort: v })}
       />
 
     </>
   );
 
+  const settingsGroups: SettingsGroup[] = [
+    { label: t('settings.preferences'), entries: [
+      ...(!demo ? [{ id: 'general', label: t('general.title'), icon: IconSettings, render: () => <GeneralSettingsDialog api={api} onSave={setStartupSettings} onClose={closeSettings} /> }] : []),
+      { id: 'appearance', label: t('appearance.title'), icon: IconPalette, render: () => <AppearancePanel appearance={appearance} theme={theme} onChange={setAppearance} onClose={closeSettings} /> },
+      { id: 'language', label: t('locale.menu'), icon: IconLanguage, render: () => <SettingsSection title={t('locale.menu')} hint={t('settings.automatic')}><div className="settings-options">
+        {[{ id: 'system' as const, name: t('locale.system') }, ...LOCALES].map(l => <button key={l.id} className="settings-link-row" role="radio" aria-checked={localeChoice() === l.id} onClick={() => navigate(() => chooseLocale(l.id))}><span>{l.name}</span>{localeChoice() === l.id && <IconCheck size={16} />}</button>)}
+      </div></SettingsSection> },
+      ...(!demo ? [
+        { id: 'push', label: t('push.title'), icon: IconBell, render: () => <PushSettingsDialog api={api} onClose={closeSettings} /> },
+        { id: 'feishu', label: t('feishu.title'), icon: IconSideChat, render: () => <FeishuSettingsDialog api={api} agents={agents} onClose={closeSettings} /> },
+        { id: 'assistant', label: t('personal.settings'), icon: IconSparkle, render: () => <AssistantSettingsPage api={api} agents={agents} setupNeeded={setupNeeded} onExplore={openExplore} path={settingsPath || 'assistant'} onNavigate={openSettings} onSave={setPersonal} /> },
+        { id: 'handover', label: t('auto.title'), icon: IconAgents, render: () => <HandoverSettingsDialog api={api} agents={agents} onClose={closeSettings} /> },
+      ] : []),
+    ] },
+    { label: t('settings.resources'), entries: [
+      ...(!demo ? [
+        { id: 'agents', label: t('agents.title'), icon: IconAgents, render: () => <AgentsPage api={api} agents={agents} onAdd={() => { setOnboardStep('results'); setOnboardOpen(true); }} onReload={reloadAgents} onLogin={openAgentLogin} /> },
+        { id: 'teams', label: t('teams.title'), icon: IconAgents, render: () => <TeamsPage api={api} agents={agents} onReload={reloadTeams} /> },
+        { id: 'skills', label: t('composerMenu.skills'), icon: IconSparkle, render: () => <SkillsPage api={api} token={token} hostId={hostId} hosts={hosts} agents={agents} onError={handleError} /> },
+        { id: 'mcp', label: 'MCP', icon: IconGlobe, render: () => <McpPage api={api} token={token} hostId={hostId} hosts={hosts} agents={agents} onError={handleError} /> },
+        { id: 'machines', label: t('hosts.machines'), icon: IconServer, render: () => <HostsPanel api={api} token={token} hosts={hosts} onOpenUsage={machine => openMachines(machine ?? 'local')} onChanged={reloadHosts} onClose={closeSettings} onError={handleError} /> },
+      ] : []),
+      { id: 'extensions', label: t('extensions.title'), icon: IconPuzzle, render: () => <ExtensionsPage api={api} demo={demo} extensions={extensions} threads={threads} onReload={() => void reloadExtensions()} onChange={changeExtension} onOpenView={openExtensionView} onError={handleError} /> },
+    ] },
+    { label: t('settings.history'), entries: [
+      { id: 'archive', label: t('archive.title'), icon: IconArchive, render: () => <ArchivePanel api={api} agents={agents} refreshKey={archiveKey} onRestore={thread => threadActions.run('restore', thread)} onDelete={thread => threadActions.run('delete', thread)} onError={handleError} /> },
+      ...(importAgents.length ? [{ id: 'import', label: t('import.title'), icon: IconImport, render: () => <ImportPanel api={api} agents={importAgents} onImported={openThread} onOpen={threadId => void openImported(threadId)} onError={handleError} /> }] : []),
+      ...(agents.some(a => !a.hidden && a.capabilities.quota) ? [{ id: 'quota', label: t('app.quota'), icon: IconGauge, render: () => <QuotaBoard api={api} agents={agents} current={activeAgent} account={quotaAccount(settingsPath)} onAccount={id => openSettings(`quota/${encodeURIComponent(id)}`)} /> }] : []),
+      { id: 'activity', label: t('activity.title'), icon: IconActivity, render: () => <ActivityPage api={api} agents={agents} onOpenThread={pick} onError={handleError} /> },
+      ...(!demo ? [{ id: 'observability', label: t('obs.title'), icon: IconGauge, render: () => <ObservabilityPage api={api} agents={agents} initial="usage" /> }] : []),
+      ...enabledViews(extensions ?? []).filter(v => v.view.sidebar?.pinned === false).map(v => ({ id: `ext:${v.extensionId}/${v.view.id}`, label: v.view.title[locale()], icon: (props: { size?: number }) => <HostIcon name={v.view.icon} {...props} />, onOpen: () => openExtensionView(extensionHash(v)) })),
+    ] },
+    { label: t('settings.account'), entries: [demo
+      ? { id: 'connect', label: t('connect.connectHub'), icon: IconSignIn, onOpen: () => navigate(askToConnect) }
+      : { id: 'sign-out', label: t('app.signOut'), icon: IconSignOut, onOpen: () => setConfirmSignOut(true) }],
+    },
+  ];
+  // The same body in both shapes: the standing panel beside the conversation, and the popover a
+  // narrow window still gets. Only the standing one keeps itself open behind its own rows.
+  const overviewBody = (close: () => void, persistent: boolean, detail?: OverviewSection) => selected && !isOptimisticThreadId(selected.id) && api && (
+    <ThreadOverview key={`${hostId ?? ''}:${selected.id}:${detail ?? 'preview'}`}
+      detail={detail} onLoadingChange={setOverviewLoading}
+      onViewAll={(section, returnToPreview = true) => setOverviewDetail({ api, threadId: selected.id, section, returnToPreview })}
+      api={api} threadId={selected.id} updatedAt={selected.updatedAt} active={selected.status === 'running'}
+      team={overviewTeam} agents={agents} plan={topPlan} roots={threadRoots}
+      loadFile={loadFile} persistent={persistent}
+      onOpenMember={(member) => { setAgentsStart(member ?? null); setAgentsOpen(true); setFiles(null); }}
+      onOpenDiff={(file) => setDiffFile({ threadId: selected.id, file })}
+      onOpenPicture={compact ? undefined : (path, name) => setPicture({ threadId: selected.id, path, name })}
+      onOpenFile={async (path) => {
+        if (/\.html?$/i.test(path)) setPreview({ threadId: selected.id, path });
+        else await openFileLink(path);
+      }}
+      onPreview={(path) => setPreview({ threadId: selected.id, path })}
+      onOpenTrace={() => { setAgentsOpen(false); setFiles(null); setTraceOpen(true); }}
+      onClose={close}
+    />
+  );
+
   return (
-    <div
+    <QuotaNavigation.Provider value={() => openSettings('quota')}><div
       className={`app${listOpen ? ' drawer-open' : ''}${sidebarHidden && !compact ? ' sidebar-hidden' : ''}${sidebarDrag ? ' sidebar-resizing' : ''}`}
       style={{ '--sidebar-w': `${sidebarWidth}px` } as CSSProperties}
+      onPointerDownCapture={() => { startupPending.current = false; }}
+      onKeyDownCapture={() => { startupPending.current = false; }}
     >
-      {remotePick && (
+      {remotePick && (remotePick.manage ? (
+        <RootsDialog
+          api={remotePick.api}
+          roots={remotePick.manage}
+          machine={remotePick.machine}
+          onChange={(config) => openRemoteRoots(remotePick.host, config)}
+          onCancel={() => setRemotePick((p) => (p ? { ...p, manage: null } : p))}
+        />
+      ) : (
         <DirectoryPicker
           api={remotePick.api}
           roots={remotePick.roots}
           selected={remotePick.selected}
           machine={remotePick.machine}
-          onRootsChange={(config) => setRemotePick((p) => (p ? { ...p, roots: config.workdirs } : p))}
-          onManageRoots={() => setRemotePick(null)}
+          onRootsChange={(config) => applyRemoteWorkdirs(remotePick.host, config)}
+          onManageRoots={() => {
+            // The dialog needs each root's own remove flag, so the machine is asked before it opens;
+            // a machine that cannot answer leaves the picker standing with the error said.
+            void remotePick.api.workdirs().then((config) => openRemoteRoots(remotePick.host, config)).catch(handleError);
+          }}
           onSelect={(cwd) => { rememberRemoteDir(remotePick.host, cwd); remotePick.choose(cwd); }}
           onClose={() => setRemotePick(null)}
         />
-      )}
-      {showDirPicker && (
+      ))}
+      {/* The roots dialog stands in for the picker it was opened from, the way it does remotely;
+          from the project menu it still stands alone, with no picker behind it. */}
+      {showDirPicker && projectDialog !== 'roots' && (
         <DirectoryPicker
           api={api}
           roots={workdirs}
           selected={draftCwd}
           machine={host?.label ?? (hostId ? t('app.remoteMachine') : t('hosts.local'))}
           onRootsChange={applyWorkdirs}
-          onManageRoots={() => {
-            setShowDirPicker(false);
-            setProjectDialog('roots');
-          }}
+          onManageRoots={() => setProjectDialog('roots')}
           onSelect={(cwd) => {
             setDraftCwd(cwd);
             setDraftScratch(false);
@@ -2267,20 +2923,27 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
             setProjectDialog(null);
             setDraftCwd(path);
             setDraftScratch(false);
-            setToast({ message: t('app.projectCreated', folderName(path)) });
           }}
         />
       )}
       {projectDialog === 'roots' && <RootsDialog api={api} roots={roots} onChange={applyWorkdirs} onCancel={() => setProjectDialog(null)} />}
+      {/* The sidebar, the conversation and the panels beside it are one sheet of paper on a
+          desktop; the window's band shows around it. Overlays stay outside, over the window. */}
+      {/* Real top-anchored fixed DOM strip for iOS 26/27 WebKit status-bar colour sampling (pseudo-elements are ignored). */}
+      <div className="status-bar-cap" aria-hidden="true" />
+      <div className="shell">
       <aside className="sidebar">
         <Sidebar
           personalDirectory={personal?.directory}
           storagePrefix={showcase ? 'calli.showcase.sidebar' : undefined}
           showEmptySections={!showcase}
-          threads={topLevelThreads}
+          threads={listedThreads}
           members={teamMembers}
+          forks={forkMembers}
+          onForkSubchat={threadActions.forkSubchat}
+          onToggleDone={(thread) => void patchBoardThread(thread.id, { done: !thread.doneAt }).catch(handleError)}
           sections={sections}
-          agents={agents}
+          agents={sidebarAgents}
           selectedId={selectedId}
           onSelect={pick}
           onNew={() => newThread()}
@@ -2288,32 +2951,45 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
           compact={compact}
           onSearch={api ? (q) => api.search(q) : undefined}
           onOpenHit={(hit) => void openHit(hit)}
-          onOpenSettings={(x, y) => setSettingsAt({ x, y })}
+          onOpenSettings={() => showcase ? showcase.onInstall() : openSettings()}
           hosts={hosts}
           hostId={hostId}
-          onHost={onHost && ((id) => {
+          onHost={onHost && ((id) => navigate(() => {
             setAllHosts(false);
             if (id !== hostId) onHost(id, 'list');
-          })}
+          }))}
           hostDown={Boolean(host) && !hostUp}
           loading={!threadsKnown}
           merged={merging ? [
-            { hostId, label: host?.label ?? t('hosts.local'), state: (Boolean(host) && !hostUp ? 'offline' : threadsKnown ? 'live' : 'loading') as HostSource['state'], at: observedAt, threads },
+            { hostId, label: host?.label ?? t('hosts.local'), state: (Boolean(host) && !hostUp ? 'offline' : threadsKnown ? 'live' : 'loading') as HostSource['state'], at: observedAt, threads: routerThreadId ? threads.filter((t) => t.id !== routerThreadId) : threads, agents: sidebarAgents },
             ...elsewhere,
           ].sort((a, b) => (a.hostId === null ? -1 : b.hostId === null ? 1 : hosts.findIndex((h) => h.id === a.hostId) - hosts.findIndex((h) => h.id === b.hostId))) : null}
           onAll={keepThreads && hosts.length > 0 ? () => setAllHosts(true) : undefined}
           onOpenElsewhere={onHost && ((id, thread) => onHost(id, { thread }))}
+          external={externalSessions}
+          externalState={externalState}
+          onImportExternal={importExternal}
+          importingExternal={importingExternal}
+          externalError={externalError}
+          moreExternal={externalCursor !== null}
+          onLoadMoreExternal={loadMoreExternal}
           onHide={compact ? undefined : toggleSidebar}
-          onThreadMenu={threadActions.openThreadMenu}
+          onThreadMenu={(thread, x, y) => openMachineMenu(thread.id, { x, y })}
           onSectionMenu={threadActions.openSectionMenu}
           onNewSection={threadActions.newSection}
           onOpenTodos={showcase ? undefined : openTodos}
           todosActive={onTodos}
+          onOpenMachines={showcase ? undefined : () => openMachines()}
+          machinesActive={onMachines}
+          onOpenDesk={showcase ? undefined : () => openDesk()}
+          deskActive={onDesk || onRouterThread}
+          petBust={petBust}
           onOpenSchedules={showcase ? undefined : openSchedules}
-          onOpenDesktop={hasDesktop ? () => { setDrawer(false); setDesktop('open'); } : undefined}
+          onOpenDesktop={hasDesktop ? () => openDesktop() : undefined}
           desktopRunning={desktop === 'minimized'}
           schedulesActive={onSchedules}
           extensionNav={extensionNav}
+          draftKeys={draftKeys}
           notice={demo && compact ? showcase ? showcase.notice(selectedId, extWant) : <DemoBar compact onConnect={askToConnect} /> : undefined}
         />
       </aside>
@@ -2336,11 +3012,13 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
         />
       )}
 
-      <main className="main" ref={mainRef}>
+      {/* A conversation under way leans toward the middle of the screen, as in Codex; a new
+          thread, and the pages, stay centred where they are. */}
+      <main className={`main${(!onPage || onDesk) && !(host && !hostUp) ? ' glass-chat' : ''}${(selected || threadPending) && !onPage && hostUp && !compact && desktop !== 'open' ? ' lean' : ''}${overviewRoom || (activeOverviewDetail && overviewDock && overviewOpen && !dockOpen) ? ' overview-room' : ''}`} ref={mainRef}>
         {compact && selected && !listOpen && !onPage && hostUp && (
-          <ThreadQuickSwitch threads={topLevelThreads} selectedId={selected.id} agents={agents} onSelect={pick} />
+          <ThreadQuickSwitch threads={topLevelThreads} selectedId={selected.id} agents={agents} onSelect={pick} hostId={hostId} draftKeys={draftKeys} />
         )}
-        <header className="topbar">
+        {!onSettings && <header className="topbar">
           {/* In a member's thread the way back is to the thread that sent it, not to the list. */}
           {compact && atMember ? (
             <button className="icon-btn menu-btn" aria-label={t('app.backToLead')} onClick={() => pick(selected!.coordination!.rootId)}>
@@ -2365,66 +3043,97 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
           <div className="topbar-heading">
             {/* Every page names itself here, the way a thread does: the bar is never left blank. */}
             {/* On a phone there is no room for the tag: the title itself opens where the thread runs. */}
-            {placeShown && !compact && <ThreadPlace thread={selected!} agent={agentLabel(selected!.agent)} host={host?.label} />}
-            {compact && placeShown ? (
-              <ThreadPlace thread={selected!} agent={agentLabel(selected!.agent)} host={host?.label} title={selected!.title} />
-            ) : (
-              <div className="topbar-title">{host && !hostUp ? host.label : viewTitle ?? (selected ? selected.title : t('sidebar.newThread'))}</div>
-            )}
-            {selected?.coordination?.team && <div className={`team-task-status${['awaiting_confirm', 'needs_attention'].includes(selected.coordination.team.status) ? ' attention' : ''}`}><span className="team-task-name">{selected.coordination.team.name}</span><span> · {t(`teams.${selected.coordination.team.status}`)}</span></div>}
-            {!selected && host && hostUp && <div className="topbar-sub">{host.label}</div>}
-            {atMember && (
-              <button className="topbar-sub topbar-lead-link" title={t('app.backToLead')} onClick={() => pick(selected!.coordination!.rootId)}>
-                {agentLabel(selected!.agent)} · {t('app.leadThread', leadTitle)}
-              </button>
-            )}
+            <div className="topbar-title-pill">
+              {placeShown && !compact && <ThreadPlace thread={selected!} agent={agentLabel(selected!.agent)} host={host?.label} />}
+              {threadPending && !viewTitle && !compact && <div className="pop" aria-hidden="true"><span className="icon-btn place-icon"><IconFolder size={16} /></span></div>}
+              {compact && placeShown ? (
+                <ThreadPlace thread={selected!} agent={agentLabel(selected!.agent)} host={host?.label} title={onRouterThread ? routerTitle : selected!.title} />
+              ) : (
+                <div className="topbar-title">{host && !hostUp ? host.label : viewTitle ?? (selected ? (onRouterThread ? routerTitle : selected.title) : threadPending ? '' : t('sidebar.newThread'))}</div>
+              )}
+            </div>
+            {!selected && !threadPending && host && hostUp && <div className="topbar-sub">{host.label}</div>}
+            <div className="topbar-chips">
+              {selected?.coordination?.team && <div className={`topbar-chip team-task-status${['awaiting_confirm', 'needs_attention'].includes(selected.coordination.team.status) ? ' attention' : ''}`}><span className="team-task-name">{selected.coordination.team.name}</span><span> · {t(`teams.${selected.coordination.team.status}`)}</span></div>}
+              {busyLine && busyLine.threadId === selected?.id && <div className="topbar-chip topbar-sub topbar-busy">{busyLine.message}</div>}
+              {atMember && (
+                <button className="topbar-chip topbar-sub topbar-lead-link" title={t('app.backToLead')} onClick={() => pick(selected!.coordination!.rootId)}>
+                  {agentLabel(selected!.agent)} · {t('app.leadThread', leadTitle)}
+                </button>
+              )}
+            </div>
           </div>
+          {onDesk && !selected && <div className="topbar-desk" ref={setDeskSlot} />}
           {selected && (
             <div className="topbar-actions">
-              {/* The team, as one more icon: how many with a badge, orange when one of them needs you. */}
-              {teamShown && !atMember && !(roomy && !agentsOpen && !files && coordination) && (
-                <button className={`icon-btn topbar-agents${teamWaiting ? ' attention' : ''}${agentsOpen ? ' on' : ''}`} aria-label={t('team.view')} aria-pressed={agentsOpen} title={teamNote || t('sidebar.agents', selected.coordination!.children)} onClick={() => { setAgentsStart(null); setAgentsOpen((v) => !v); setFiles(null); }}>
-                  <IconAgents />
-                  <span className="topbar-badge">{selected.coordination!.children}</span>
+              {/* On narrow screens and phones the overview opens from the top bar; on wide desktop
+                  screens it lives inside the right-edge tool rail alongside folder/terminal/Git. */}
+              {api && hostUp && !overviewDock && (
+                <Popover
+                  key={`${hostId ?? ''}:${selected.id}`}
+                  label={t('overview.label')}
+                  prepare={() => prepareOverview(api, selected.id, selected.updatedAt)}
+                  openSignal={overviewSignal}
+                  triggerBusy={overviewLoading}
+                  triggerClassName={`icon-btn topbar-overview${teamNeeds ? ' attention' : ''}`}
+                  triggerLabel={t('overview.label')}
+                  triggerTitle={teamNeeds ? t('overview.needsYou', teamNeeds) : t('overview.label')}
+                  align="end"
+                  placement="below"
+                  panelClassName="overview-panel"
+                  trigger={<><IconOverview />{teamNeeds > 0 && <span className="topbar-badge">{teamNeeds}</span>}</>}
+                >
+                  {(close) => overviewBody(close, false)}
+                </Popover>
+              )}
+              {/* A phone keeps its plan button: it has no margin card, and the lead's list of what
+                  leaves the bar was the desktop's. The overview has the plan too, one tap away. */}
+              {compact && topPlan && !onPage && <PlanButton item={topPlan} />}
+              {compact && (
+                <button className="icon-btn topbar-new" aria-label={t('sidebar.newThread')} onClick={() => newThread()}>
+                  <IconEdit />
                 </button>
               )}
-              {teamShown && !atMember && teamNote && !compact && !(roomy && !agentsOpen && !files && coordination) && (
-                <span className={`topbar-team-note${teamWaiting ? ' attention' : ''}`}>{teamNote}</span>
-              )}
-              <button
-                className={`icon-btn topbar-files${files ? ' on' : ''}`}
-                aria-label={t('files.files')}
-                aria-pressed={Boolean(files)}
-                title={t('files.files')}
-                onClick={() => { setAgentsOpen(false); setFilesThreadId(selected?.id ?? null); setFiles(files ? null : { path: null, seq: ++filesSeq.current }); }}
-              >
-                <IconFiles />
-              </button>
-              {!compact && (
-                <button className="icon-btn topbar-term" aria-label={t('actions.terminal')} title={t('term.title')} onClick={() => (demo ? askToConnect() : openTerminal())}>
-                  <IconTerminal />
-                </button>
-              )}
-              <button className="icon-btn topbar-new" aria-label={t('sidebar.newThread')} onClick={() => newThread()}>
-                <IconEdit />
-              </button>
               <button
                 className="icon-btn topbar-more"
                 aria-label={t('app.threadMore')}
                 onClick={(e) => {
                   const rect = e.currentTarget.getBoundingClientRect();
-                  threadActions.openThreadMenu(selected, rect.right - 200, rect.bottom + 6);
+                  threadActions.openPageMenu(selected, rect.right, rect.bottom + 6);
                 }}
               >
                 <IconMore />
               </button>
             </div>
           )}
-        </header>
+        </header>}
+
+        {/* Rows that wait for a decision, in the flow of the page rather than over it: a newer
+            build to load, a just-archived thread to bring back. */}
+        {newVersion && (
+          <div className="notice-row" role="status">
+            <span>{t('app.newVersion')}</span>
+            <button className="notice-act" onClick={() => window.location.reload()}>{t('preview.refresh')}</button>
+            <button className="notice-x" aria-label={t('app.dismiss')} onClick={() => setNewVersion(false)}>×</button>
+          </div>
+        )}
+        {archivedUndo && (
+          <div className="notice-row" role="status" key={archivedUndo.nonce}>
+            <span>{t('actions.archivedNotice', archivedUndo.thread.title)}</span>
+            <button
+              className="notice-act"
+              onClick={() => {
+                threadActions.run('restore', archivedUndo.thread);
+                setArchivedUndo(null);
+              }}
+            >
+              {t('actions.undo')}
+            </button>
+            <button className="notice-x" aria-label={t('app.dismiss')} onClick={() => setArchivedUndo(null)}>×</button>
+          </div>
+        )}
 
         {demo && (showcase ? showcase.notice(selectedId, extWant) : <DemoBar compact={compact} onConnect={askToConnect} />)}
-
-        {selected && !onPage && hostUp && <HandoverTrail api={api} merged={mergedHandover} onToggle={() => setSingleSegmentId(mergedHandover ? selected.id : null)} thread={selected} threads={threads} agentLabel={agentLabel} onSelect={pick} onRefresh={() => { setSingleSegmentId(null); void refreshThreads(); }} />}
 
         {error && (
           <div className="banner" role="alert">
@@ -2435,7 +3144,10 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
           </div>
         )}
 
-        {host && !hostUp ? (
+        {onSettings ? (
+          <SettingsPage groups={settingsGroups} path={settingsPath} onNavigate={openSettings} onClose={closeSettings} closeOnRoot={settingsOrigin.current?.entry === 'quota' && settingsPath === 'quota'}
+            detailTitle={settingsPath.startsWith('assistant') ? assistantTitle(settingsPath) : undefined} />
+        ) : host && !hostUp ? (
           // The machine's threads are over there; until it is back there is only this to say.
           <div key="host-down" className="scroller">
             <HostDown host={host} onRetry={() => api.reconnectHost(host.id).catch(() => undefined).then(reloadHosts)} />
@@ -2456,12 +3168,50 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
           </div>
         ) : onExt ? (
           // An extension's view, behind a boundary of its own. Until the list is read, it is on its way.
-          <div key={`ext:${extOpen ? `${extOpen.extensionId}/${extOpen.view.id}` : ''}`} className="scroller">
+          <div key={`ext:${extOpen ? `${extOpen.extensionId}/${extOpen.view.id}` : ''}`} className="extension-stage"><div className="scroller">
             {extOpen && extInputs ? (
-              <ExtensionView api={api} extensionId={extOpen.extensionId} viewId={extOpen.view.id} name={extName} inputs={extInputs} onOpenThread={pick} onSetThreadDone={setThreadDone} />
+              <ExtensionView api={api} extensionId={extOpen.extensionId} viewId={extOpen.view.id} name={extName} inputs={extInputs} onOpenThread={openBoardThread}
+                onSetThreadDone={(id, done) => patchBoardThread(id, { done }).catch(error => { handleError(error); throw error; })}
+                onSetThreadStage={(id, stage) => patchBoardThread(id, { stage })}
+                navigate={{ openThread: openBoardThread, peekThread: id => {
+                  if (window.matchMedia('(max-width: 640px)').matches) { openBoardThread(id); return; }
+                  const machine = threadMachine(machineSources, id);
+                  const thread = machineSources.flatMap(source => source.threads).find(thread => thread.id === id)!;
+                  setPeek({ machine, api: threadApi(id), thread, returnFocus: document.activeElement instanceof HTMLElement ? document.activeElement : null });
+                }, threadMenu: (id, at) => openMachineMenu(id, at),
+                  newThread: options => {
+                    const machine = options?.machine === undefined ? hostId : options.machine;
+                    if (machine !== hostId) onHost?.(machine, { draft: { project: options?.project } });
+                    else newThread({ cwd: options?.project });
+                  } }}
+                onAskAssistant={async text => {
+                  const assistantApi = hostId === null ? api : new Api(token);
+                  const result = await assistantApi.petSay(text);
+                  rememberRouterThreadId(assistantApi.host, result.threadId);
+                  if (hostId !== null) onHost?.(null, { thread: result.threadId });
+                  else { setRouterThreadId(result.threadId); openThread(await api.thread(result.threadId)); }
+                }} onExtensionChange={changeExtension} />
             ) : (
               <div className="loading-note">{t('common.loading')}</div>
             )}
+            </div>
+            {peek && <ThreadPeek key={`${peek.machine ?? ''}:${peek.thread.id}`} api={peek.api} initial={peek.thread} returnFocus={peek.returnFocus}
+              draftKey={peek.machine ? `host:${peek.machine}:${peek.thread.id}` : peek.thread.id}
+              onClose={() => setPeek(null)} onOpen={() => openBoardThread(peek.thread.id)}
+              onChange={updated => updateMachineThread(peek.machine, updated)}
+              noteSignal={noteSignal} onNoteConsumed={consumeNote} onNotesChange={onNotesChangeFor}
+              onOpenFile={!peek.machine ? openFileLink : undefined} />}
+          </div>
+        ) : onMachines ? (
+          <div key="machines" className="scroller">
+            <MachineUsagePage
+              key={`${hostId ?? 'local'}:${machineKey}`}
+              api={api}
+              token={token}
+              hosts={hosts}
+              open={machinePath}
+              onOpen={openMachines}
+            />
           </div>
         ) : onObservability ? (
           <div key="observability" className="scroller">
@@ -2498,8 +3248,10 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
           </div>
         ) : onSchedules ? (
           // The same: a document-style page with a scroller of its own.
-          <div key="schedules" className="scroller">
+          <div key="schedules" className="scroller schedules-scroller">
             <SchedulesPage
+              path={schedulePath}
+              onNavigate={openSchedules}
               api={api}
               schedules={schedules}
               agents={agents}
@@ -2509,6 +3261,27 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
               onOpenThread={(id) => pick(id)}
               onError={handleError}
             />
+          </div>
+        ) : onDesk ? (
+          <div key="desk" className="scroller">
+            <AssistantHome key={setupNotice?.at} setupNeeded={setupNeeded} onExplore={openExplore} api={api} todos={todos} loading={todosLoading} error={todosError} threads={threads} agents={agents}
+              personal={personal} personalError={personalError} refreshKey={todosKey} onReload={reloadTodos}
+              // Not `pick`: the assistant home's rows and links can name a thread this list no longer
+              // holds (archived since it was read); openThreadById still opens it, and says so
+              // honestly when nothing answers, instead of the empty new-thread page.
+              onPersonalChange={setPersonal} onPersonalRetry={reloadPersonal} onOpenThread={openThreadById} onOpenPlans={openTodos}
+              onConfigure={() => openSettings('assistant')} threadsKnown={threadsKnown}
+              openFinds={deskFinds} onFindsOpened={() => setDeskFinds(false)}
+              onSpreadChange={setDeskSpread} revealTodoId={revealTodo} onRevealTodo={() => setRevealTodo(null)}
+              path={deskPath} onPathChange={setDeskPath}
+              focusSignal={chatFocus} headerSlot={deskSlot} initialThreadId={routerThreadId}
+              topLead={sidebarHidden && !compact ? (
+                <div className="topbar-lead">
+                  <button className="icon-btn" aria-label={t('app.showSidebar')} title={t('app.showSidebarKey', SIDEBAR_SHORTCUT)} onClick={toggleSidebar}><IconSidebar /></button>
+                  <button className="icon-btn" aria-label={t('sidebar.newThread')} title={t('sidebar.newThread')} onClick={() => newThread()}><IconEdit /></button>
+                </div>
+              ) : undefined}
+              noteSignal={noteSignal} onNoteConsumed={consumeNote} onNotesChange={onNotesChangeFor} onOpenFile={openFileLink} />
           </div>
         ) : onTodos ? (
           // A scroller of its own: the thread's one pins itself to the bottom, a document starts at the top.
@@ -2536,33 +3309,50 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
           </div>
         ) : (
         <div key="thread" className="scroller" ref={scrollerRef} onScroll={onScroll} {...gestureProps}>
-          {selected && <TurnRuler key={selected.id} threadId={selected.id} scrollerRef={scrollerRef} previews={turnPreviewMap} turnIds={rulerTurnIds} onJump={turnId => setJump({ threadId: selected.id, turnId })} />}
-          {selected && <AutoHandoverNotice api={api} thread={selected} agents={agents} />}
-          {selected && eventsLoading && <div className="loading-note">{t('common.loading')}</div>}
+          {selected && <TurnRuler key={`ruler:${selected.id}`} threadId={selected.id} scrollerRef={scrollerRef} previews={turnPreviewMap} turnIds={rulerTurnIds} onJump={turnId => setJump({ threadId: selected.id, turnId })} />}
+          {onRouterThread && petStatus?.installed && <PetPortrait api={api} status={petStatus} onAway={setPortraitAway} />}
           {showcase && selected && !eventsLoading && !timeline.items.length && showcase.intro(selected.id)}
-          {selected ? (
-            <MergedHistory
-              key={`${handoverHistoryKey(selected, threads)}:${mergedHandover}`}
-              api={api} thread={selected} merged={mergedHandover} ready={historyReady} agentLabel={agentLabel}
-              onBrowseOlder={() => { stickToBottom.current = false; setAtBottom(false); }}
-              canFork={thread => ({ enabled: Boolean(thread.agentSessionId && capsOf(thread.agent)?.fork), any: Boolean(capsOf(thread.agent)?.forkAt) })}
-              onSegmentFork={(thread, turn) => threadActions.forkAt(thread, turn)}
-              onSegmentFile={async (thread, raw) => {
-                const ref = fileRef(raw);
-                const file = await api.threadText(thread.id, ref.path);
-                setAgentsOpen(false); setFilesThreadId(thread.id);
-                setFiles({ path: file.path, line: ref.line, file, seq: ++filesSeq.current });
-              }}
-              onSegmentPreview={(thread, path) => setPreview({ threadId: thread.id, path })}
+          {selected && eventsLoading ? (
+            <ConversationSkeleton />
+          ) : selected ? (
+            <ThreadView
+              key={`thread:${selected.id}`}
+              onOpenFinds={onRouterThread ? () => openDesk(true) : undefined}
               historyApi={api ?? undefined}
+              onQuote={(quote, turnId, threadId) => setNoteSignal({ draftKey: composerDraftKey, note: { id: `note-${Date.now()}`, quote, comment: '', nonce: Date.now(), ...(threadId && threadId !== selectedId ? { source: { threadId, turnId } } : {}) } })}
+              onQuoteImage={quoteImage} quotedImageNumbers={quotedImageNumbers}
+              onMessageContext={!demo && !voice.state.active && !writing ? async (text, turnId, threadId) => {
+                const scope = composerScope;
+                const source = await messageSnapshot(text, turnId, threadId);
+                if (composerScopeRef.current !== scope) return;
+                const value = await api.createReference({ kind: 'message', ...source });
+                if (composerScopeRef.current === scope) setMessageReference({ scope, value, nonce: Date.now() });
+              } : undefined}
+              onHandToAssistant={!demo ? async (text, turnId, threadId) => setAssistantMessage(await messageSnapshot(text, turnId, threadId)) : undefined}
               historyThreadId={selected.id}
-              items={timeline.items}
+              historyTitle={selected.title}
+              items={threadItems}
               revealTurnId={jump?.threadId === selected.id ? jump.turnId : undefined}
               roots={threadRoots}
               loadImage={loadImage}
               loadFile={loadFile}
               onOpenFile={openFileLink}
               onPreview={selected ? (path) => setPreview({ threadId: selected.id, path }) : undefined}
+              // A delivery names its sender; the team roster says which thread is theirs, and the
+              // body's footer can offer to go there — the person's own navigation, nothing sideways.
+              memberThreadId={coordination ? (name) => coordination.members.find(m => m.name === name)?.id ?? null : undefined}
+              onOpenMemberThread={(id) => {
+                // A member on another machine has its thread there; the member panel reads it from that machine.
+                if (coordination?.members.find(m => m.id === id)?.host) { setAgentsStart(id); setAgentsOpen(true); setFiles(null); return; }
+                const known = threads.find(t => t.id === id);
+                if (known) { openThread(known); return; }
+                if (api) void api.thread(id).then(openThread).catch(handleError);
+              }}
+              // A message names another thread in passing; the link opens it like a pick in the list.
+              threads={threads}
+              agents={agents}
+              supervising={Boolean(selected.supervision?.active)}
+              onOpenThread={openThreadById}
               hasOlder={hasOlder}
               loadingOlder={loadingOlder}
               onLoadOlder={loadOlder}
@@ -2571,55 +3361,93 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
               // The button appears the moment the log says a turn is over; the thread list hears of it
               // a beat later, so the log's word on whether a turn is running is the one to go by.
               onFork={
-                selected.agentSessionId && activeCaps?.fork
-                  ? (turnId) => threadActions.forkAt(timeline.running ? selected : { ...selected, status: 'idle' }, turnId)
+                !selected.archivedAt
+                  ? (turnId) => threadActions.forkAt(
+                      { ...selected, status: timeline.running || (!historyReady && selected.status === 'running') ? 'running' : 'idle' },
+                      turnId,
+                    )
                   : undefined
               }
+              onHandoff={!selected.archivedAt ? () => threadActions.handoff(selected) : undefined}
               forkAnyTurn={Boolean(activeCaps?.forkAt)}
               revision={historyRevision}
               onEdit={
-                selected.agentSessionId && activeCaps?.editMessage && !mergedHandover
+                selected.agentSessionId && activeCaps?.editMessage
                   ? async (turnId, edit) => {
                       stickToBottom.current = true;
                       await api.editTurn(selected.id, turnId, edit);
                     }
                   : undefined
               }
-              takeover={successor ? {
-                label: successor.label,
+              takeover={outOfPlan ? {
+                label: takeoverLabel,
                 busy: takingOver,
-                go: () => {
+                go: takeoverChoice ? () => {
                   setTakingOver(true);
-                  void threadActions.takeOver(selected, successor.id).catch(() => undefined).finally(() => setTakingOver(false));
+                  void threadActions.forkContinue(selected, takeoverChoice).catch(() => undefined).finally(() => setTakingOver(false));
+                } : undefined,
+                choose: () => threadActions.forkSubchat(selected),
+              } : null}
+              resume={!api.demo && selected.autoHandover?.resume !== undefined ? {
+                armed: Boolean(selected.autoHandover.resume),
+                resetsAt: selected.autoHandover.resume?.resetsAt ?? null,
+                error: selected.autoHandover.resume?.lastError,
+                busy: resumeBusy,
+                onArm: () => {
+                  setResumeBusy(true);
+                  void api.setResume(selected.id, true).catch(handleError).finally(() => setResumeBusy(false));
                 },
-                choose: () => threadActions.handover(selected),
+                onCancel: () => {
+                  setResumeBusy(true);
+                  void api.setResume(selected.id, false).catch(handleError).finally(() => setResumeBusy(false));
+                },
+              } : null}
+              autoRetry={!api.demo && selected.autoRetry ? {
+                attempts: selected.autoRetry.attempts,
+                max: selected.autoRetry.max,
+                nextAt: selected.autoRetry.nextAt,
+                busy: autoRetryBusy,
+                onCancel: () => {
+                  setAutoRetryBusy(true);
+                  void api.cancelAutoRetry(selected.id).catch(handleError).finally(() => setAutoRetryBusy(false));
+                },
+              } : null}
+              advance={!api.demo && selected.advance?.nextAt ? {
+                reason: selected.advance.reason,
+                attempts: selected.advance.attempts,
+                max: selected.advance.max,
+                nextAt: selected.advance.nextAt,
+                ...(selected.advance.what !== undefined ? { what: selected.advance.what } : {}),
+                busy: advanceBusy,
+                onCancel: () => {
+                  setAdvanceBusy(true);
+                  void api.cancelAdvanceWatch(selected.id).catch(handleError).finally(() => setAdvanceBusy(false));
+                },
               } : null}
             />
+          ) : threadPending ? (
+            <ConversationSkeleton />
           ) : (
             <div className="empty">
-              <h2>{draftScratch ? t('app.emptyScratch') : t('app.emptyIn', folderName(draftCwd))}</h2>
+              <h2>{draftScratch ? t('app.emptyScratch') : t('app.emptyIn', folderName(beside?.worktree ? beside.project : draftCwd))}</h2>
             </div>
           )}
+          {selected && <AutoHandoverNotice api={api} thread={selected} agents={agents} onOpenThread={openThreadById} />}
         </div>
         )}
 
         <div className="jump-anchor">
-          {selected && !atBottom && (
+          {selected && !onPage && !atBottom && (
             <button className="jump-btn" aria-label={t('app.toBottom')} onClick={jumpToBottom}>
               <IconArrowDown size={17} />
             </button>
           )}
         </div>
 
-        {/* A team at work is shown where there is room to spare: a card in the margin on a wide
-            screen, otherwise a mark in the top bar. Nothing is added above the composer. */}
-        {teamShown && roomy && !agentsOpen && !files && coordination && coordination.rootId === selected!.id && (
-          <TeamCard team={coordination} agents={agents} onOpen={(member) => { setAgentsStart(member ?? null); setAgentsOpen(true); setFiles(null); }} />
-        )}
-
         {!onPage && !(host && !hostUp) && (
         <div className={`composer-slot${voice.state.active || voice.state.error ? ' voice-mode' : ''}`}>
         {selectedId && <WorkSummary items={workSources} />}
+        {selected && !onPage && !voice.state.active && <TopicSupervisionDock api={api} thread={selected} threads={threads} agents={agents} onOpenThread={openThreadById} onRefresh={refreshThreads} onError={handleError} />}
         {(voice.state.active || voice.state.error) && <VoiceOrb session={voice.state} provider={agentLabel(voice.state.providerId ?? selected?.agent ?? '')}
           levels={voice.levels} empty={timeline.items.length === 0} awaitingApproval={Boolean(waitingOn) || teamWaiting}
           tasks={[...(running && selected ? [{ id: selected.id, title: selected.title, since: selected.runningSince }] : []), ...(coordination?.members.filter(m => m.thread?.status === 'running').map(m => ({ id: m.id, title: m.name, since: m.thread?.runningSince })) ?? [])]}
@@ -2630,35 +3458,54 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
           }} />}
         {showcase ? showcase.composer(selectedId) : <>
         {selected?.coordination?.team && selected.coordination.rootId === selected.id && ['awaiting_confirm', 'needs_attention'].includes(selected.coordination.team.status) && <div className="team-task-notice">{selected.coordination.team.status === 'needs_attention' && <span>{selected.coordination.team.error}</span>}{selected.coordination.team.status === 'awaiting_confirm' && <button className="ghost" onClick={() => void api.configureCoordination(selected.id, { action: 'confirm' }).then(value => { setCoordination(value); void refreshThreads(); }).catch(handleError)}>{t('teams.confirm')}</button>}</div>}
-        {!selected && draftTeam && <div className="team-text-only">{t('teams.attachments')}</div>}
-        {voice.state.error ? <div className="voice-reconnect-row"><button className="voice-reconnect" onClick={() => void voice.start()}>{t('voice.reconnect')}</button><VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={voice.dismissError} /></div> : viewingEarlier && latestSegment ? <HandoverComposer
-          key={latestSegment.id} api={api} thread={latestSegment} sourceId={selected!.id} label={agentLabel(latestSegment.agent)} hostId={hostId}
-          attachBlocked={capsOf(latestSegment.agent)?.images ? null : t('app.noImages', agentLabel(latestSegment.agent))}
-          onLatest={() => pick(latestSegment.id)} onRefresh={() => { setSingleSegmentId(null); void refreshThreads(); }} onError={handleError}
-          note={noteSignal?.draftKey === composerDraftKey ? noteSignal.note : null} onNotesChange={onNotesChange}
+        {voice.state.error ? <div className="voice-reconnect-row"><button className="voice-reconnect" onClick={() => void voice.start()}>{t('voice.reconnect')}</button><VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={voice.dismissError} /></div> : handoffActive && selected && handoffTarget ? <HandoffComposer
+          key={`handoff:${handoffTarget.thread.id}:${handoffTarget.mode}`}
+          api={api} agents={agents} target={handoffTarget} draftKey={composerDraftKey} modelsByAgent={modelsByAgent}
+          modelPreferences={modelPreferences.preferences} accounts={accounts} onAddAccount={addAccount}
+          onDiagnose={(agentId) => openObservability('diagnostics', agentId)}
+          referenceSource={!demo ? { api, cwd: handoffTarget.thread.cwd, threadId: handoffTarget.thread.id, sourceId: handoffTarget.thread.forkedFrom ?? handoffTarget.thread.handover?.sourceId } : undefined}
+          reference={messageReference?.scope === composerScope ? messageReference : null}
+          onReferenceConsumed={id => setMessageReference(current => current?.value.id === id ? null : current)}
+          note={noteSignal?.draftKey === composerDraftKey ? noteSignal.note : null}
+          onNoteConsumed={consumeNote} onNotesChange={onNotesChange}
+          quoteSource={(threadId, turnId) => threadId !== selectedId && threads.some(x => x.id === threadId) ? { threadId, turnId, elsewhere: true } : undefined}
+          onError={setError} onCancel={() => setHandoffTarget(null)}
+          onConfirm={async (choice) => { await threadActions.submitHandoff(handoffTarget.thread, choice); setHandoffTarget(null); }}
+        /> : sessionInUse && selected ? <SessionInUseNotice key={selected.id}
+          onRetry={async () => { await api.retryThread(selected.id); await refreshThreads(); }}
+          onFork={!selected.archivedAt ? () => threadActions.forkSubchat(selected) : undefined}
+          onError={handleError}
         /> : <Composer
           draftKey={composerDraftKey}
+          draftGeneration={draftGeneration}
           voiceControls={voice.state.active ? <VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={() => void voice.stop()} /> : undefined}
           running={voice.state.active ? false : running}
-          disabled={modeBusy || (!selected && !draftCwd)}
-          placeholder={voice.state.active ? t('app.placeholder.continue') : demo ? t('app.placeholder.demo') : workMode === 'plan' && !running ? t('composerMenu.planOn') : writing && !running ? t('writing.placeholder') : selected ? (running ? t('sideChat.queuePlaceholder') : t('app.placeholder.continue')) : draftScratch ? t('app.placeholder.scratch') : t('app.placeholder.startIn', folderName(draftCwd))}
+          disabled={modeBusy}
+          sendDisabled={!selected && ((!draftCwd && !draftScratch) || modelPreferences.status !== 'ready')}
+          placeholder={voice.state.active ? t('app.placeholder.continue') : onRouterThread && !running ? t('pet.threadPlaceholder') : demo ? t('app.placeholder.demo') : workMode === 'plan' && !running ? t('composerMenu.planOn') : writing && !running ? t('writing.placeholder') : selected ? (running ? t('sideChat.queuePlaceholder') : t('app.placeholder.continue')) : draftScratch ? t('app.placeholder.scratch') : t('app.placeholder.startIn', folderName(beside?.worktree ? beside.project : draftCwd))}
           onSend={voice.state.active ? async (text, images, _mentions, videos = []) => {
             try { await voice.appendText(text, images.map(img => ({ data: img.data, mimeType: img.mimeType })), await Promise.all(videos.map(async video => (await api.uploadVideo(selectedId!, video.file)).id))); }
             catch (error) { handleError(error); throw error; }
           } : send}
+          referenceSource={!demo && !voice.state.active ? { api, cwd: activeCwd, threadId: selected?.id, sourceId: selected?.forkedFrom ?? selected?.handover?.sourceId ?? beside?.threadId } : undefined}
+          reference={messageReference?.scope === composerScope ? messageReference : null}
+          onReferenceConsumed={id => setMessageReference(current => current?.value.id === id ? null : current)}
           mentionOptions={collaborationOptions}
           mentionIcon={collaborationIcon}
-          collaboration={collaborationControl}
-          mentionExtra={(m) => { const a = agents.find((v) => v.id === m.id); return a ? memberModel(a) : null; }}
+          collaboration={!draftTeam && !selected?.coordination?.team && (activeCaps?.coordination || selected?.coordination) ? collaborationControl : undefined}
+          collaborationActive={Boolean(selected?.coordination || draftCollaboration)}
+          mentionExtra={(m) => { const a = agents.find((v) => v.id === m.id) ?? remoteAgents.find((v) => v.id === m.id); return a ? memberModel(a) : null; }}
           onBrowseMentionDir={(m, choose) => {
             const a = remoteAgents.find((v) => v.id === m.id);
-            if (a && token) setRemotePick({ host: a.host, api: new Api(token, '', a.host), machine: hosts.find((h) => h.id === a.host)?.label ?? a.host, roots: a.directories, selected: m.cwd ?? '', choose });
+            // With no folder chosen yet, the picker opens where that machine was last left, the way
+            // the new-thread picker opens in the draft's folder — mid-browse, not at the roots list.
+            if (a && token) setRemotePick({ host: a.host, api: new Api(token, '', a.host), machine: hosts.find((h) => h.id === a.host)?.label ?? a.host, roots: a.directories, selected: m.cwd ?? recentRemoteDirs(a.host)[0] ?? '', manage: null, choose });
           }}
           mentionDirectories={coordination?.directories ?? (collaborationDirectories.length ? collaborationDirectories : [activeCwd])}
           onStop={stop}
           header={header}
           writingMode={draftTeam ? undefined : { active: !!writing, disabled: writingBusy, onChange: active => void changeWriting(active ? 'draft' : null) }}
-          takeover={outOfPlan && !voice.state.active ? { from: agentLabel(selected!.agent), current: selected!.agent, go: (agent, note) => threadActions.takeOver(selected!, agent, note) } : undefined}
+          takeover={outOfPlan && !voice.state.active ? { from: agentLabel(selected!.agent), current: selected!.agent, go: (agent, note) => threadActions.forkContinue(selected!, { agent }, note || undefined) } : undefined}
           banner={writing && !draftTeam && <WritingBar writing={writing} busy={writingBusy} onStage={stage => void changeWriting(stage)} onEnd={() => void changeWriting(null)}
             onOpen={file => void openFileLink(file).catch(handleError)}
             habits={habitsPath ? { path: habitsPath, ready: habitsReady } : null}
@@ -2682,10 +3529,11 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
           commands={commandsByKey[commandsKey] ?? []}
           goal={activeCaps?.goal}
           goalState={goalView}
+          supervise={selected && !selected.archivedAt && !draftTeam ? { hasBranches: topicFamilyBuckets(selected, threads).total > 0 } : undefined}
           actions={hubActions}
           hiddenCommands={hiddenCommands}
           onAction={runHubAction}
-          attachmentsBlocked={!selected && draftTeam ? t('teams.attachments') : undefined}
+          uploadsBlocked={!selected && draftTeam ? t('teams.attachments') : undefined}
           attachBlocked={attachBlocked}
           attachNote={imagesNote(models, model)}
           onError={setError}
@@ -2698,11 +3546,14 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
           note={noteSignal?.draftKey === composerDraftKey ? noteSignal.note : null}
           onNoteConsumed={consumeNote}
           onNotesChange={onNotesChange}
+          noteImages={selected ? { loadFile, loadImage } : undefined}
+          // A quote copied in another thread here carries where to read it in full; one from this thread needs nothing.
+          quoteSource={(threadId, turnId) => threadId !== selectedId && threads.some(x => x.id === threadId) ? { threadId, turnId, elsewhere: true } : undefined}
           lastSent={selected ? lastSent : null}
         />}
         </>}
         {/* Guided demos replace the composer, but use the same approval and question sheets. */}
-        {!viewingEarlier && waitingOn && selected && (!showcase || waitingOn.target.kind !== 'hub-plan') && (
+        {waitingOn && selected && (!showcase || waitingOn.target.kind !== 'hub-plan') && (
           <ActionSheet
             key={waitingOn.target.item.key}
             target={waitingOn.target}
@@ -2728,38 +3579,50 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
         )}
         </div>
         )}
+        {activeOverviewDetail && compact && overviewBody(closeOverviewDetail, true, activeOverviewDetail.section)}
       </main>
 
-      {agentsOpen && coordination && <AgentPanel key={`${coordination.rootId}:${agentsStart ?? ''}`} start={agentsStart} api={api} memberApi={(id) => new Api(token ?? '', '', id)} team={coordination} agents={agents} memberModel={(thread) => {
+      {overviewShown && <div className="pop-panel overview-panel overview-dock" role="menu" aria-label={t('overview.label')}>{overviewBody(closeOverview, true)}</div>}
+      {overviewDock && selected && api && hostUp && !sideOpen && desktop !== 'open' && (!overviewShown || overviewLoading) && !activeOverviewDetail && !isOptimisticThreadId(selected.id) && <RightRail onOverview={() => setOverviewOpen(true)} overviewBusy={overviewLoading} overviewNeeds={teamNeeds} onFiles={() => { setAgentsOpen(false); setTraceOpen(false); setFilesThreadId(selected.id); setFiles({ path: null, seq: ++filesSeq.current }); }} onTerminal={() => (demo ? askToConnect() : openTerminal())} onGit={!demo ? () => { setFiles(null); setTraceOpen(false); setAgentsOpen(false); setGitOpen(true); } : undefined} onTrace={() => { setAgentsOpen(false); setFiles(null); setTraceOpen(true); }} onDesktop={hasDesktop ? () => openDesktop() : undefined} />}
+
+      {agentsOpen && coordination && <AgentPanel key={`${coordination.rootId}:${agentsStart ?? ''}`} start={agentsStart} api={api} memberApi={(id) => new Api(token ?? '', '', id)} team={coordination} agents={agents} memberModel={(thread, part) => {
         const a = agents.find((v) => v.id === thread.agent);
-        return a ? <MemberModel agent={a} models={modelsByAgent[a.id] ?? []} value={{ model: thread.model ?? null, effort: thread.effort ?? null }} onNeed={needModels} onChange={({ model, effort }) => { void api.updateThread(thread.id, { model, effort }).then(() => refreshThreads()).catch(handleError); }}
+        return a ? <MemberModel part={part} agent={a} models={modelsByAgent[a.id] ?? []} value={{ model: thread.model ?? null, effort: thread.effort ?? null }} onNeed={needModels} onChange={({ model, effort }) => { void api.updateThread(thread.id, { model, effort }).then(() => refreshThreads()).catch(handleError); }}
           permission={a.capabilities.permissionModes.length ? thread.permissionMode : undefined} onPermission={(permissionMode) => { void api.updateThread(thread.id, { permissionMode }).then(() => refreshThreads()).catch(handleError); }} /> : null;
-      }} leadAgent={threads.find((t) => t.id === coordination.rootId)?.agent} phone={compact} onClose={() => setAgentsOpen(false)} onOpen={thread => { openThread(thread); setAgentsOpen(false); }} onAdjust={name => { setAgentsOpen(false); setSelectedId(coordination.rootId); setRestore({ text: t('app.adjustTask', name), nonce: Date.now() }); }} onRefresh={() => { void refreshThreads(); }} onError={handleError} />}
-      {files && selected && api && <FilesPanel api={api} threadId={filesThreadId ?? selected.id} target={files} phone={compact} revision={threads.find(t => t.id === (filesThreadId ?? selected.id))?.updatedAt} writingStage={selected.writing?.stage ?? null} writingHabits={selected.writing?.habits ?? null} noted={{ count: noteCount, nonce: filesNotePulse }} onClose={() => setFiles(null)} />}
-      {preview && api && (
-        <PreviewPanel api={api} threadId={preview.threadId} path={preview.path} onClose={() => setPreview(null)} onError={handleError} />
+      }} leadAgent={threads.find((t) => t.id === coordination.rootId)?.agent} phone={compact} onClose={() => setAgentsOpen(false)} onOpen={thread => { openThread(thread); setAgentsOpen(false); }} onAdjust={(name, draft) => { setAgentsOpen(false); setSelectedId(coordination.rootId); setRestore({ text: t('app.adjustTask', name) + draft, nonce: Date.now() }); }} onRefresh={() => { void refreshThreads(); }} onError={handleError} noteSignal={noteSignal} onNoteConsumed={consumeNote} onNotesChange={onNotesChangeFor} onOpenFile={openFileLink} />}
+      {/* On a computer what the overview opens goes in the column beside the conversation: the whole list of a group here; a page or a file's changes opened from it take its place, with a way back. */}
+      {activeOverviewDetail && !compact && !preview && !picture && !termOpen && !(diffFile && diffFile.threadId === selected?.id) && <DockPanel label={t(activeOverviewDetail.section === 'all' ? 'overview.label' : `overview.${activeOverviewDetail.section}`)}>{overviewBody(closeOverviewDetail, true, activeOverviewDetail.section)}</DockPanel>}
+      {files && activeFilesThreadId && api && <FilesPanel api={api} threadId={activeFilesThreadId} target={files} phone={compact} revision={filesThread?.updatedAt} writingStage={filesThread?.writing?.stage ?? null} writingHabits={filesThread?.writing?.habits ?? null} noted={{ count: noteCount, nonce: filesNotePulse }} onClose={() => { setFiles(null); setFilesThreadId(null); setFilesDraftKey(null); }} />}
+      {gitOpen && selected && api && <GitPanel key={`${hostId ?? ''}:${selected.id}`} api={api} threadId={selected.id} phone={compact} running={selected.status === 'running'} onClose={() => setGitOpen(false)} />}
+      {traceOpen && selected && (
+        <ThreadTracePanel
+          api={api}
+          agents={agents}
+          threadId={selected.id}
+          phone={compact}
+          readings={compact ? <StatReadings api={api} threadId={selected.id} active={selected.status === 'running'} /> : undefined}
+          onClose={() => setTraceOpen(false)}
+        />
       )}
       {desktop !== 'closed' && (
-        <DesktopPanel api={api} hidden={desktop === 'minimized'} onMinimize={() => setDesktop('minimized')} onClose={() => setDesktop('closed')} />
+        <DesktopPanel api={api} initialControl={desktopControl} attention={Boolean(waitingOn || error || selected?.status === 'error')} hidden={desktop === 'minimized'} onMinimize={() => setDesktop('minimized')} onClose={() => setDesktop('closed')} />
+      )}
+      </div>
+      {picture && api && !compact && picture.threadId === selected?.id && (
+        <PictureDock key={`${hostId ?? ''}:${picture.threadId}:${picture.path}`} path={picture.path} name={picture.name} load={loadFile}
+          onQuote={() => quoteImage({ kind: 'file', path: picture.path })} quoted={quotedImageNumbers.has(noteImageKey({ kind: 'file', path: picture.path }))}
+          onClose={() => { setPicture(null); setOverviewDetail(null); }} onBack={activeOverviewDetail ? () => setPicture(null) : undefined} />
+      )}
+      {preview && api && (
+        <PreviewPanel key={`${hostId ?? ''}:${preview.threadId}:${preview.path}`} api={api} threadId={preview.threadId} path={preview.path} onClose={() => { setPreview(null); if (!compact) setOverviewDetail(null); }} onBack={!compact && activeOverviewDetail ? () => setPreview(null) : undefined} docked={!compact} onError={handleError} />
       )}
       {termOpen && (
         <TerminalPanel
           api={api}
           cwd={selected?.cwd || draftCwd || workdirs[0] || ''}
           terminalId={terminalTarget}
-          toast={setToast}
+          docked={!compact}
           onClose={() => { setTermOpen(false); setTerminalTarget(null); }}
-          onError={handleError}
-        />
-      )}
-      {archiveOpen && (
-        <ArchivePanel
-          api={api}
-          agents={agents}
-          refreshKey={archiveKey}
-          onRestore={(t) => threadActions.run('restore', t)}
-          onDelete={(t) => threadActions.run('delete', t)}
-          onClose={() => setArchiveOpen(false)}
           onError={handleError}
         />
       )}
@@ -2772,14 +3635,32 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
           directory={activeCwd}
           usage={selected ? timeline.usage : null}
           usageCommand={['usage', 'cost', 'session'].find((name) => (commandsByKey[commandsKey] ?? []).some((c) => c.name === name)) ?? null}
-          onOpenQuota={agents.some((a) => !a.hidden && a.capabilities.quota) ? () => setQuotaOpen(true) : undefined}
+          onOpenQuota={agents.some((a) => !a.hidden && a.capabilities.quota) ? () => openSettings('quota') : undefined}
           onRunCommand={(text) => void send(text, []).catch(() => undefined)}
           onClose={() => setStatusOpen(false)}
         />
       )}
-      {pushSettingsOpen && <PushSettingsDialog api={api} onClose={() => setPushSettingsOpen(false)} />}
-      {handoverSettingsOpen && api && <HandoverSettingsDialog api={api} agents={agents} onClose={() => setHandoverSettingsOpen(false)} />}
-      {quotaOpen && api && <QuotaBoard api={api} agents={agents} current={onPage ? undefined : activeAgent} onClose={() => setQuotaOpen(false)} onError={handleError} />}
+      {exploreOpen && <ExploreDialog api={api} onClose={() => setExploreOpen(false)} onApplied={(draft, saved) => {
+        setPersonal(saved.personal); setSetupNeeded(false); setExploreOpen(false);
+        setSetupNotice({ text: exploreSummary(draft), at: Date.now() });
+      }} />}
+      {api && (
+        <Pet
+          api={api}
+          greeting={petGreeting}
+          setupNeeded={setupNeeded} onExplore={openExplore} setupNotice={setupNotice}
+          spreadOpen={deskSpread}
+          desk={onDesk}
+          place={!onPage ? 'thread' : 'corner'}
+          threads={threads}
+          onOpenThread={pick}
+          onStatusChange={setPetStatus}
+          onConfigure={() => openSettings('assistant')}
+          onChat={() => { if (!onDesk) openDesk(false); setChatFocus(n => n + 1); }}
+          todos={todos.filter(todo => !todo.done)}
+          onOpenTodo={openTodoFromPet}
+        />
+      )}
       {onboardOpen && (
         <OnboardingDialog
           api={api}
@@ -2802,20 +3683,6 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
           }}
         />
       )}
-      {importOpen && (
-        <ImportPanel
-          api={api}
-          agents={importAgents}
-          onImported={(thread) => {
-            openThread(thread);
-            setImportOpen(false);
-            setToast({ message: t('import.imported') });
-          }}
-          onOpen={(threadId) => void openImported(threadId)}
-          onClose={() => setImportOpen(false)}
-          onError={handleError}
-        />
-      )}
       {pendingSend && (
         <Dialog
           title={t('app.terminalBusy')}
@@ -2828,137 +3695,9 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
           onConfirm={() => {
             const p = pendingSend;
             setPendingSend(null);
-            performSend(p.text, p.images, false, p.mentions, p.videos).then(p.resolve, p.reject);
+            performSend(p.text, p.images, false, p.mentions, p.videos, p.references).then(p.resolve, p.reject);
           }}
         />
-      )}
-      {settingsAt && (
-        <Menu
-          label={t('sidebar.settings')}
-          x={settingsAt.x}
-          y={settingsAt.y}
-          corner="bottom-right"
-          onClose={() => setSettingsAt(null)}
-          items={showcase ? [{ id: 'install', label: t('app.install'), icon: IconSignIn, onSelect: () => { setDrawer(false); showcase.onInstall(); } }] : [
-            // The demo's way in. The look works as it is; the hub's own machinery is left out.
-            ...(demo
-              ? [
-                  {
-                    id: 'connect',
-                    label: t('connect.connectHub'),
-                    icon: IconSignIn,
-                    onSelect: () => {
-                      setDrawer(false);
-                      askToConnect();
-                    },
-                  },
-                  'separator' as const,
-                ]
-              : []),
-            ...(!api.demo ? [{ id: 'push', label: t('push.title'), icon: IconBell, onSelect: () => { setPushSettingsOpen(true); setDrawer(false); } }, { id: 'auto-handover', label: t('auto.title'), icon: IconAgents, onSelect: () => { setHandoverSettingsOpen(true); setDrawer(false); } }] : []),
-            {
-              id: 'appearance',
-              label: t('appearance.title'),
-              icon: IconPalette,
-              onSelect: () => {
-                setAppearanceOpen(true);
-                setDrawer(false);
-              },
-            },
-            {
-              id: 'language',
-              label: t('locale.menu'),
-              icon: IconLanguage,
-              // Each language is named in itself, so it can be found from any of the others.
-              submenu: [
-                { id: 'locale:system', label: t('locale.system'), checked: localeChoice() === 'system', onSelect: () => chooseLocale('system') },
-                'separator' as const,
-                ...LOCALES.map((l) => ({ id: `locale:${l.id}`, label: l.name, checked: localeChoice() === l.id, onSelect: () => chooseLocale(l.id) })),
-              ],
-            },
-            {
-              id: 'archive',
-              label: t('archive.title'),
-              icon: IconArchive,
-              onSelect: () => {
-                setArchiveOpen(true);
-                setDrawer(false);
-              },
-            },
-            ...(agents.some((a) => !a.hidden && a.capabilities.quota)
-              ? [
-                  {
-                    id: 'quota',
-                    label: t('app.quota'),
-                    icon: IconGauge,
-                    onSelect: () => {
-                      setQuotaOpen(true);
-                      setDrawer(false);
-                    },
-                  },
-                ]
-              : []),
-            ...(!demo
-              ? [
-                  {
-                    id: 'agents',
-                    label: t('agents.title'),
-                    icon: IconAgents,
-                    onSelect: () => {
-                      openAgents();
-                      setDrawer(false);
-                    },
-                  },
-                ]
-              : []),
-            // The overview reads only this hub's own log, so the demo has one to show too.
-            { id: 'activity', label: t('activity.title'), icon: IconActivity, onSelect: openActivity },
-            ...enabledViews(extensions ?? []).filter(v => v.view.sidebar?.pinned === false).map(v => ({
-              id: `ext:${v.extensionId}/${v.view.id}`,
-              label: v.view.title[locale()],
-              icon: (props: { size?: number }) => <HostIcon name={v.view.icon} {...props} />,
-              onSelect: () => openExtensionView(extensionHash(v)),
-            })),
-            // The demo can try them too: what it installs lasts as long as the page.
-            { id: 'extensions', label: t('extensions.title'), icon: IconPuzzle, onSelect: openExtensions },
-            ...(demo
-              ? []
-              : [
-                  { id: 'observability', label: t('obs.title'), icon: IconGauge, onSelect: () => openObservability('usage') },
-                  { id: 'teams', label: t('teams.title'), icon: IconAgents, onSelect: openTeams },
-                  { id: 'skills', label: t('composerMenu.skills'), icon: IconSparkle, onSelect: openSkills },
-                  { id: 'mcp', label: 'MCP', icon: IconGlobe, onSelect: openMcp },
-                  {
-                    id: 'hosts',
-                    label: t('hosts.machines'),
-                    icon: IconServer,
-                    onSelect: () => {
-                      setHostsOpen(true);
-                      setDrawer(false);
-                    },
-                  },
-                ]),
-            ...(importAgents.length
-              ? [
-                  {
-                    id: 'import',
-                    label: t('import.title'),
-                    icon: IconImport,
-                    onSelect: () => {
-                      setImportOpen(true);
-                      setDrawer(false);
-                    },
-                  },
-                ]
-              : []),
-            // Signing out costs the saved token, so it asks first.
-            ...(demo ? [] : ['separator' as const, { id: 'sign-out', label: t('app.signOut'), icon: IconSignOut, danger: true, onSelect: () => setConfirmSignOut(true) }]),
-          ]}
-        />
-      )}
-      {hostsOpen && <HostsPanel api={api} hosts={hosts} onChanged={reloadHosts} onClose={() => setHostsOpen(false)} onError={handleError} />}
-      {appearanceOpen && (
-        <AppearancePanel appearance={appearance} theme={theme} onChange={setAppearance} onClose={() => setAppearanceOpen(false)} />
       )}
       {connectAsk && !showcase && <ConnectDialog reason={connectAsk.reason} onCancel={() => setConnectAsk(null)} onConnected={(t) => onToken(t)} />}
       {confirmSignOut && (
@@ -2977,29 +3716,66 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
       {sideAsk && (
         <SideChat
           api={api}
-          agent={sideAsk.source?.agent ?? activeAgent}
-          agentLabel={agentLabel(sideAsk.source?.agent ?? activeAgent)}
+          agent={sideAgent}
+          agentInfo={sideAgentInfo}
+          models={modelsByAgent[sideAgent] ?? []}
+          savedPreference={modelPreferences.preferences[sideAgent]}
+          onModelsLoaded={(list) => setModelsByAgent((prev) => ({ ...prev, [sideAgent]: list }))}
+          onPreferenceChanged={() => void modelPreferences.refresh()}
+          agentLabel={agentLabel(sideAgent)}
           cwd={sideAsk.source?.cwd ?? activeCwd}
           permissionMode={sideAsk.source?.permissionMode ?? permission}
           model={sideAsk.source ? sideAsk.source.model : model}
           effort={sideAsk.source ? sideAsk.source.effort : effort}
           quoteText={sideAsk.text}
           sourceTitle={(sideAsk.source ?? selected)?.title ?? null}
-          forkSourceId={sideAsk.source ? (capsOf(sideAsk.source.agent)?.fork && !forkBlocked(sideAsk.source) ? sideAsk.source.id : null) : selected && activeCaps?.fork && !forkBlocked(selected) ? selected.id : null}
-          attachBlocked={sideAsk.source ? (capsOf(sideAsk.source.agent)?.images ? null : t('app.noImages', agentLabel(sideAsk.source.agent))) : attachBlocked}
+          sourceThreadId={(sideAsk.source ?? selected)?.id ?? null}
+          forkSourceId={(() => { const s = sideAsk.source ?? selected; const c = s ? capsOf(s.agent) : undefined; return s && c?.fork && !forkBlocked(s) && (s.status !== 'running' || c.forkAt) ? s.id : null; })()}
+          attachBlocked={sideAgentInfo?.capabilities.images === false ? t('app.noImages', agentLabel(sideAgent)) : null}
           onClose={() => setSideAsk(null)}
           onError={handleError}
           onThreadCreated={(t) => setThreads((prev) => [t, ...prev.filter((x) => x.id !== t.id)])}
+          threads={threads}
+          onOpenThread={(id) => { setSideAsk(null); openThreadById(id); }}
+        />
+      )}
+      {api && diffFile && diffFile.threadId === selected?.id && (
+        <ChangeDiffDialog
+          api={api}
+          threadId={diffFile.threadId}
+          file={diffFile.file}
+          turnOrder={turnOrder}
+          docked={!compact}
+          onBack={!compact && activeOverviewDetail ? () => setDiffFile(null) : undefined}
+          onClose={() => { setDiffFile(null); if (!compact) setOverviewDetail(null); }}
+          onJumpTurn={(turnId) => { setDiffFile(null); setJump({ threadId: diffFile.threadId, turnId }); }}
         />
       )}
       {threadActions.layer}
-      <Toast toast={toast} onDismiss={dismissToast} />
+      {remoteMenu && <RemoteThreadMenu key={remoteMenu.machine ?? 'local'} api={remoteMenu.api} target={remoteMenu} board={Boolean(boardExt?.enabled)}
+        onChange={updated => updateMachineThread(remoteMenu.machine, updated)}
+        onOpen={thread => onHost?.(remoteMenu.machine, { thread: thread.id })}
+        onRemove={id => setElsewhere(sources => sources.map(source => source.hostId === remoteMenu.machine ? { ...source, threads: source.threads.filter(t => t.id !== id) } : source))}
+        onError={handleError} />}
       <NoteMarks marks={noteMarks} scrollerRef={scrollerRef} />
+      {assistantMessage && <HandToAssistant key={`${hostId}:${assistantMessage.sourceId}:${assistantMessage.turnId}`} api={messageAssistantApi} source={assistantMessage}
+        draftKey={`${hostId}:${assistantMessage.sourceId}:${assistantMessage.turnId}`} onClose={() => setAssistantMessage(null)} onSent={threadId => {
+          setAssistantMessage(null);
+          if (hostId !== null) onHost?.(null, { thread: threadId });
+          else { setRouterThreadId(threadId); void api.thread(threadId).then(openThread).catch(handleError); }
+        }} />}
       <SelectionMenu
         onNote={(quote, comment, range, file) => {
           const id = `note-${Date.now()}`;
           if (range) noteRanges.current.set(id, range);
-          setNoteSignal({ draftKey: composerDraftKey, note: { id, quote, comment, nonce: Date.now(), ...(file ? { file } : {}) } });
+          const startNode = range?.startContainer ?? null;
+          const startEl = startNode instanceof Element ? startNode : startNode?.parentElement ?? null;
+          const targetEl = startEl?.closest<HTMLElement>('[data-note-target]');
+          const targetDraftKey = targetEl?.dataset.noteTarget || (file && filesDraftKey) || composerDraftKey;
+          const receiver = targetEl ? (targetEl.dataset.noteThread || undefined) : (file && filesThreadId) || selectedId;
+          // A passage quoted from another conversation says where it came from.
+          const source = noteSource(range, receiver);
+          setNoteSignal({ draftKey: targetDraftKey, note: { id, quote, comment, nonce: Date.now(), ...(file ? { file } : {}), ...(source ? { source } : {}) } });
           if (file) setFilesNotePulse((v) => v + 1);
         }}
         onSideAsk={(text, threadId) => {
@@ -3007,6 +3783,6 @@ export function App({ token, onToken, connect, hostId = null, onHost, start, sho
           else setSideAsk({ text, nonce: Date.now() });
         }}
       />
-    </div>
+    </div></QuotaNavigation.Provider>
   );
 }
