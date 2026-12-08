@@ -83,7 +83,7 @@ test('the phone desk exposes proposal decisions, chart details and delegate dest
     const todo = todos.find(todo => todo.text === '周五前交报销');
     await page.locator(`#desk-pile-${todo.id}`).click();
     await page.getByRole('button', { name: '交给 agent', exact: true }).click();
-    await page.getByRole('menuitem', { name: '新开私人对话', exact: true }).waitFor();
+    await page.getByRole('menuitem', { name: '在主对话目录新开会话', exact: true }).waitFor();
     await page.keyboard.press('Escape');
     assert.equal(await page.locator('.desk-spread').count(), 1, 'Escape only closes the nested menu');
     await page.keyboard.press('Escape');

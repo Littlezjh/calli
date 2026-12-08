@@ -40,27 +40,32 @@ test('glass chrome has scrolling content behind it without hiding either end of 
       });
       let bounds = await measure();
       assert.ok(bounds.scroller.top <= bounds.top.top + 1, 'content scrolls behind the top controls');
-      if (mobile) {
-        assert.ok(bounds.scroller.bottom >= bounds.input.bottom, 'content scrolls behind the input');
-      } else {
-        // A wide screen keeps the glass top bar but draws the composer as an opaque card,
-        // with the conversation ending above it.
-        const solid = await page.evaluate(() => {
+      assert.ok(bounds.scroller.bottom >= bounds.input.bottom, 'content scrolls behind the floating glass composer');
+      if (!mobile) {
+        // Wide screens use flat precision hairline chrome (Direction A): clean opaque topbar
+        // and flat bordered composer without floating glass capsules or hover-sheen haze.
+        const flat = await page.evaluate(() => {
           const top = document.querySelector('.main > .topbar');
+          const titlePill = document.querySelector('.topbar-title-pill');
           const pill = document.querySelector('.topbar-actions');
           const box = document.querySelector('.composer-box');
+          const sheen = box.querySelector('.composer-sheen');
           const cs = (el, pseudo) => getComputedStyle(el, pseudo);
           return {
-            band: [cs(top).borderBottomWidth, cs(top, '::before').display, cs(top, '::after').display].join('|'),
+            border: cs(top).borderBottomWidth,
+            topBg: cs(top).backgroundColor,
+            titlePill: cs(titlePill).backdropFilter,
             pill: cs(pill).backdropFilter,
-            box: [cs(box).backgroundColor, cs(box).backdropFilter].join('|'),
+            box: cs(box).backdropFilter,
+            sheenDisplay: cs(sheen).display,
           };
         });
-        assert.equal(solid.band, '0px|block|block', 'the top bar keeps its fade bands and draws no hairline');
-        assert.notEqual(solid.pill, 'none', 'the top bar buttons keep their glass capsule');
-        assert.notEqual(solid.box.split('|')[0], 'rgba(0, 0, 0, 0)', 'the composer card has a surface of its own');
-        assert.equal(solid.box.split('|')[1], 'none', 'the composer card is opaque');
-        assert.ok(bounds.scroller.bottom <= bounds.input.top + 1, 'a wide screen ends the conversation above the composer');
+        assert.equal(flat.border, '0px', 'the top bar draws no heavy divider');
+        assert.notEqual(flat.topBg, 'rgba(0, 0, 0, 0)', 'the desktop topbar keeps an opaque canvas surface');
+        assert.equal(flat.titlePill, 'none', 'the desktop title stays flat without a glass capsule');
+        assert.equal(flat.pill, 'none', 'the desktop topbar actions stay flat without a glass capsule');
+        assert.equal(flat.box, 'none', 'the desktop composer stays flat without glass blur');
+        assert.equal(flat.sheenDisplay, 'none', 'the desktop hover sheen is hidden');
       }
       await scroller.evaluate(el => { el.scrollTop = 0; });
       bounds = await measure();
@@ -68,7 +73,6 @@ test('glass chrome has scrolling content behind it without hiding either end of 
       await scroller.evaluate(el => { el.scrollTop = el.scrollHeight; });
       bounds = await measure();
       assert.ok(bounds.thread.bottom <= bounds.input.top - 10, 'the last message remains above the input');
-      if (mobile) assert.ok(bounds.thread.bottom <= bounds.blur, 'at rest the newest output stays clear of the blur under the composer');
       await page.locator('.composer textarea').fill('多行输入\n检查输入框增高\n仍保留最后一条消息\n以及底部操作');
       await page.waitForTimeout(100);
       await scroller.evaluate(el => { el.scrollTop = el.scrollHeight; });
@@ -79,26 +83,29 @@ test('glass chrome has scrolling content behind it without hiding either end of 
       await page.waitForTimeout(150); // the touch composer settles into its collapsed height
       await scroller.evaluate(el => { el.scrollTop = 600; });
       if (mobile) {
-        // Stress the seam with a contrasting backdrop: both the status area and the first
-        // pixel below it must stay the same colour, even when dark content passes behind.
-        // Some iOS modes keep the system bar outside the web viewport and report a zero inset.
-        for (const inset of [0, 59]) {
-          await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: inset, right: 0, bottom: 34, left: 0 } });
-          await page.evaluate(() => {
-            const probe = document.createElement('div'); probe.id = 'status-seam-probe';
-            Object.assign(probe.style, { position: 'absolute', inset: '0 0 auto', height: '140px', background: 'var(--bg)', pointerEvents: 'none' });
-            document.querySelector('.main').append(probe);
-          });
-          const pixel = y => page.screenshot({ clip: { x: 1, y, width: 1, height: 1 } });
-          const plain = await pixel(1);
-          await page.evaluate(() => { document.querySelector('#status-seam-probe').style.background = 'var(--text)'; });
-          assert.ok(plain.equals(await pixel(1)), 'the top edge matches the system status colour over contrasting content');
-          assert.ok(plain.equals(await pixel(inset + 5)), 'the safe area and navigation join without a colour seam');
-          await page.evaluate(() => document.querySelector('#status-seam-probe').remove());
-        }
+        // The status-bar safe area stays clean page colour so system time/icons never clash with
+        // dark scrolled content, while zero fog spills below the safe area onto the glass pills.
+        await cdp.send('Emulation.setSafeAreaInsetsOverride', { insets: { top: 59, right: 0, bottom: 34, left: 0 } });
+        await page.evaluate(() => {
+          const probe = document.createElement('div'); probe.id = 'status-seam-probe';
+          Object.assign(probe.style, { position: 'absolute', inset: '0 0 auto', height: '140px', background: 'var(--bg)', pointerEvents: 'none' });
+          document.querySelector('.main').append(probe);
+        });
+        const pixel = y => page.screenshot({ clip: { x: 1, y, width: 1, height: 1 } });
+        const plain = await pixel(1);
+        await page.evaluate(() => { document.querySelector('#status-seam-probe').style.background = 'var(--text)'; });
+        assert.ok(plain.equals(await pixel(1)), 'the top edge matches the system status colour over contrasting content');
+        assert.ok(plain.equals(await pixel(57)), 'the status-bar safe area stays clean without a colour seam');
+        await page.evaluate(() => document.querySelector('#status-seam-probe').remove());
         const top = await page.locator('.topbar').boundingBox();
         const back = await page.locator('.topbar .menu-btn').boundingBox();
-        assert.ok(back.y >= top.y + 59, 'controls stay below the status-bar safe area');
+        const cap = await page.locator('.status-bar-cap').evaluate(el => ({
+          position: getComputedStyle(el).position,
+          height: el.getBoundingClientRect().height,
+        }));
+        assert.equal(cap.position, 'fixed', 'the status-bar safe area uses a real fixed DOM element for WebKit sampling');
+        assert.ok(cap.height >= 58, 'the fixed status-bar cap spans the full top safe area');
+        assert.ok(back.y >= top.y + 59 && back.y <= top.y + 72, 'controls sit snugly right below the status-bar safe area');
       }
       await page.screenshot({ path: `${shots}/chat-${mobile ? 'phone' : 'desktop'}-${theme}.png` });
       await page.locator('.topbar-more').click();
@@ -110,8 +117,10 @@ test('glass chrome has scrolling content behind it without hiding either end of 
       const ring = await page.locator('.topbar-more').evaluate(el => ({ offset: getComputedStyle(el).outlineOffset, style: getComputedStyle(el).outlineStyle }));
       assert.equal(ring.style, 'solid');
       assert.equal(ring.offset, '-2px', 'the top bar buttons hug their focus ring instead of wearing a stray box');
-      await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-transparency', value: 'reduce' }] });
-      assert.equal(await page.locator('.composer-box').evaluate(el => getComputedStyle(el).backdropFilter), 'none', 'reduced transparency keeps the opaque fallback');
+      if (mobile) {
+        await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-transparency', value: 'reduce' }] });
+        assert.equal(await page.locator('.composer-box').evaluate(el => getComputedStyle(el).backdropFilter), 'none', 'reduced transparency keeps the opaque fallback on mobile');
+      }
       await cdp.detach();
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false);
       assert.deepEqual(errors, []);
@@ -146,19 +155,18 @@ test('focusing the composer keeps its glass edge, and floating buttons share the
   }
 });
 
-test('the phone edges wash only where text scrolls out, and the read-only handover note is a small glass chip', { timeout: 90000 }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'calli-glass-chain-'));
-  const daemon = await startDaemon({ CALLI_AGENTS_JSON: JSON.stringify({ agents: ['first', 'next'].map((id, i) => ({ id, adapter: 'claude', label: `Agent ${i + 1}`, command: ['fake-claude'], env: { CLAUDE_CONFIG_DIR: join(dir, id), FAKE_SESSION_ROOT: join(dir, id) } })) }) });
+test('the phone edges wash only where text scrolls out inside a thread', { timeout: 90000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'calli-glass-thread-'));
+  const daemon = await startDaemon({ CALLI_AGENTS_JSON: JSON.stringify({ agents: [{ id: 'first', adapter: 'claude', label: 'Agent 1', command: ['fake-claude'], env: { CLAUDE_CONFIG_DIR: join(dir, 'first'), FAKE_SESSION_ROOT: join(dir, 'first') } }] }) });
   const browser = await launchBrowser();
   try {
     const post = async (path, body) => { const response = await api(daemon, path, { method: 'POST', body: JSON.stringify(body) }); if (!response.ok) assert.fail(await response.text()); return response.json(); };
-    const source = await post('/api/threads', { agent: 'first', cwd: daemon.workdir, title: '玻璃边缘交接' });
+    const source = await post('/api/threads', { agent: 'first', cwd: daemon.workdir, title: '玻璃边缘会话' });
     await post(`/api/threads/${source.id}/turns`, { text: '先说一句' });
     for (let attempt = 0; ; attempt++) {
       if ((await (await api(daemon, `/api/threads/${source.id}`)).json()).status === 'idle') break;
       assert.ok(attempt < 100, 'the fixture answer finishes'); await new Promise(resolve => setTimeout(resolve, 100));
     }
-    await post(`/api/threads/${source.id}/handover-thread`, { agent: 'next', mode: 'continue' });
     const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
     const page = await context.newPage(); page.setDefaultTimeout(10000);
     const cdp = await context.newCDPSession(page);
@@ -166,47 +174,26 @@ test('the phone edges wash only where text scrolls out, and the read-only handov
     await openUi(page, daemon);
     await page.addStyleTag({ content: '*,*::before,*::after{transition:none!important;animation:none!important}' });
     await page.getByRole('button', { name: '打开线程列表', exact: true }).click();
-    await page.locator('.handover-group > .thread-row .thread-item').click();
+    await page.locator('.sidebar .thread-item', { hasText: '玻璃边缘会话' }).click();
     await page.locator('.composer-box').waitFor();
     const edges = () => page.evaluate(() => {
       const px = value => Number.parseFloat(value);
-      const slot = document.querySelector('.composer-slot'), composer = slot.querySelector(':scope > .composer');
+      const slot = document.querySelector('.composer-slot');
       const wash = getComputedStyle(slot, '::after'), blur = getComputedStyle(slot, '::before');
-      const bar = document.querySelector('.main > .topbar'), barWash = getComputedStyle(bar, '::after');
+      const bar = document.querySelector('.main > .topbar'), barWash = getComputedStyle(bar, '::after'), barBlur = getComputedStyle(bar, '::before');
       return {
-        slot: slot.getBoundingClientRect().height, composer: composer.getBoundingClientRect().height,
-        washHeight: px(wash.height), washBottom: px(wash.bottom), washTint: wash.backgroundImage, blurFilter: blur.backdropFilter,
-        bar: bar.getBoundingClientRect().height, barWashHeight: px(barWash.height),
+        washDisplay: wash.display,
+        blurDisplay: blur.display,
+        bar: bar.getBoundingClientRect().height,
+        barWashHeight: px(barWash.height),
+        barBlurDisplay: barBlur.display,
       };
     });
     const plain = await edges();
-    assert.equal(plain.washBottom, 0, 'the bottom wash runs down to the screen edge');
-    assert.ok(Math.abs(plain.washHeight - (plain.composer + 40)) <= 1, 'the bottom wash is the composer plus 40px of fade above its box');
-    assert.ok(!/rgba\(0, 0, 0, 0\.\d*[1-9]/.test(plain.washTint), 'the bottom wash is the page colour, not a grey scrim');
-    assert.notEqual(plain.blurFilter, 'none', 'the fade above the composer is blurred');
-    assert.ok(Math.abs(plain.barWashHeight - (plain.bar + 30)) <= 1, 'the top wash eases out 30px below the bar');
-    // Open the earlier segment: its note joins the slot, but the wash still follows the composer alone.
-    await page.getByLabel('这个线程的更多操作').click();
-    await page.getByRole('menuitem', { name: '分叉与交接' }).click();
-    await page.getByRole('menuitem', { name: '交接记录', exact: true }).click();
-    await page.getByRole('dialog', { name: '交接记录', exact: true }).waitFor();
-    await page.getByRole('menuitem').filter({ hasText: '原始会话' }).click();
-    await page.locator('.handover-readonly').waitFor();
-    const note = await page.locator('.handover-readonly').evaluate(el => {
-      const box = el.getBoundingClientRect(), style = getComputedStyle(el), composer = document.querySelector('.composer-slot > .composer').getBoundingClientRect();
-      return { width: box.width, height: box.height, bottom: box.bottom, gap: composer.top - box.bottom, filter: style.backdropFilter, z: style.zIndex, radius: style.borderTopLeftRadius };
-    });
-    assert.notEqual(note.filter, 'none', 'the note is a glass chip, not bare text over the thread');
-    assert.equal(note.z, '1', 'the chip sits above the wash like the rest of the slot, and the box keeps its menus on top of it');
-    assert.ok(note.height < 90 && note.gap >= 4 && note.gap <= 16, 'a small chip just above the box, not a block');
-    assert.ok(note.width <= 390 - 32, 'the chip stays inside the page margins');
-    const withNote = await edges();
-    assert.ok(withNote.slot > withNote.composer + 60, 'the slot now holds the note as well as the box');
-    assert.ok(Math.abs(withNote.washHeight - (withNote.composer + 40)) <= 1, 'the wash does not grow with the note stacked above the box');
-    mkdirSync('/tmp/calli-glass-surfaces', { recursive: true });
-    await page.screenshot({ path: '/tmp/calli-glass-surfaces/handover-phone.png' });
-    await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-transparency', value: 'reduce' }] });
-    assert.equal(await page.locator('.handover-readonly').evaluate(el => getComputedStyle(el).backdropFilter), 'none', 'reduced transparency draws the chip solid');
+    assert.equal(plain.washDisplay, 'none', 'phones draw no opaque bottom wash curtain behind or above the floating glass composer');
+    assert.equal(plain.blurDisplay, 'none', 'phones draw no bottom blur curtain above the floating glass composer');
+    assert.equal(plain.barBlurDisplay, 'none', 'phones draw no top blur haze dipping between the floating pills');
+    assert.ok(plain.barWashHeight <= plain.bar, 'the top status-bar edge stays strictly inside the top bar and never hangs over the first line');
     await context.close();
   } finally { await browser.close(); await daemon.stop(); }
 });

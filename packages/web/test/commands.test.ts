@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { buildMenu, commandDraft, searchCommands, slashQuery, type HubAction, type MenuRow } from '../src/commands.js';
+import { buildMenu, commandArgHint, commandDraft, searchCommands, slashQuery, type HubAction, type MenuRow } from '../src/commands.js';
 
 const actions: HubAction[] = [
   { id: 'model', label: '模型与思考强度', hint: '', keywords: ['model', 'effort'] },
@@ -69,4 +69,13 @@ test('choosing a command preserves the draft and replaces only a recognized pref
   assert.equal(commandDraft('review', '/tmp/project 是目录', claude), '/review /tmp/project 是目录');
   assert.equal(commandDraft('skill:pdf', '/', pi), '/skill:pdf ');
   assert.equal(commandDraft('skill:pdf', '/skill:pdf 整理文件', pi), '/skill:pdf 整理文件');
+});
+
+test('a picked command shows what it still expects until the first argument is typed', () => {
+  assert.equal(commandArgHint('/compact ', claude), '<instructions>');
+  assert.equal(commandArgHint('/compact', claude), '<instructions>');
+  assert.equal(commandArgHint('/compact 保留结论', claude), '');
+  assert.equal(commandArgHint('/compact  ', claude), '');
+  assert.equal(commandArgHint('/autocompact ', claude), '');
+  assert.equal(commandArgHint('/unknown ', claude), '');
 });

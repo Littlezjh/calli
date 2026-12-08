@@ -34,9 +34,13 @@ export function textOf(content: unknown): string {
  * only notes is summed up by its first comment, else by the passage itself.
  */
 export function askedText(text: string): string {
-  text = text.replace(/(?:^|\n\n)<calli-references>\n[^\n]*\n<\/calli-references>(?=\n\n|$)/g, '');
+  // Any hub-injected block at a blank-line boundary is machinery, not the ask: references,
+  // progress, tools, meeting prep. Inline code mentions (`<calli-progress>`) stay — they
+  // open mid-line, never at a blank-line boundary.
+  text = text.replace(/(?:^|\n\n)<calli-[a-z-]+>[\s\S]*?<\/calli-[a-z-]+>(?=\n|$)/g, '');
   const lines = text.split('\n');
   const quoted: string[] = [];
+  const quotedImages: string[] = [];
   const comments: string[] = [];
   let inNote = false;
   let i = 0;
@@ -46,10 +50,14 @@ export function askedText(text: string): string {
     if (/^\[注释 \d+\]$/.test(line.trim())) inNote = true;
     else if (line.startsWith('>')) quoted.push(line.replace(/^>\s?/, '').trim());
     else if (inNote && line.startsWith('评论：')) comments.push(line.slice('评论：'.length).trim());
+    else if (inNote && line.startsWith('图片：')) {
+      const ref = line.slice('图片：'.length).trim();
+      if (ref) quotedImages.push(ref.startsWith('attachment:') ? '图片' : (ref.split(/[\\/]/).pop() || '图片'));
+    }
     // A note on a file names it on its own line; the passage and comment are what was asked.
-    else if (inNote && line.startsWith('文件：')) continue;
+    else if (inNote && (line.startsWith('文件：') || /^来源：(交接前的会话|另一个会话)，原文和上下文用 calli history \S+ --turn \S+ 读$/.test(line))) continue;
     else break;
   }
   const body = lines.slice(i).join('\n').trim();
-  return body || comments.find(Boolean) || quoted.filter(Boolean).join(' ') || text.trim();
+  return body || comments.find(Boolean) || quoted.filter(Boolean).join(' ') || quotedImages.join(' ') || text.trim();
 }

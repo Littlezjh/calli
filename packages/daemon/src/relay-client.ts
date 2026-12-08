@@ -17,9 +17,12 @@ export interface RelayClientOptions {
   version: string;
   /** The first wait before a dropped connection is opened again; it doubles up to a minute. */
   retryMs?: number;
+  /** Maximum wait for the WebSocket upgrade before retrying the connection. */
+  handshakeTimeoutMs?: number;
 }
 
 const MAX_RETRY_MS = 60_000;
+const HANDSHAKE_TIMEOUT_MS = 10_000;
 /** The hub pings every 20 seconds; this long without one means the connection is dead underneath. */
 const SILENCE_MS = 50_000;
 
@@ -64,7 +67,11 @@ export class RelayClient {
     if (this.stopped) return;
     const url = new URL('/api/relay/connect', this.base);
     url.protocol = this.base.protocol === 'https:' ? 'wss:' : 'ws:';
-    const ws = new WebSocket(url, { headers: { Authorization: `Bearer ${this.opts.token}` }, perMessageDeflate: false });
+    const ws = new WebSocket(url, {
+      headers: { Authorization: `Bearer ${this.opts.token}` },
+      perMessageDeflate: false,
+      handshakeTimeout: this.opts.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS,
+    });
     this.ws = ws;
     const heard = () => {
       if (this.silence) clearTimeout(this.silence);

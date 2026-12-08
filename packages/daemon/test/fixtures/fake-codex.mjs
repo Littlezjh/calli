@@ -22,10 +22,11 @@ const rl = createInterface({ input: process.stdin });
 const out = (obj) => process.stdout.write(JSON.stringify(obj) + '\n');
 
 let threadId = process.env.FAKE_CODEX_THREAD ?? 'codex-thread-1';
+let isEphemeral = false;
 // A rollout file under this account's CODEX_HOME, the way the real CLI keeps one, so the copy-in
 // flow has something on disk to read: session meta first, one line per turn after it.
 const rolloutPath = () => {
-  if (!process.env.CODEX_HOME) return null;
+  if (!process.env.CODEX_HOME || isEphemeral) return null;
   const day = new Date().toISOString().slice(0, 10).split('-');
   return join(process.env.CODEX_HOME, 'sessions', day[0], day[1], day[2], `rollout-fixture-${threadId}.jsonl`);
 };
@@ -41,6 +42,7 @@ const appendRollout = (text) => {
   if (path) appendFileSync(path, JSON.stringify({ timestamp: new Date().toISOString(), type: 'event_msg', payload: { type: 'user_message', message: text } }) + '\n');
 };
 let nextTurnSeq = 1;
+const writerLocked = id => process.env.FAKE_CODEX_WRITER_LOCK && existsSync(process.env.FAKE_CODEX_WRITER_LOCK) && (!process.env.FAKE_CODEX_WRITER_LOCK_THREAD || process.env.FAKE_CODEX_WRITER_LOCK_THREAD === id);
 let billedTokens = 900000;
 let nextServerRequestId = 1000;
 let voiceAfterPrompt = Boolean(process.env.FAKE_CODEX_VOICE_AFTER_PROMPT);
@@ -604,7 +606,18 @@ rl.on('line', (line) => {
       }, 15);
       return;
     }
+    case 'thread/name/set': {
+      const path = (msg.params?.threadId ?? threadId) === threadId ? rolloutPath() : null;
+      if (path && existsSync(path)) appendFileSync(path, JSON.stringify({ timestamp: new Date().toISOString(), type: 'session_name', payload: { id: msg.params?.threadId ?? threadId, name: msg.params?.name ?? '' } }) + '\n');
+      // The real server names any thread, loaded or not, in this index.
+      if (process.env.CODEX_HOME) {
+        mkdirSync(process.env.CODEX_HOME, { recursive: true });
+        appendFileSync(join(process.env.CODEX_HOME, 'session_index.jsonl'), JSON.stringify({ id: msg.params?.threadId, thread_name: msg.params?.name ?? '', updated_at: new Date().toISOString() }) + '\n');
+      }
+      return out({ jsonrpc: '2.0', id: msg.id, result: {} });
+    }
     case 'thread/start':
+      isEphemeral = msg.params?.ephemeral === true;
       dynamicTools = msg.params?.dynamicTools ?? [];
       currentWebSearch = msg.params?.config?.web_search ?? null;
       if (typeof msg.params?.sandbox === 'string') currentSandbox = msg.params.sandbox.replace(/-([a-z])/g, (_, c) => c.toUpperCase()).replace('Fullaccess', 'FullAccess');
@@ -612,8 +625,9 @@ rl.on('line', (line) => {
       if (typeof msg.params?.approvalsReviewer === 'string') currentApprovalsReviewer = msg.params.approvalsReviewer;
       if (typeof msg.params?.model === 'string') currentModel = msg.params.model;
       ensureRollout();
-      return out({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: threadId, cwd: '/tmp/one' }, model: currentModel, reasoningEffort: currentEffort, sandbox: { type: 'readOnly' }, approvalPolicy: currentApproval, approvalsReviewer: currentApprovalsReviewer } });
+      return out({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: threadId, cwd: '/tmp/one', ephemeral: isEphemeral }, model: currentModel, reasoningEffort: currentEffort, sandbox: { type: 'readOnly' }, approvalPolicy: currentApproval, approvalsReviewer: currentApprovalsReviewer } });
     case 'thread/resume':
+      if (writerLocked(msg.params.threadId)) return out({ jsonrpc: '2.0', id: msg.id, error: { code: -32600, message: `thread ${msg.params.threadId} already has an active writer` } });
       currentWebSearch = msg.params?.config?.web_search ?? null;
       threadId = msg.params?.threadId ?? threadId;
       if (typeof msg.params?.sandbox === 'string') currentSandbox = msg.params.sandbox.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
@@ -621,6 +635,7 @@ rl.on('line', (line) => {
       if (typeof msg.params?.approvalsReviewer === 'string') currentApprovalsReviewer = msg.params.approvalsReviewer;
       return out({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: msg.params?.threadId ?? threadId, cwd: '/tmp/one' }, model: currentModel, reasoningEffort: currentEffort, sandbox: { type: 'readOnly' }, approvalPolicy: currentApproval, approvalsReviewer: currentApprovalsReviewer } });
     case 'turn/start': {
+      if (writerLocked(threadId) && process.env.FAKE_CODEX_WRITER_LOCK_PHASE === 'prompt') return out({ jsonrpc: '2.0', id: msg.id, error: { code: -32600, message: `thread ${threadId} already has an active writer` } });
       if (activeTurn) return out({ jsonrpc: '2.0', id: msg.id, error: { code: -32602, message: 'ActiveTurnNotSteerable' } });
       applyTurnOverrides(msg.params ?? {});
       if (msg.params?.collaborationMode) {

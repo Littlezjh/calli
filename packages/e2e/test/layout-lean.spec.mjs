@@ -36,13 +36,10 @@ test('a running conversation leans toward the middle of a wide screen; a new thr
       assert.ok(Math.abs((await box(page, '.composer-box')).center - areaCenter) <= 1, 'the new thread page stays centred');
       if (shots) await page.screenshot({ path: join(shots, `lean-new-${colorScheme}.png`) });
 
-      // A conversation: everything that lines up with the column moves left together, by half
-      // of the way to the screen's middle (90px here), and the top bar stays where it was.
+      // A conversation: open the standing overview from the right rail to measure the lean with it in place.
       await page.locator('.thread-item', { hasText: '居中对比' }).click();
       await page.locator('.thread').waitFor();
-      // The standing overview is open by default; that is the state people see, so the lean is
-      // measured with it in place. The panel may ask the column to move further left, never back
-      // toward the middle: the column's left edge must stay at or left of the lean's own position.
+      await page.locator('.right-rail-overview').click();
       const openDock = page.locator('.overview-panel.overview-dock');
       await openDock.waitFor();
       await page.waitForTimeout(450);
@@ -73,7 +70,7 @@ test('a running conversation leans toward the middle of a wide screen; a new thr
       await page.waitForTimeout(400);
 
       // Put the panel away and the same lean holds.
-      await page.locator('.topbar-overview').click();
+      await openDock.locator('.overview-close').click();
       await openDock.waitFor({ state: 'detached' });
       await page.waitForTimeout(450);
       // A finished turn's work is folded to one line, and commands in a row to one more.
@@ -86,7 +83,8 @@ test('a running conversation leans toward the middle of a wide screen; a new thr
       const composer = await box(page, '.composer-box');
       assert.equal(column.center, areaCenter - 90, 'the column leans toward the middle');
       assert.ok(column.left <= leanLeft + 1, `the column sits right of its lean (${column.left} > ${leanLeft})`);
-      assert.ok(openColumn.left <= column.left + 1, `the overview pushes the column back to the middle (${openColumn.left} > ${column.left})`);
+      assert.ok(openColumn.center <= column.center + 1, `the overview pushes the column back to the middle (${openColumn.center} > ${column.center})`);
+      assert.ok(column.right - column.left >= 955 && openColumn.right - openColumn.left >= 955, 'a wide screen keeps the 960px measure with and without the floating overview');
       assert.ok(Math.abs(composer.center - column.center) <= 1, 'the composer moves with the column');
       assert.equal((await box(page, '.topbar')).right, main.right, 'the top bar reaches the conversation area edge');
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
@@ -130,6 +128,7 @@ test('a running conversation leans toward the middle of a wide screen; a new thr
     await openUi(narrow, daemon);
     await narrow.locator('.thread-item', { hasText: '居中对比' }).click();
     await narrow.locator('.thread').waitFor();
+    await narrow.locator('.right-rail-overview').click();
     await narrow.locator('.overview-panel.overview-dock').waitFor();
     await narrow.getByRole('button', { name: '隐藏侧边栏' }).first().click();
     await narrow.waitForTimeout(500);

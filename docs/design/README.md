@@ -13,6 +13,11 @@
 | `plan-card-playground.html` | 计划在线程里的呈现方案对比：A 现状卡片（对照）、B 文档式（无框引文区）、C 摘要行（一行展开）、D 重排版卡片（按方案结构重排），各含「已自动执行」与「待确认」两种决策状态，亮暗、桌面手机可切；地址栏 hash 可直达（如 `#d-dark-phone`） |
 | `plan-card-playground-light.png`、`plan-card-playground-dark.png` | 上一行 HTML 的亮色、深色四案对比截图，打不开 HTML 时看这两张 |
 | `voice-mode.html` | 实时语音：球、控制行、边聊边做、结束后的折叠与文字结果（说明见 `../voice-ui-design.md`） |
+| `tag-board-playground.html` | 标签方案对比：加标签三案（A 线程菜单、B 卡片行内 +、C 标题前缀现状）。标签只显示在卡片上供扫读，不加常驻标签条，筛选收在顶部弹层、点卡片标签即筛；选择器可搜索可新建，亮暗、桌面手机可切；hash 直达（如 `#a-board-phone-dark`）。实现口径见 `../board-tags-design.md` |
+| `link-color-playground.html` | 消息里链接的方案对比：A 现状（对照，链接与正文同色、只带浅灰下划线）、B 全蓝（Personal 同款，能点的都是蓝色）、C 可点才蓝（网址、路径、文件链接和工具行行尾的打开按钮为蓝色，动作保持深色）、D 同 C 加下划线。已采用 C，下划线只在鼠标悬停时出现，产品里的实现是 `markdown-links.ts` 的 `pathLinks`、`timeline.ts` 的 `stepFile` 和 `components/links.css`。三个方案都把正文里直接写出来的路径变成链接，点了打开文件并跳到行号；亮暗、桌面手机可切；hash 直达（如 `#c-phone-dark`），`#compare-phone-light` 四案并排，`#matrix-light` 一张看全（每行一个方案，每格是这类东西的实际颜色） |
+| `link-color-playground-table-light.png`、`link-color-playground-table-dark.png` | 「一张看全」的亮色、深色截图。尺寸按对话里图片的最大显示大小做的，发到对话里不用点开就能看清；打不开 HTML 时先看这两张 |
+| `link-color-playground-light.png`、`link-color-playground-dark.png` | 四案并排的整页截图（手机），用来看蓝多蓝少、页面活不活。字很小，要点开放大 |
+| `work-crab-playground.html` | 「工作中」一行前面 logo 小螃蟹的动作方案对比：B 走两步停一下、C 走走停停、A 原地小跑、D 走得更远，另有一格不放螃蟹的对照。已采用 B，颜色用品牌蓝，产品里的实现是 `WorkCrab.tsx` 和 `work-crab.css`。亮暗、桌面手机、品牌蓝或跟文字一样灰、1 倍或 3 倍放大可切；hash 直达如 `#b-dark-phone-3x` |
 
 ## 和实现不一样的地方
 
@@ -27,7 +32,9 @@
 
 - 暖色纸感：背景米白，文字近黑，卡片白色，1px 细边框。
 - 主操作是深色，不用蓝色。彩色只表示状态：绿色运行中，橙色警告或完全访问，红色危险。
+- 蓝色只给能点开到别处的东西：回答里的网址、直接写出来的文件路径和文件链接，工具行行尾的打开按钮。下划线只在鼠标悬停时出现。行里的文字和时间、代码块、「加载完整输出」这类动作保持深色。
 - 圆角 14–22px，阴影柔和，线性图标，留白多。
+- 一轮还在跑的时候，「工作中」这一行最前面是 logo 小螃蟹，品牌蓝，往右走一小段、停下站一会儿，再走回来、再停下，站着的时候腿不动。文字往右让出走道的宽度。这一轮结束后它走开，文字回到最左边，和没盯着看的那一轮一样。系统开了「减少动态效果」时它站着不动，只占自己那么宽。
 - 上面说的是默认主题「纸」。「配置 → 外观」里还有另外几套主题，各自有亮暗两版，强调色可以带颜色；状态色不跟主题走。
 
 具体数值在 `packages/web/src/styles.css` 顶部的变量里。新加一套主题：在那里写它亮、暗各六个颜色，再到 `src/appearance.ts` 的 `PALETTES` 里加上名字。

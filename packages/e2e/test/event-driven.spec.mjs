@@ -40,7 +40,7 @@ test('the Lark card says when events are stuck elsewhere, and folds what failed 
     const open = async () => {
       await page.evaluate(() => { location.hash = '#/todos'; });
       await page.locator('.personal-summary').click();
-      await page.getByRole('region', { name: '私人设置', exact: true }).getByRole('button', { name: '飞书', exact: true }).click();
+      await page.getByRole('region', { name: '主对话', exact: true }).getByRole('button', { name: '飞书', exact: true }).click();
       await page.locator('.lark-body').waitFor();
     };
     await open();
@@ -140,7 +140,7 @@ test('post-meeting settings edit only the draft, preserve unrelated events and k
     await page.locator('.desk-source-state.off').waitFor();
     const open = async () => {
       await page.locator('.desk-summary').getByRole('button', { name: '配置', exact: true }).click();
-      await page.getByRole('region', { name: '私人设置', exact: true }).getByRole('button', { name: '飞书', exact: true }).click();
+      await page.getByRole('region', { name: '主对话', exact: true }).getByRole('button', { name: '飞书', exact: true }).click();
       const dialog = page.getByRole('region', { name: '飞书', exact: true });
       await dialog.locator('.lark-meeting-events').waitFor();
       return dialog;
@@ -238,7 +238,7 @@ test('desk source states distinguish loading, disabled, unknown and failed reads
     await off.getByText('飞书未启用', { exact: true }).waitFor();
     assert.equal(await off.evaluate(element => element.classList.contains('problem')), false);
     await off.getByRole('button').click();
-    await page.getByRole('region', { name: '私人设置', exact: true }).getByRole('button', { name: '飞书', exact: true }).click();
+    await page.getByRole('region', { name: '主对话', exact: true }).getByRole('button', { name: '飞书', exact: true }).click();
     await page.locator('.lark-meeting-events').waitFor();
     await closeSettings(page);
 
@@ -281,7 +281,7 @@ test('desk source states distinguish loading, disabled, unknown and failed reads
     const mobileOff = page.locator('.desk-meta-list .desk-source-state.off');
     await mobileOff.getByText('飞书未启用', { exact: true }).waitFor();
     await mobileOff.getByRole('button').click();
-    await page.getByRole('region', { name: '私人设置', exact: true }).getByRole('button', { name: '飞书', exact: true }).click();
+    await page.getByRole('region', { name: '主对话', exact: true }).getByRole('button', { name: '飞书', exact: true }).click();
     await page.locator('.lark-meeting-events').waitFor();
     assert.equal(writes, 0);
     assert.equal(runs, 0);

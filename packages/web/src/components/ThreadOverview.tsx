@@ -8,7 +8,7 @@ import { PlanList, PlanRing, planProgress, type PlanItem } from './PlanPanel';
 import { Lightbox } from './Lightbox';
 import { compactTokens, speedLabel } from './SessionStats';
 import { useOverviewReading } from '../overview-reading';
-import { AgentMark, IconAgents, IconBack, IconChevron, IconChevronRight, IconEdit, IconFile, IconImage, IconPreview, IconRefresh, IconSearch } from './icons';
+import { AgentMark, IconAgents, IconBack, IconChevron, IconChevronRight, IconClose, IconEdit, IconFile, IconImage, IconPreview, IconRefresh, IconSearch } from './icons';
 
 /** The parts of the overview, in the order they are shown. */
 export type Section = 'agents' | 'plan' | 'changes' | 'images' | 'files';
@@ -71,6 +71,8 @@ type OverviewProps = {
   onOpenDiff: (file: ChangedFile) => void;
   onOpenFile: (path: string) => Promise<void>;
   onPreview: (path: string) => void;
+  /** On a computer a picture opens in the side column; without it the full-size viewer opens over everything. */
+  onOpenPicture?: (path: string, name: string) => void;
   onOpenTrace: () => void;
   onClose: () => void;
   onViewAll: (section: OverviewSection, returnToPreview?: boolean) => void;
@@ -82,7 +84,7 @@ type Layout = { height: number; sections: Section[]; counts: Partial<Record<Sect
 
 /** Preview counts are chosen once per opening; refreshes keep the same slots and footer. */
 export function ThreadOverview(props: OverviewProps) {
-  const { api, threadId, updatedAt, active, team, agents, plan, roots, loadFile, onOpenMember, onOpenDiff, onOpenFile, onPreview, onOpenTrace, onClose, onViewAll, onLoadingChange, persistent = false, detail } = props;
+  const { api, threadId, updatedAt, active, team, agents, plan, roots, loadFile, onOpenMember, onOpenDiff, onOpenFile, onPreview, onOpenPicture, onOpenTrace, onClose, onViewAll, onLoadingChange, persistent = false, detail } = props;
   const reading = useOverviewReading(api, threadId, updatedAt, active);
   const { outputs, stats, loading, failed } = reading;
   const ready = Boolean(outputs || failed);
@@ -193,7 +195,7 @@ export function ThreadOverview(props: OverviewProps) {
       const selected = take(id, detail ? pictures.filter(file => matches(rel(file.path))) : pictures);
       matched = selected.length;
       summary = gonePictures.length ? t('overview.missingImages', gonePictures.length) : String(pictures.length);
-      rows = <>{selected.map(file => file.missing ? <FileLine key={file.path} path={rel(file.path)} full={file.path} missing locked onOpen={() => {}} /> : <Picture key={file.path} path={file.path} name={rel(file.path)} load={loadFile} enabled={Boolean(detail || layout)} />)}{pad(id, selected.length)}</>;
+      rows = <>{selected.map(file => file.missing ? <FileLine key={file.path} path={rel(file.path)} full={file.path} missing locked onOpen={() => {}} /> : <Picture key={file.path} path={file.path} name={rel(file.path)} load={loadFile} onOpen={onOpenPicture} enabled={Boolean(detail || layout)} />)}{pad(id, selected.length)}</>;
     } else {
       const selected = take(id, detail ? files.filter(file => matches(rel(file.path))) : files);
       matched = selected.length;
@@ -214,6 +216,7 @@ export function ThreadOverview(props: OverviewProps) {
     <div className="overview-readings"><button type="button" className="overview-readings-link" title={t('trace.openTrace')} onClick={detail ? onOpenTrace : action(() => onOpenTrace())}>{readings(stats)}</button><span className={`overview-status${failed || (!sections.includes('agents') && attention) ? ' failed' : ''}`} role="status">{status}</span></div>
     <button type="button" className="icon-btn overview-refresh" aria-label={t(failed ? 'common.retry' : 'overview.refresh')} aria-busy={loading} aria-disabled={loading} onClick={() => { if (!loading) { if (!outputs) { setLimit(3); setLayout(null); } void reading.refresh(); } }}><IconRefresh size={14} /></button>
     <button type="button" className="overview-trace" onClick={detail ? onOpenTrace : viewAll('all')}>{t(detail ? 'overview.trace' : 'overview.viewAll')}<IconChevronRight size={12} /></button>
+    {persistent && !detail && <button type="button" className="icon-btn overview-close" aria-label={t('common.close')} title={t('common.close')} onClick={onClose}><IconClose size={14} /></button>}
   </div>;
   if (detail) return <div ref={root} className="overview-details-page" role="region" aria-label={t(detail === 'all' ? 'overview.label' : `overview.${detail}`)}
     onKeyDown={event => { if (event.key === 'Escape' && !(event.target instanceof Element && event.target.closest('[role="dialog"]'))) { event.stopPropagation(); onClose(); } }}>
@@ -335,7 +338,7 @@ function PathName({ path }: { path: string }) {
 
 /** A thumbnail, fetched while it is on screen; the full picture opens over everything. A file that
  *  exists but cannot be read keeps its square, grey, with the reason on hover. */
-function Picture({ path, name, load, enabled = true }: { path: string; name: string; load: (path: string) => Promise<Blob>; enabled?: boolean }) {
+function Picture({ path, name, load, onOpen, enabled = true }: { path: string; name: string; load: (path: string) => Promise<Blob>; onOpen?: (path: string, name: string) => void; enabled?: boolean }) {
   const [url, setUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [large, setLarge] = useState(false);
@@ -353,7 +356,7 @@ function Picture({ path, name, load, enabled = true }: { path: string; name: str
   // on the picture background instead, with room around it.
   const vector = /\.svgz?$/i.test(path);
   return <>
-    <button type="button" className={`overview-row overview-picture-row${vector ? ' vector' : ''}${error ? ' failed' : ''}`} title={error ? `${name}\n${error}` : name} disabled={!url} onClick={() => setLarge(true)}>
+    <button type="button" className={`overview-row overview-picture-row${vector ? ' vector' : ''}${error ? ' failed' : ''}`} title={error ? `${name}\n${error}` : name} disabled={!url} onClick={() => (onOpen ? onOpen(path, name) : setLarge(true))}>
       <span className="overview-picture-mini">{url ? <img src={url} alt="" /> : <IconImage size={15} />}</span><PathName path={name} />{error && <span className="overview-gone">{t('view.noPreview')}</span>}
     </button>
     {large && url && <Lightbox url={url} name={name} onClose={() => setLarge(false)} />}

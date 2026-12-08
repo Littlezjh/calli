@@ -1,0 +1,26 @@
+/*
+ * Cap the sticky turn timeline on long runs (dozens/hundreds of tool calls and model requests)
+ * so the filter chips and step list (including system prompt and user prompt) remain immediately
+ * visible underneath instead of being covered by an unbounded sticky overview block.
+ */
+
+.ov-plot-inner {
+  position: relative;
+}
+
+.ov-plot.scrollable {
+  max-height: 164px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.trace-body.variant-phone .ov-plot.scrollable {
+  max-height: 126px;
+}
+
+.ov-tip.below {
+  top: calc(100% + 6px);
+  bottom: auto;
+}

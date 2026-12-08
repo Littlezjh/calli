@@ -109,21 +109,38 @@ async function main(): Promise<void> {
   // Directories added from the page are kept next to the hub's data; threads in no project work in
   // a scratch area there too.
   const dirs = new Workdirs(workdirs, join(config.dataDir, 'workdirs.json'), join(config.dataDir, 'scratch'));
-  const manager = new ThreadManager(store, adapters, dirs, new AttachmentStore(config.dataDir), () => registry.list());
+  const manager = new ThreadManager(store, adapters, dirs, new AttachmentStore(config.dataDir), () => registry.list().map((item) => {
+    const activeLogin = registry.activeLogin(item.id);
+    return activeLogin ? { ...item, activeLogin } : item;
+  }));
   // The session list scans once here (it asks the manager for the allowed directories) and then
   // only when a request finds it stale; the meter keeps its own timer, files only. Stopped in
   // shutdown with everything else.
   localSessions.start();
   machineUsage?.start();
   manager.recoverInterrupted();
-  manager.autoHandover.seedDefault();
   manager.personal.proactive.recover();
   // Started after recovery: turns a restart cut off are not news from a Worker.
+  manager.personal.ledger.start();
+  manager.personal.ledger.backfill();
   const workerReports = new WorkerReports(manager);
   workerReports.start();
   const push = new PushService(store, manager);
+  manager.personal.supervision.attachPush(push);
   const feishu = new FeishuChat(store, manager);
   void feishu.configure();
+  manager.personal.proactive.attachDelivery(async (run, brief, markdown) => {
+    const routerId = await manager.personal.router.ensureThread();
+    if (routerId && store.getThread(routerId)) {
+      manager.notice(routerId, `${brief.headline}（详见决策卡片或直接回复方案编号）`, false, true);
+    }
+    const key = `proactive-brief:${run.id}`;
+    if (routerId && await feishu.sendProactive(markdown, key, routerId, brief.headline)) {
+      return { delivered: true, channel: 'feishu' };
+    }
+    const pushed = push.sendDecisionBrief(key, brief.headline, markdown, routerId);
+    return { delivered: Boolean(pushed && pushed.result !== 'dropped'), channel: pushed ? 'push' : 'none' };
+  });
   const personalPath = join(config.dataDir, 'personal', 'calli.sock');
   manager.personal.socket = personalPath;
   const personal = personalServer(manager.personal);
@@ -176,6 +193,8 @@ async function main(): Promise<void> {
   const hosts = new HostRegistry({ file: join(config.dataDir, 'hosts.json') });
   // Collaboration can then run members on the machines the hub reaches.
   coordination.hosts = hosts;
+  // Tool commands can run direct commands on connected machines through the same relay.
+  borrowing.hosts = hosts;
   // Catch-up runs need all thread-scoped sockets and runtime services to be ready.
   scheduler.start();
   manager.lark.start();

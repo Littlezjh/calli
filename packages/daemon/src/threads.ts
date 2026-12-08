@@ -1,30 +1,29 @@
 import { SessionWarmups, type WarmSession } from './session-warmups.js';
 import { applyModelPreference, readModelPreferences, type DraftModelPreference, type DraftModelPreferences, type ModelPreferencePatch } from './model-preferences.js';
 import { PreviewNotes } from './preview-notes.js';
-import { ContextReferences } from './context-references.js';
+import { shellArgument } from './context-history.js';
+import { ContextReferences, referenceBody, referenceDisplay } from './context-references.js';
 import { GitManager, gitWorktreeRoot } from './git.js';
 import { PersonalBriefSchedule } from './personal-brief-schedule.js';
 import { changedFiles, mentionedFiles, checkMissingFiles, MAX_OUTPUT_ITEMS, type ThreadOutputs } from './outputs.js';
 import { LarkChannel } from './channels/lark.js';
 import { PersonalService } from './personal.js';
 import { AutoHandover, type AutoHandoverView, type HandoverTarget, type SettledOutcome } from './auto-handover.js';
-import { AutoCompact } from './auto-compact.js';
-import type { HandoverLink } from './handover-mode.js';
 import { QuotaResume, type ResumeView } from './quota-resume.js';
 import { AutoRetry, type RetryView } from './auto-retry.js';
-import { AutoAdvance, type AdvanceView } from './auto-advance.js';
+import { AutoAdvance, type AdvanceState, type AdvanceView } from './auto-advance.js';
 import { transientError } from './proactive-advance.js';
 import type { VoiceTransport } from './voice-sessions.js';
 import { VoiceConversation } from './voice-conversation.js';
 import { turnOutcome } from './lifecycle.js';
-import { UserInputs } from './user-input.js';
-import type { SystemPrompt, WorkMode } from './adapters/types.js';
+import { UserInputs, type InputSubmission } from './user-input.js';
+import type { HistoryTurn, LoginState, SystemPrompt, WorkMode } from './adapters/types.js';
 import { diagnosticFailure } from './adapters/diagnostics.js';
 import { turnAnswer, type CoordinationManager, type CoordinationSetup } from './coordination.js';
 import { Injections, type InjectionGate } from './injections.js';
 import { parseProgress, progressInstructions, PROGRESS_STAGES, type ProgressStage } from './progress-report.js';
 import { habitsPath, isEditableArticle, isWritingStage, newestArticle, noteFile, saveArticle, writingInstructions, type WritingState } from './writing.js';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
@@ -49,13 +48,15 @@ import type { GoalSnapshot } from './adapters/native-goal.js';
 import { findFiles, listDir, readText, type Listing, type TextFile } from './browse.js';
 import { referencedFile } from './artifacts.js';
 import { imagePathNote, isVideoType, MAX_IMAGES, sniffImageType, sniffSvg, type AttachmentStore, type StoredAttachment, type StoredVideo } from './attachments.js';
+import { extractQuotedImages, resolveQuotedImages } from './quoted-images.js';
 import { HttpError } from './errors.js';
-import { chainOutlineText, chainSegments, handoverBrief, handoverChainBlock, handoverChainInstructions, handoverPrompt, synthesizeBrief, turnMessage, type ChainSegment } from './handover.js';
+import { buildForkAnchor, handoverBrief, synthesizeBrief, type ChainSegment } from './handover.js';
 import { McpManager } from './mcp.js';
 import { SkillsManager } from './skills.js';
 import { isWithinWorkdirs, Workdirs } from './workdirs.js';
-import { coalesceToolEvents, compactDeltas, toolText, type EmittedEvent, type EventType, type StoredEvent, type TurnChannel } from './events.js';
-import type { SearchHit, SectionRecord, Store, ThreadRecord, ThreadWorktree, TodoProposal, TodoRecord, TodoUrgency } from './store.js';
+import { coalesceToolEvents, compactDeltas, toolText, type EmittedEvent, type EventType, type StoredEvent, type SupervisorAttribution, type TurnChannel } from './events.js';
+import { TopicSupervision, type TopicWatchView } from './topic-supervision.js';
+import type { ForkKind, SearchHit, SectionRecord, Store, ThreadRecord, ThreadWorktree, TodoProposal, TodoRecord, TodoUrgency } from './store.js';
 import { readBrief, type ThreadBrief } from './brief.js';
 import { urgencyOf } from './store.js';
 import { todoStages } from './todo-stage.js';
@@ -67,7 +68,7 @@ import { MessageEdits } from './message-edits.js';
 import { addWorktree, countChanges, findCheckout, initRepository, removeWorktree, samePath, worktreeLeftovers, type Checkout, type Worktree } from './worktrees.js';
 import { isProbeSession } from './local-sessions.js';
 
-type SessionContext = Pick<ThreadRecord, 'id' | 'agent' | 'cwd' | 'permissionMode' | 'workMode' | 'model' | 'effort' | 'speed'> & { agentSessionId?: string | null };
+type SessionContext = Pick<ThreadRecord, 'id' | 'agent' | 'cwd' | 'permissionMode' | 'workMode' | 'model' | 'effort' | 'speed'> & { agentSessionId?: string | null; title?: string };
 export interface DraftSessionInput {
   agent: string;
   cwd: string;
@@ -135,15 +136,18 @@ export interface ModelQueueView {
 type ModelQueueState = ModelQueueView & { turnId: string };
 
 /** A thread as the API returns it: the stored record plus values worked out from it. */
-export type ThreadView = Omit<ThreadRecord, 'worktree' | 'handover' | 'writing'> & {
+export type ThreadView = Omit<ThreadRecord, 'worktree' | 'writing'> & {
   /** Writing mode, with where the person's writing habits are kept. */
   writing: (WritingState & { habits: string }) | null;
-  handover?: (NonNullable<ThreadRecord['handover']> & { automatic: boolean; /** The source started a turn after the handover. */ sourceMoved: boolean }) | null;
   autoHandover?: AutoHandoverView;
   /** The daemon retrying this thread's transient failure by itself; null when nothing is pending. */
   autoRetry?: RetryView | null;
   /** The daemon advancing this thread by itself (an external wait, an unfinished turn); null when nothing is pending. */
   advance?: AdvanceView | null;
+  /** Effective auto follow-up / advance switch for this thread (global or per-thread override). */
+  followUp?: AdvanceState;
+  /** Active topic main-chat supervision watch / recurring wakeup on this thread; null when inactive. */
+  supervision?: TopicWatchView | null;
   /** `doing`, on a member: its latest task while it works, the opening of its answer once it has returned. */
   coordination?: { retired?: boolean; rootId: string; children: number; paused: boolean; doing?: string; team?: { name: string; status: import('./teams.js').TaskStatus; role: string; error?: string } };
   /** Working in the hub's scratch area: a thread that is in no project. */
@@ -176,6 +180,7 @@ export type ThreadView = Omit<ThreadRecord, 'worktree' | 'handover' | 'writing'>
 
 interface QueuedTurn {
   assistantSay?: string;
+  dispatchRunId?: string;
   displayText?: string;
   channel?: TurnChannel;
   /** Later sends carrying a batch fold into this one instead of queueing behind it. */
@@ -185,6 +190,8 @@ interface QueuedTurn {
   error?: string;
   workMode?: WorkMode;
   mentions?: unknown[];
+  /** Validated pending attachment ids; a read grant is created only when this turn is delivered. */
+  references?: string[];
   /** Typed by the person into this thread, rather than sent in by the hub. */
   fromUser?: boolean;
   id: string;
@@ -247,9 +254,27 @@ function shellQuote(value: string): string {
   return /^[A-Za-z0-9_./-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+const FOLLOWUP_CONTEXT_PREFIX = '[Calli interrupted-turn context]';
+const FOLLOWUP_CONTEXT_LIMIT = 12_000;
+
 /** A turn's identity for matching hub turns against the agent's history. */
 function turnKey(text: string): string {
-  return text.trim().slice(0, 200);
+  const key = text.trim();
+  // Follow-ups share a long context header; the complete prompt distinguishes their requests.
+  return key.startsWith(FOLLOWUP_CONTEXT_PREFIX) ? key : key.slice(0, 200);
+}
+
+function interruptedFollowupPrompt(previous: string, current: string): string {
+  return [
+    FOLLOWUP_CONTEXT_PREFIX,
+    'The previous user request below was interrupted before completion. The current message may be a short follow-up to that request. Use the interrupted request as context when interpreting the current message. If the current message is unrelated, answer the current message.',
+    '',
+    'Interrupted user request:',
+    previous,
+    '',
+    'Current user message:',
+    current,
+  ].join('\n');
 }
 
 /**
@@ -287,17 +312,53 @@ export interface AgentInfo {
   streamBridgeEnabled?: boolean;
   /** How it can be signed in from the hub, when its adapter can start the CLI's login. */
   login?: 'terminal' | 'wizard';
+  /** In-progress wizard login session on this daemon, so any client can resume entering the code. */
+  activeLogin?: { id: string } & LoginState;
   capabilities: AgentAdapter['capabilities'];
 }
 
 export { HttpError };
 
+export type RelatedThreadKind = 'root' | 'fork' | 'handoff' | 'ask' | 'team' | 'handover' | 'reference';
+
+export interface RelatedThreadItem {
+  id: string;
+  kind: RelatedThreadKind;
+  title: string;
+  tag: string | null;
+  agent: string | null;
+  status: 'running' | 'idle';
+  done: boolean;
+  archived: boolean;
+  turns: number;
+  updatedAt: string | null;
+  memberName?: string;
+  retired?: boolean;
+  remote?: boolean;
+  referenceId?: string;
+  command: string | null;
+}
+
+export interface RelatedThreadListing {
+  threadId: string;
+  rootId: string;
+  total: number;
+  active: number;
+  archived: number;
+  threads: RelatedThreadItem[];
+}
+
+const FORK_DIRECTORY_LIMIT = 12;
+
 interface PendingApproval {
   threadId: string;
   turnId: string;
+  title: string;
+  options: ApprovalRequest['options'];
   /** The option ids the agent offered. Anything else is refused instead of being passed on. */
   optionIds: string[];
-  resolve(decision: ApprovalDecision): void;
+  toolCall: Record<string, unknown>;
+  resolve(decision: ApprovalDecision, answeredBy?: SupervisorAttribution): void;
 }
 
 type Listener = (event: StoredEvent) => void;
@@ -354,7 +415,10 @@ export class ThreadManager {
 
   /** Turns in flight. `cancelRequested` covers cancels that arrive before the agent session exists. */
   private readonly running = new Map<string, { turnId: string; cancelRequested: boolean; since: string }>();
-  readonly inputs = new UserInputs((thread, turn, type, data) => this.emitThreadEvent(thread, turn, type, data));
+  readonly inputs = new UserInputs(
+    (thread, turn, type, data) => this.emitThreadEvent(thread, turn, type, data),
+    submission => this.acceptInput(submission),
+  );
   private readonly dispatchingQueues = new Set<string>();
   private readonly startingTurns = new Map<string, Promise<unknown>>();
   private readonly changingModes = new Set<string>();
@@ -389,6 +453,8 @@ export class ThreadManager {
   private readonly syncing = new Set<string>();
   /** Messages waiting for the running turn of their thread to finish. Kept in memory only. */
   private readonly queues = new Map<string, QueuedTurn[]>();
+  /** Private replay evidence, never inferred from a channel, fromUser flag, or protocol text. */
+  private readonly queuedReferenceInputs = new WeakMap<object, string[]>();
   /** Latest provider queue position per thread. Kept in memory; it is only meaningful while a turn runs. */
   private readonly modelQueues = new Map<string, ModelQueueState>();
 
@@ -397,7 +463,6 @@ export class ThreadManager {
   readonly references: ContextReferences;
   readonly previewNotes: PreviewNotes;
   readonly autoHandover: AutoHandover;
-  readonly autoCompact: AutoCompact;
   readonly personal: PersonalService;
   readonly lark: LarkChannel;
   readonly briefs: PersonalBriefSchedule;
@@ -410,7 +475,7 @@ export class ThreadManager {
     workdirs: string[] | Workdirs,
     private readonly attachments: AttachmentStore,
     /** What each instance is beyond its adapter: its adapter kind and linked account. */
-    private readonly agentMeta: () => Array<{ id: string; adapter?: string; account?: string | null; hidden?: boolean }> = () => [],
+    private readonly agentMeta: () => Array<{ id: string; adapter?: string; account?: string | null; hidden?: boolean; activeLogin?: { id: string } & LoginState }> = () => [],
   ) {
     this.dirs = Array.isArray(workdirs) ? new Workdirs(workdirs) : workdirs;
     this.references = new ContextReferences(store, this);
@@ -420,13 +485,15 @@ export class ThreadManager {
     this.quotaResume = new QuotaResume(store, this, this.autoHandover);
     this.autoRetry = new AutoRetry(store, this);
     this.autoAdvance = new AutoAdvance(store, this);
+    this.topicSupervision = new TopicSupervision(store, this);
     this.autoHandover.onSaved = settings => this.quotaResume.onSettings(settings.resume);
-    this.autoCompact = new AutoCompact(store, this);
     for (const [id, adapter] of adapters) adapter.onQuotaObserved = quota => this.observeQuota(id, quota);
     this.startQuotaWatch();
     this.quotaResume.start();
     this.autoRetry.start();
     this.autoAdvance.start();
+    this.topicSupervision.start();
+    void this.backfillNativeTitles().catch(() => undefined);
     this.personal = new PersonalService(store, this, adapters);
     this.lark = new LarkChannel(store, this.personal);
     this.briefs = new PersonalBriefSchedule(store, () => this.personal.review.status().quietHours, () => todoStages(this, this.listTodos()));
@@ -443,6 +510,14 @@ export class ThreadManager {
 
   /** Moves threads on by themselves after an `等外部` or `进行中` report. Owned here so the HTTP layer can reach it. */
   readonly autoAdvance: AutoAdvance;
+
+  /** Same-topic main-chat supervision: inspect, answer, nudge, and watch fork branches. */
+  readonly topicSupervision: TopicSupervision;
+
+  /** Records a structured supervision action in the supervising thread's timeline. */
+  recordSupervisionAction(threadId: string, turnId: string | null, data: Record<string, unknown>): void {
+    this.emitThreadEvent(threadId, turnId, 'supervision.action', data);
+  }
 
   /** The watch's view for the proactive scan: whether the hub's own retry already owns a thread. */
   autoRetryView(id: string): RetryView | null { return this.autoRetry.view(id); }
@@ -518,6 +593,7 @@ export class ThreadManager {
         ...(m?.hidden !== undefined ? { hidden: m.hidden } : {}),
         available: await a.available(),
         ...(a.startLogin ? { login: 'wizard' as const } : a.loginCommand ? { login: 'terminal' as const } : {}),
+        ...(m?.activeLogin ? { activeLogin: m.activeLogin } : {}),
         capabilities: { ...a.capabilities, prewarm: a.prewarm === true },
         ...(a.capabilities.streamBridge ? { streamBridgeEnabled: a.streamBridgeEnabled ?? false } : {}),
       });
@@ -729,21 +805,57 @@ export class ThreadManager {
    * conversation; the hub copies the event log and the images. With `turnId` the copy ends where
    * that turn ended, on both sides; without it, or when that turn is the last, it is the whole thread.
    */
-  async forkThread(id: string, opts: { turnId?: string; worktree?: boolean; agent?: string } = {}): Promise<ThreadView> {
+  async forkThread(
+    id: string,
+    opts: {
+      turnId?: string;
+      worktree?: boolean;
+      agent?: string;
+      model?: string | null;
+      effort?: string | null;
+      speed?: string | null;
+      grouped?: boolean;
+      lightweight?: boolean;
+      continueFromSource?: boolean;
+      forkKind?: ForkKind | null;
+      forkTag?: string | null;
+      firstMessage?: string;
+      images?: unknown[];
+      references?: string[];
+      /** Claim the source thread's collaboration seat (lead or member) atomically on the opening turn. */
+      claimCollaboration?: boolean;
+      /** Explicit failed turn id to carry over (defaults to the source's last turn when it ended in turn.error). */
+      failedTurnId?: string;
+      /** Wait until the opening turn is started before returning (used by auto-fork so queued turns transfer cleanly). */
+      awaitStart?: boolean;
+      /** Thread ID on which to record the inline `supervision.action` branch card (defaults to the source thread). */
+      recordBranchOn?: string;
+      /** Turn ID to attach the inline `supervision.action` branch card to when spawned mid-turn. */
+      recordBranchTurnId?: string | null;
+    } = {},
+  ): Promise<ThreadView> {
     const thread = this.getThread(id);
     const adapter = this.adapters.get(thread.agent);
-    // A fork to another agent carries the whole conversation over, the way a resume handover does,
-    // instead of copying it in the source agent's own format.
-    const across = Boolean(opts.agent && opts.agent !== thread.agent);
+    const lightweight = opts.lightweight === true;
+    const targetAgent = opts.agent && opts.agent.trim() ? opts.agent.trim() : thread.agent;
+    const targetAdapter = this.adapters.get(targetAgent);
+    // A full-history fork to another agent carries the whole conversation over, the way a resume
+    // handover does, instead of copying it in the source agent's own format. A lightweight fork
+    // starts a fresh session, so it may switch to any available agent or model directly.
+    const across = targetAgent !== thread.agent;
     if (!adapter) throw new HttpError(400, `no such agent: ${thread.agent}`);
-    if (!across && (!adapter.capabilities.fork || !adapter.forkSession)) throw new HttpError(400, `${thread.agent} cannot fork a conversation`);
-    if (!thread.agentSessionId) throw new HttpError(400, 'there is nothing to fork yet; send a message first');
+    if (lightweight && opts.turnId) throw new HttpError(400, 'a lightweight fork starts a fresh session and does not accept turnId');
+    if (!lightweight) {
+      if (!across && (!adapter.capabilities.fork || !adapter.forkSession)) throw new HttpError(400, `${thread.agent} cannot fork a conversation`);
+      if (!thread.agentSessionId) throw new HttpError(400, 'there is nothing to fork yet; send a message first');
+    }
     const running = this.running.has(id);
-    if (running && !opts.turnId) throw new HttpError(409, 'wait for the running turn to finish before forking');
-    if (across) {
-      if (!(await this.canForkAcross(id, opts.agent!))) throw new HttpError(400, `${thread.agent}'s conversation cannot be copied to ${opts.agent}`);
+    if (!lightweight && running && !opts.turnId) throw new HttpError(409, 'wait for the running turn to finish before forking');
+    if (!lightweight && across) {
+      if (!(await this.canForkAcross(id, targetAgent))) throw new HttpError(400, `${thread.agent}'s conversation cannot be copied to ${targetAgent}`);
       if (opts.turnId) throw new HttpError(400, 'a fork to another agent copies the whole conversation; ask for no particular turn');
     }
+    if (!targetAdapter) throw new HttpError(400, `no such agent: ${targetAgent}`);
 
     // Where the hub's copy stops, and which of its turns that is. Null: the whole thread.
     let cut: { upToSeq: number; hubIndex: number; hubKeys: string[] } | null = null;
@@ -758,9 +870,38 @@ export class ThreadManager {
       if (hubIndex < starts.length - 1) {
         // Match only through the requested boundary. Later turns may be running or divergent, and
         // they are not part of the copy being made.
-        cut = { upToSeq: starts[hubIndex + 1].seq - 1, hubIndex, hubKeys: starts.slice(0, hubIndex + 1).map((ev) => turnKey(String(ev.data.text ?? ''))) };
+        const sessionTurns = this.sessionHubTurns(thread, starts[hubIndex].seq);
+        cut = sessionTurns.complete
+          ? { upToSeq: starts[hubIndex + 1].seq - 1, hubIndex: sessionTurns.prefixCount + hubIndex, hubKeys: sessionTurns.keys }
+          : { upToSeq: starts[hubIndex + 1].seq - 1, hubIndex, hubKeys: starts.slice(0, hubIndex + 1).map((ev) => turnKey(String(ev.data.text ?? ''))) };
       }
     }
+
+    const grouped = opts.grouped === true;
+    const rawTag = typeof opts.forkTag === 'string' ? opts.forkTag.trim() : '';
+    if (rawTag.length > 40) throw new HttpError(400, 'forkTag must be at most 40 characters');
+    // Validate and resolve the target model BEFORE creating any git worktree or native agent
+    // session so a rejected model never leaves an unowned worktree/branch behind.
+    let copyModel: string | null;
+    if (opts.model !== undefined) {
+      copyModel = opts.model ? await this.validateModel(targetAgent, opts.model) : null;
+    } else if (across) {
+      copyModel = lightweight ? null : (await this.handoverModel(targetAgent, thread.model)) ?? null;
+    } else {
+      copyModel = thread.model;
+    }
+    const sameModel = !across && copyModel === thread.model;
+    const copyEffort: string | null = opts.effort !== undefined
+      ? (opts.effort ? await this.validateEffort(targetAgent, copyModel, opts.effort) : null)
+      : (sameModel ? (thread.effort ?? null) : null);
+    const copySpeed: string | null = opts.speed !== undefined
+      ? (opts.speed ? await this.validateSpeed(targetAgent, copyModel, opts.speed) : null)
+      : (sameModel ? (thread.speed ?? null) : null);
+    const explicitImages = Array.isArray(opts.images) ? opts.images : [];
+    const explicitReferences = Array.isArray(opts.references)
+      ? opts.references.filter((r): r is string => typeof r === 'string' && r.length > 0)
+      : [];
+    if (explicitImages.length) await this.checkImages(targetAgent, copyModel, explicitImages);
 
     const copyId = randomUUID();
     // Where the copy runs. In place, it shares whatever worktree its source stands in.
@@ -771,12 +912,12 @@ export class ThreadManager {
       if (added) await removeWorktree(added.main, added.tree).catch(() => undefined);
     };
 
-    let forkedSessionId: string;
+    let forkedSessionId: string | null = null;
     try {
-      const forkRef = cut ? await this.agentForkRef(thread, adapter, cut.hubIndex, cut.hubKeys) : undefined;
+      const forkRef = !lightweight && cut ? await this.agentForkRef(thread, adapter, cut.hubIndex, cut.hubKeys) : undefined;
       if (opts.worktree) {
-        if (across && !this.adapters.get(opts.agent!)?.capabilities.forkInto) throw new HttpError(400, WORKTREE_REFUSALS.agent);
-        const plan = await this.worktreePlan(thread);
+        if (!lightweight && across && !targetAdapter.capabilities.forkInto) throw new HttpError(400, WORKTREE_REFUSALS.agent);
+        const plan = await this.worktreePlan(thread, lightweight);
         if (!plan.checkout) throw new HttpError(400, WORKTREE_REFUSALS[plan.reason]);
         const tree = await addWorktree(plan.checkout, copyId.slice(0, 8)).catch((err) => {
           throw new HttpError(500, `could not add a git worktree: ${err instanceof Error ? err.message : err}`);
@@ -787,12 +928,14 @@ export class ThreadManager {
         if (!isWithinWorkdirs(cwd, this.workdirs)) throw new HttpError(400, WORKTREE_REFUSALS.outside_workdirs);
         worktree = { root: tree.root, branch: tree.branch, of: thread.worktree?.of ?? thread.cwd };
       }
-      if (across) {
-        forkedSessionId = await this.importHandoverSession(id, opts.agent!) ?? '';
-        if (!forkedSessionId) throw new HttpError(502, `could not copy the conversation of ${thread.agent} to ${opts.agent}`);
-      } else {
-        // Not across: the guard above made sure the source agent can copy its own conversation.
-        forkedSessionId = await adapter.forkSession!(thread.agentSessionId, thread.cwd, forkRef, added ? cwd : undefined);
+      if (!lightweight) {
+        if (across) {
+          forkedSessionId = await this.importHandoverSession(id, targetAgent) ?? '';
+          if (!forkedSessionId) throw new HttpError(502, `could not copy the conversation of ${thread.agent} to ${targetAgent}`);
+        } else {
+          // Not across: the guard above made sure the source agent can copy its own conversation.
+          forkedSessionId = await adapter.forkSession!(thread.agentSessionId!, thread.cwd, forkRef, added ? cwd : undefined);
+        }
       }
     } catch (err) {
       await undoWorktree();
@@ -800,48 +943,327 @@ export class ThreadManager {
       throw new HttpError(502, `could not fork the ${thread.agent} session: ${err instanceof Error ? err.message : err}`);
     }
 
-    this.attachments.copyThread(thread.id, copyId);
-    // Another agent has names of its own for models and effort levels; a relay between accounts of
-    // the same kind keeps them, across kinds the target starts on its own default.
-    const acrossModel = across ? (await this.handoverModel(opts.agent!, thread.model)) ?? null : thread.model;
-    // A fork taken from the middle of a relay chain keeps the way back: through this link the chain
-    // outline rides along and `calli history` reaches every earlier segment. Detaching stands it alone.
-    const sourceSeq = this.store.listEvents(thread.id, 0, -1).at(-1)?.seq ?? 0;
-    const chainLink = thread.handover && !thread.handover.detached
-      ? { sourceId: thread.id, title: thread.title, agent: thread.agent, mode: 'branch' as const, method: 'resume' as const, sourceSeq }
-      : undefined;
+    if (!lightweight) this.attachments.copyThread(thread.id, copyId);
+    const targetModes = targetAdapter.capabilities.permissionModes;
+    const copyPermission = targetModes.includes(thread.permissionMode as PermissionMode)
+      ? thread.permissionMode
+      : (targetModes.includes('ask') ? 'ask' : targetModes[0] ?? thread.permissionMode);
+    const copyWorkMode = targetAdapter.capabilities.workModes?.includes(thread.workMode ?? 'execute')
+      ? thread.workMode
+      : 'execute';
+    const forkTag = grouped && rawTag ? rawTag : null;
+    const forkGroup = grouped ? this.forkGroupRoot(thread) : null;
+    const forkKind: ForkKind | null = grouped
+      ? (opts.forkKind ?? (lightweight ? 'handoff' : 'fork'))
+      : (opts.forkKind ?? null);
+    const explicitMessage = typeof opts.firstMessage === 'string' ? opts.firstMessage.trim() : '';
+    const hasExplicitInput = Boolean(explicitMessage || explicitImages.length);
+    const continueFromSource = opts.continueFromSource === true;
+    const claimCollaboration = opts.claimCollaboration === true && Boolean(this.coordination?.metadata(id));
+    // When continuing a thread whose last turn ended with an error (e.g. plan_exhausted), carry
+    // over the interrupted user ask and its attachments so the user does not have to retype it.
+    let failedStart: StoredEvent | undefined;
+    if (lightweight && continueFromSource && !hasExplicitInput) {
+      const targetTurnId = opts.failedTurnId ?? this.store.listTurns(thread.id).at(-1)?.turnId ?? null;
+      if (targetTurnId) {
+        const targetEvents = this.store.listTurnEvents(thread.id, targetTurnId);
+        if (opts.failedTurnId || targetEvents.some((e) => e.type === 'turn.error')) {
+          failedStart = targetEvents.find((e) => e.type === 'turn.started');
+        }
+      }
+    }
+    const failedAsk = failedStart ? askedText(String(failedStart.data.displayText ?? failedStart.data.text ?? '')).trim() : '';
+    const firstMessage = explicitMessage || (continueFromSource && !explicitImages.length ? (failedAsk || '接着上面的事情继续做') : '');
+    const copyTitle = claimCollaboration
+      ? thread.title
+      : grouped
+        ? (explicitMessage ? explicitMessage.slice(0, 40) : forkTag || (continueFromSource || forkKind === 'handoff' ? `${thread.title}（继续）` : `${thread.title}（分叉）`))
+        : `${thread.title}（分叉）`;
     try {
       this.store.transaction(() => {
         this.store.createThread({
           id: copyId,
-          agent: across ? opts.agent! : thread.agent,
+          agent: targetAgent,
           cwd,
-          title: `${thread.title}（分叉）`,
-          permissionMode: thread.permissionMode,
-          workMode: thread.workMode,
-          speed: thread.speed,
-          model: acrossModel,
-          effort: across ? null : thread.effort,
+          title: copyTitle,
+          permissionMode: copyPermission,
+          workMode: copyWorkMode,
+          speed: copySpeed,
+          model: copyModel,
+          effort: copyEffort,
           forkedFrom: thread.id,
-          ...(chainLink ? { handover: chainLink } : {}),
+          forkGroup,
+          forkKind,
+          forkTag,
           worktree,
         });
-        this.store.updateThread(copyId, { agentSessionId: forkedSessionId, sectionId: thread.sectionId }, { touch: true });
-        this.store.copyEvents(thread.id, copyId, cut?.upToSeq);
+        this.store.updateThread(copyId, { ...(forkedSessionId ? { agentSessionId: forkedSessionId } : {}), sectionId: thread.sectionId }, { touch: true });
+        if (!lightweight) this.store.copyEvents(thread.id, copyId, cut?.upToSeq);
       });
     } catch (err) {
-      this.attachments.removeThread(copyId);
+      if (!lightweight) this.attachments.removeThread(copyId);
       await undoWorktree();
       throw err;
     }
     // The last event of the copy: what comes before it was copied, what comes after is its own.
-    this.emitThreadEvent(copyId, null, 'thread.updated', { forkedFrom: thread.id, ...(added ? { worktree: { branch: added.tree.branch } } : {}) });
+    this.emitThreadEvent(copyId, null, 'thread.updated', { forkedFrom: thread.id, ...(forkGroup ? { forkGroup } : {}), ...(forkKind ? { forkKind } : {}), ...(forkTag ? { forkTag } : {}), ...(added ? { worktree: { branch: added.tree.branch } } : {}) });
+    if (continueFromSource || claimCollaboration) {
+      this.quotaResume.drop(id);
+      this.personal.inherit(id, copyId);
+      this.references.inherit(id, copyId);
+    }
+    if (firstMessage || explicitImages.length) {
+      let carriedImages: unknown[] = explicitImages;
+      let carriedVideos: string[] = [];
+      if (failedStart && !explicitImages.length) {
+        this.attachments.copyThread(thread.id, copyId);
+        carriedImages = ((failedStart.data.images ?? []) as Array<{ id: string }>).flatMap((img) => {
+          const file = this.attachments.find(thread.id, img.id);
+          return file ? [{ mimeType: file.mimeType, data: readFileSync(file.path).toString('base64') }] : [];
+        });
+        carriedVideos = ((failedStart.data.videos ?? []) as Array<{ id: string }>).map((v) => v.id);
+      }
+      const turnId = claimCollaboration ? randomUUID() : undefined;
+      const hidden = Boolean(failedStart?.data.hiddenPrompt);
+      const carriedPrompt = hidden
+        ? String(failedStart!.data.text ?? firstMessage)
+        : (claimCollaboration && failedStart?.data.coordination ? askedText(String(failedStart.data.text ?? firstMessage)).trim() || firstMessage : firstMessage);
+      const started = this.startTurn(
+        copyId,
+        {
+          text: carriedPrompt,
+          ...(hidden ? { displayText: firstMessage } : {}),
+          ...(failedStart?.data.channel ? { channel: failedStart.data.channel as TurnChannel } : {}),
+          ...(carriedImages.length ? { images: carriedImages } : {}),
+          ...(carriedVideos.length ? { videos: carriedVideos } : {}),
+          ...(explicitReferences.length ? { references: explicitReferences } : {}),
+          ...(claimCollaboration ? { handoverFrom: id } : { fromUser: true }),
+        },
+        claimCollaboration && turnId
+          ? {
+              turnId,
+              source: { handover: id },
+              displayText: firstMessage,
+              claim: () => this.coordination?.replaceHandoverMember(id, copyId, turnId),
+            }
+          : undefined,
+      );
+      if (opts.awaitStart) await started;
+      else void started.catch(() => undefined);
+    }
+    if (grouped && !claimCollaboration) {
+      const recordTarget = opts.recordBranchOn ?? thread.id;
+      const recordTurn = opts.recordBranchTurnId ?? null;
+      this.recordSupervisionAction(recordTarget, recordTurn, {
+        action: 'branch',
+        targetId: copyId,
+        targetTitle: copyTitle,
+        tag: forkTag,
+        forkKind,
+        wake: continueFromSource || forkKind === 'handoff' ? 'continued' : 'created',
+        at: new Date().toISOString(),
+      });
+    }
     return this.threadView(copyId);
   }
 
+  /**
+   * Canonical root thread ID of a grouped fork family. If a thread is already a grouped fork,
+   * reuse its root so forks never nest.
+   */
+  private forkGroupRoot(thread: ThreadRecord): string {
+    return thread.forkGroup || thread.id;
+  }
+
+  /**
+   * Collects every related conversation in the same grouped fork family, direct fork/handover
+   * lineage, or attached collaboration (excluding `threadId` itself).
+   */
+  private collectForkFamily(threadId: string) {
+    const self = this.store.getThread(threadId);
+    if (!self) return null;
+    const selfTeam = this.coordination?.familyMembers(threadId) ?? null;
+    const teamRootRecord = selfTeam ? this.store.getThread(selfTeam.rootId) : null;
+    const rootId = self.forkGroup ?? (selfTeam ? (teamRootRecord?.forkGroup || selfTeam.rootId) : self.id);
+    const rootTeam = rootId !== threadId ? (this.coordination?.familyMembers(rootId) ?? null) : null;
+
+    const teamById = new Map<string, NonNullable<typeof selfTeam>['members'][number]>();
+    for (const m of [...(selfTeam?.members ?? []), ...(rootTeam?.members ?? [])]) {
+      if (!teamById.has(m.id)) teamById.set(m.id, m);
+    }
+
+    const activeThreads = this.store.listThreads();
+    const archivedThreads = this.store.listThreads({ archived: true });
+    const all = [...activeThreads, ...archivedThreads];
+    const byId = new Map(all.map((t) => [t.id, t]));
+    const activeRank = new Map(activeThreads.map((t, index) => [t.id, index]));
+
+    const ids = new Set<string>();
+    const hasGroupedForks = Boolean(self.forkGroup) || all.some((t) => t.forkGroup === rootId);
+    if (hasGroupedForks) {
+      ids.add(rootId);
+      for (const t of all) {
+        if (t.forkGroup === rootId) ids.add(t.id);
+      }
+    }
+    // Include direct fork/handover lineage (ancestors + direct children) for non-grouped forks.
+    let cursor = self.forkedFrom ?? self.handover?.sourceId ?? null;
+    while (cursor && !ids.has(cursor)) {
+      ids.add(cursor);
+      const parent = byId.get(cursor) ?? this.store.getThread(cursor);
+      cursor = parent?.forkedFrom ?? parent?.handover?.sourceId ?? null;
+    }
+    for (const t of all) if (t.forkedFrom === threadId) ids.add(t.id);
+    if (selfTeam) {
+      ids.add(selfTeam.rootId);
+      for (const m of selfTeam.members) ids.add(m.id);
+    }
+    if (rootTeam) {
+      ids.add(rootTeam.rootId);
+      for (const m of rootTeam.members) ids.add(m.id);
+    }
+    ids.delete(threadId);
+
+    const entries = [...ids]
+      .map((id) => {
+        const record = byId.get(id) ?? null;
+        const member = teamById.get(id) ?? null;
+        if (!record && !member) return null;
+        const kind: RelatedThreadKind = member
+          ? 'team'
+          : id === rootId && !record!.forkGroup
+            ? 'root'
+            : (record!.forkKind ?? (record!.agentSessionId && record!.forkedFrom ? 'fork' : 'handoff'));
+        const remote = Boolean(member?.host && !record);
+        const archived = Boolean(record?.archivedAt);
+        const inActiveForkGroup = Boolean(
+          record && !record.archivedAt && !member && hasGroupedForks && (record.id === rootId || record.forkGroup === rootId),
+        );
+        return {
+          id,
+          kind,
+          record,
+          member,
+          remote,
+          archived,
+          inActiveForkGroup,
+          rank: activeRank.get(id) ?? Number.MAX_SAFE_INTEGER,
+        };
+      })
+      .filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+
+    return { rootId, hasGroupedForks, entries };
+  }
+
+  /**
+   * Every thread ID in the same grouped fork family (and any collaboration on it),
+   * so related conversations can read each other on demand via `calli history`.
+   */
+  forkFamilyIds(threadId: string): Set<string> {
+    const family = this.collectForkFamily(threadId);
+    if (!family) return new Set<string>();
+    return new Set(family.entries.filter((e) => !e.remote).map((e) => e.id));
+  }
+
+  /** Complete sibling/family directory, including teammates and archived threads. */
+  forkFamilyList(threadId: string): RelatedThreadListing {
+    const family = this.collectForkFamily(threadId);
+    if (!family) return { threadId, rootId: threadId, total: 0, active: 0, archived: 0, threads: [] };
+    const localIds = family.entries.filter((e) => !e.remote).map((e) => e.id);
+    const counts = this.store.turnCounts(localIds);
+
+    const sorted = [...family.entries].sort((a, b) => {
+      if (a.archived !== b.archived) return a.archived ? 1 : -1;
+      if (!a.archived && (a.kind === 'root') !== (b.kind === 'root')) return a.kind === 'root' ? -1 : 1;
+      if (a.rank !== b.rank) return a.rank - b.rank;
+      const timeA = a.record?.updatedAt ?? a.member?.updatedAt ?? '';
+      const timeB = b.record?.updatedAt ?? b.member?.updatedAt ?? '';
+      return timeB.localeCompare(timeA);
+    });
+
+    const threads: RelatedThreadItem[] = sorted.map((e) => {
+      const status: 'running' | 'idle' = e.record
+        ? (e.record.status === 'running' ? 'running' : 'idle')
+        : (e.member?.status === 'running' ? 'running' : 'idle');
+      return {
+        id: e.id,
+        kind: e.kind,
+        title: e.record?.title ?? e.member?.title ?? e.member?.name ?? e.id,
+        tag: e.record?.forkTag ?? null,
+        agent: e.record?.agent ?? e.member?.agent ?? null,
+        status,
+        done: Boolean(e.record?.doneAt),
+        archived: e.archived,
+        turns: e.remote ? 0 : (counts.get(e.id) ?? 0),
+        updatedAt: e.record?.updatedAt ?? e.member?.updatedAt ?? null,
+        ...(e.member ? { memberName: e.member.name, ...(e.member.retired ? { retired: true } : {}) } : {}),
+        ...(e.remote ? { remote: true } : {}),
+        command: e.remote ? null : `calli history ${shellArgument(e.id)} --turns 6`,
+      };
+    });
+
+    const archived = threads.filter((f) => f.archived).length;
+    return {
+      threadId,
+      rootId: family.rootId,
+      total: threads.length,
+      active: threads.length - archived,
+      archived,
+      threads,
+    };
+  }
+
+  /** Compact, on-demand directory of sibling conversations in the same grouped fork family. */
+  private forkDirectoryBlock(thread: ThreadRecord, rawText = ''): string | null {
+    const family = this.collectForkFamily(thread.id);
+    const hasFamily = Boolean(family && family.hasGroupedForks && family.entries.length);
+    if (!hasFamily) {
+      // Zero extra tokens on ordinary threads without branches unless the user explicitly invokes supervision/delegation.
+      if (!/(?:督办|督促|接力分支|子分支|派(?:个)?子|开(?:个)?分支|接手(?:推进|分支)?|盯着做完|定时巡检|\bsupervis)/i.test(rawText)) {
+        return null;
+      }
+      return `<calli-forks>\n当前话题还没有接力分支。你可按需用 \`calli related spawn [--tag 标签] [--agent AGENT] [--model MODEL] [--worktree] --text-file -\` 拆出子分支执行或由子分支代为督办；建出分支后可用 \`calli related\` / \`answer\` / \`say\` / \`takeover\` / \`watch on\` 跟进（红线停下问人）。完成后一句汇总，不复述子会话全文。\n</calli-forks>`;
+    }
+
+    const shown = family!.entries
+      .filter((e) => e.inActiveForkGroup && e.record)
+      .sort((a, b) => a.rank - b.rank)
+      .slice(0, FORK_DIRECTORY_LIMIT);
+    const shownIds = new Set(shown.map((e) => e.id));
+    const omitted = family!.entries.filter((e) => !shownIds.has(e.id));
+    const teamOmitted = omitted.filter((e) => e.kind === 'team').length;
+    const archivedOmitted = omitted.filter((e) => e.archived).length;
+    const notes: string[] = [];
+    if (teamOmitted) notes.push(`${teamOmitted} 个协作`);
+    if (archivedOmitted) notes.push(`${archivedOmitted} 个已归档`);
+
+    if (!shown.length) {
+      const detail = notes.length ? `（含 ${notes.join('、')}）` : '';
+      return `<calli-forks>\n同话题共有 ${family!.entries.length} 个关联会话${detail}，查状态与待答项用 \`calli related\`，读历史用 \`calli history <id> --turns 6\`。\n</calli-forks>`;
+    }
+
+    const lines = shown.map(({ record: t }) => {
+      const label = !t!.forkGroup ? `主会话「${t!.title}」` : t!.forkTag ? `[${t!.forkTag}] ${t!.title}` : t!.title;
+      const waiting = this.pendingApprovals(t!.id).length > 0
+        ? '等待审批'
+        : this.inputs.waitingReason(t!.id) === 'plan'
+          ? '计划待确认'
+          : this.inputs.waitingReason(t!.id) === 'question'
+            ? '等待回答'
+            : null;
+      const state = waiting ?? (t!.doneAt ? '已完成' : t!.status === 'running' ? '运行中' : t!.status === 'error' ? '出错' : '空闲');
+      return `- ${label}（id: ${t!.id}，状态: ${state}）`;
+    });
+    if (omitted.length) {
+      const extra = notes.length ? `，含 ${notes.join('、')}` : '';
+      lines.push(`共 ${family!.entries.length} 个关联会话，此处仅列最近 ${shown.length} 个（另有 ${omitted.length} 个未列出${extra}），查看全部请用 \`calli related\`。`);
+    }
+    return `<calli-forks>\n同话题接力分支（按需使用，平时勿主动读全文；查状态与待答项用 \`calli related\`，读历史用 \`calli history <id> --turns 6\`）：\n${lines.join('\n')}\n用户要求督促/推进/代选/派子分支或接手时：用 \`calli related\` 查进度与待答选项；用 \`calli related answer <id> --request-id <req> --recommended|--option-id <opt> --reason <理由>\` 代选推荐项或安全单次审批（红线停下问人）；用 \`calli related say <id> --text-file - [--interrupt]\` 推进；用 \`calli related spawn [--tag 标签] [--agent A] [--model M] [--worktree] --text-file -\` 开子分支执行或代为督办；用 \`calli related takeover <id> [--agent A] [--model M] [--interrupt] --text-file -\` 接手卡住/失败分支；需持续盯或定时看时用 \`calli related watch on [--interval 分] [--goal ...]\`。完成后一句汇总，不复述子会话全文。\n</calli-forks>`;
+  }
+
   /** What forking this thread can offer. Asked when the user reaches for the fork button, not before. */
-  async forkOptions(id: string): Promise<ForkOptions> {
-    const plan = await this.worktreePlan(this.getThread(id));
+  async forkOptions(id: string, opts: { lightweight?: boolean } = {}): Promise<ForkOptions> {
+    const plan = await this.worktreePlan(this.getThread(id), opts.lightweight === true);
     if (!plan.checkout) return { worktree: { available: false, reason: plan.reason } };
     return {
       worktree: {
@@ -855,8 +1277,9 @@ export class ThreadManager {
   /** Whether a copy of this thread could get a worktree of its own, and where its directory stands in git. */
   private async worktreePlan(
     thread: ThreadRecord,
+    lightweight = false,
   ): Promise<{ checkout: Checkout; reason?: undefined } | { checkout: null; reason: NonNullable<ForkOptions['worktree']['reason']> }> {
-    if (!this.adapters.get(thread.agent)?.capabilities.forkInto) return { checkout: null, reason: 'agent' };
+    if (!lightweight && !this.adapters.get(thread.agent)?.capabilities.forkInto) return { checkout: null, reason: 'agent' };
     return this.checkoutFor(thread.cwd);
   }
 
@@ -885,7 +1308,7 @@ export class ThreadManager {
       // A second app-server can briefly see the active writer's history one turn behind. Only
       // retry that prefix case; a real text disagreement still fails immediately.
       if (delayMs) await new Promise((resolve) => setTimeout(resolve, delayMs));
-      const agentTurns = await adapter.loadHistory(thread.agentSessionId, thread.cwd);
+      const agentTurns = (await adapter.forkPoints?.(thread.agentSessionId, thread.cwd)) ?? await adapter.loadHistory(thread.agentSessionId, thread.cwd);
       const matched = matchTurns(agentTurns.map((t) => turnKey(t.text)), hubKeys, ThreadManager.SYNC_SKIP_TOLERANCE);
       const agentIndex = matched?.hubToAgent[hubIndex] ?? -1;
       if (agentIndex < 0) {
@@ -1111,31 +1534,45 @@ export class ThreadManager {
     return entry.value;
   }
 
-  private async adapterModels(adapter: AgentAdapter, refresh = false): Promise<ModelOption[]> {
-    const findAgent = () => [...this.adapters].find(([, current]) => current === adapter)?.[0];
-    adapter.onModelsChanged = models => {
-      // Instance ids can differ from adapter ids; removed/replaced instances must not publish.
-      const agent = findAgent();
-      if (!agent) return;
-      const event: StoredEvent = { threadId: '', seq: 0, turnId: null, type: 'agent.modelsChanged',
-        ts: new Date().toISOString(), data: { agent, models } };
-      for (const listener of this.listeners) listener(event);
-    };
-    const models = await adapter.models(refresh);
-    // Migrate stored threads that still hold legacy suffixed model ids (e.g. `gemini-4-carbon-high`).
-    const agent = adapter.normalizeModel ? findAgent() : undefined;
-    if (agent && adapter.normalizeModel) {
-      for (const t of [...this.store.listThreads(), ...this.store.listThreads({ archived: true })]) {
-        if (t.agent !== agent) continue;
-        const next = adapter.normalizeModel(t.model, t.effort);
-        if (next.model !== t.model || next.effort !== t.effort) {
-          this.store.updateThread(t.id, { model: next.model, effort: next.effort });
-          const ev: StoredEvent = { threadId: t.id, seq: 0, turnId: null, type: 'thread.updated', ts: new Date().toISOString(), data: {} };
-          for (const listener of this.listeners) listener(ev);
-        }
+  private splitCombinedModel(models: ModelOption[], model: string | null | undefined): { option: ModelOption; effort: EffortLevel } | null {
+    if (!model || models.some((m) => m.id === model)) return null;
+    for (const option of models) {
+      for (const effort of option.efforts ?? []) {
+        if (model === `${option.id}-${effort}`) return { option, effort };
       }
     }
-    return models;
+    return null;
+  }
+
+  private migrateCombinedModels(agent: string, models: ModelOption[]): void {
+    if (!models.length) return;
+    for (const thread of [...this.store.listThreads(), ...this.store.listThreads({ archived: true })]) {
+      if (thread.agent !== agent || !thread.model) continue;
+      const split = this.splitCombinedModel(models, thread.model);
+      if (!split) continue;
+      this.store.updateThread(thread.id, { model: split.option.id, effort: (thread.effort as EffortLevel | null) ?? split.effort });
+      this.emitThreadEvent(thread.id, null, 'thread.updated', {});
+    }
+    const saved = readModelPreferences(this.store.hubSetting<unknown>(DRAFT_MODEL_PREFERENCES_KEY, {}))[agent];
+    const split = this.splitCombinedModel(models, saved?.model);
+    if (split) this.rememberModelPreference(agent, { model: split.option.id, effort: (saved?.effort as EffortLevel | null) ?? split.effort });
+  }
+
+  private adapterModels(adapter: AgentAdapter, refresh = false): Promise<ModelOption[]> {
+    const agent = [...this.adapters].find(([, current]) => current === adapter)?.[0];
+    adapter.onModelsChanged = models => {
+      // Instance ids can differ from adapter ids; removed/replaced instances must not publish.
+      const id = [...this.adapters].find(([, current]) => current === adapter)?.[0];
+      if (!id) return;
+      this.migrateCombinedModels(id, models);
+      const event: StoredEvent = { threadId: '', seq: 0, turnId: null, type: 'agent.modelsChanged',
+        ts: new Date().toISOString(), data: { agent: id, models } };
+      for (const listener of this.listeners) listener(event);
+    };
+    return adapter.models(refresh).then(models => {
+      if (agent) this.migrateCombinedModels(agent, models);
+      return models;
+    });
   }
 
   async listModels(agent: string, refresh = false): Promise<ModelOption[]> {
@@ -1162,11 +1599,27 @@ export class ThreadManager {
     const adapter = this.adapters.get(agent);
     if (!adapter) throw new HttpError(400, `unknown agent: ${agent}`);
     const modes = adapter.capabilities.permissionModes;
-    const thread = await this.createThread({
-      agent, cwd: '', scratch: true, title: opts.title ?? 'Calli', model: opts.model ?? null,
-      permissionMode: modes.includes('ask') ? 'ask' : modes[0],
-    });
-    await this.updateThread(thread.id, { archived: true });
+    const permissionMode = modes.includes('ask') ? 'ask' : modes[0];
+    const requestedModel = opts.model ? await this.validateModel(agent, opts.model) : null;
+    const poolKey = `${agent}\0${requestedModel ?? ''}\0${permissionMode ?? ''}`;
+    const pool = this.store.hubSetting<Record<string, string>>('askOnceThreads', {});
+    const pooledId = pool[poolKey];
+    const pooled = pooledId ? this.store.getThread(pooledId) : null;
+    let thread: ThreadView;
+    if (pooled && pooled.archivedAt && pooled.agent === agent && pooled.model === requestedModel
+      && !this.running.has(pooled.id) && !this.backgroundThreads.has(pooled.id) && pooled.status !== 'running'
+      && (!this.dirs.scratchRoot || pooled.cwd.startsWith(this.dirs.scratchRoot + sep))) {
+      mkdirSync(pooled.cwd, { recursive: true });
+      this.store.updateThread(pooled.id, { agentSessionId: null, title: opts.title ?? 'Calli' });
+      thread = this.view(this.getThread(pooled.id));
+    } else {
+      thread = await this.createThread({
+        agent, cwd: '', scratch: true, title: opts.title ?? 'Calli', model: requestedModel,
+        permissionMode,
+      });
+      await this.updateThread(thread.id, { archived: true });
+      if (!pooled) this.store.saveHubSetting('askOnceThreads', { ...pool, [poolKey]: thread.id });
+    }
     this.backgroundThreads.add(thread.id);
     if (opts.recordPrompt === false) this.unrecordedQuestions.add(thread.id);
     const cancel = () => { void this.cancelTurn(thread.id).catch(() => undefined); };
@@ -1206,7 +1659,7 @@ export class ThreadManager {
       opts.signal?.throwIfAborted();
       if (timedOut) throw new HttpError(504, 'the agent took too long to answer');
       if (outcome.outcome !== 'ok') throw new HttpError(502, outcome.message ?? `the agent's turn ended: ${outcome.outcome}`);
-      return turnAnswer(this.store.listEvents(thread.id, 0, -1), turnId).trim();
+      return turnAnswer(this.store.listTurnEvents(thread.id, turnId), turnId).trim();
     } finally {
       (stop as (() => void) | null)?.();
       opts.signal?.removeEventListener('abort', cancel);
@@ -1215,8 +1668,41 @@ export class ThreadManager {
       // The answer is read from the store: the agent process and its scratch folder can go now, so
       // one question does not leave a resident process behind.
       await this.dropSession(thread.id, 'background_question_done');
+      if (this.store.getThread(thread.id)) this.store.updateThread(thread.id, { agentSessionId: null });
       if (this.dirs.scratchRoot && thread.cwd.startsWith(this.dirs.scratchRoot + sep)) rmSync(thread.cwd, { recursive: true, force: true });
     }
+  }
+
+  /**
+   * Writes a title the person or an extension gave to the agent's own session list: through the
+   * live session where it can take one, else straight into the agent's store.
+   */
+  private syncNativeTitle(id: string, title: string): void {
+    const live = this.sessions.get(id);
+    if (live?.setTitle) { void live.setTitle(title).catch(() => undefined); return; }
+    const thread = this.store.getThread(id);
+    if (!thread?.agentSessionId || this.backgroundThreads.has(id)) return;
+    void this.adapters.get(thread.agent)?.renameSessions?.([{ agentSessionId: thread.agentSessionId, cwd: thread.cwd, title }]).catch(() => undefined);
+  }
+
+  /**
+   * Once per hub: the titles named before they were written back, into each agent's own list.
+   * Titles the hub took from the first message are left alone; the agent has its own for those.
+   */
+  private async backfillNativeTitles(): Promise<void> {
+    if (this.store.hubSetting('native_titles_v1', false)) return;
+    const byAgent = new Map<string, Array<{ agentSessionId: string; cwd: string; title: string }>>();
+    for (const thread of [...this.store.listThreads(), ...this.store.listThreads({ archived: true })]) {
+      const by = this.store.titleBy(thread.id);
+      if (!thread.agentSessionId || (by !== 'user' && by !== 'auto')) continue;
+      const list = byAgent.get(thread.agent) ?? [];
+      list.push({ agentSessionId: thread.agentSessionId, cwd: thread.cwd, title: thread.title });
+      byAgent.set(thread.agent, list);
+    }
+    for (const [agent, entries] of byAgent) {
+      await this.adapters.get(agent)?.renameSessions?.(entries).catch(() => undefined);
+    }
+    this.store.saveHubSetting('native_titles_v1', true);
   }
 
   /** A title an extension gave the thread. Marked as such, so a later automatic pass may revise it. */
@@ -1226,6 +1712,7 @@ export class ThreadManager {
     this.getThread(id);
     this.store.updateThread(id, { title: clean });
     this.store.setTitleBy(id, 'auto');
+    this.syncNativeTitle(id, clean);
     this.emitThreadEvent(id, null, 'thread.updated', {});
     return this.threadView(id);
   }
@@ -1266,19 +1753,10 @@ export class ThreadManager {
   async saveDraftModelPreferences(input: unknown): Promise<DraftModelPreferences> {
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new HttpError(400, 'invalid draft model preferences');
     for (const [agent, value] of Object.entries(input)) {
-      const adapter = this.adapters.get(agent);
-      if (!adapter || !value || typeof value !== 'object') continue;
+      if (!this.adapters.has(agent) || !value || typeof value !== 'object') continue;
       const raw = value as DraftModelPreference;
-      let rawModel = typeof raw.model === 'string' ? raw.model : null;
-      let rawEffort = typeof raw.effort === 'string' ? raw.effort : null;
-      if (rawModel && adapter.normalizeModel) {
-        await this.adapterModels(adapter).catch(() => []);
-        const normalized = adapter.normalizeModel(rawModel, rawEffort);
-        rawModel = normalized.model;
-        rawEffort = normalized.effort;
-      }
-      const model = rawModel ? await this.validateModelOrNull(agent, rawModel) : null;
-      const effort = rawEffort ? await this.validateEffortOrNull(agent, model, rawEffort) : null;
+      const model = typeof raw.model === 'string' ? await this.validateModelOrNull(agent, raw.model) : null;
+      const effort = typeof raw.effort === 'string' ? await this.validateEffortOrNull(agent, model, raw.effort) : null;
       const speed = typeof raw.speed === 'string' ? await this.validateSpeedOrNull(agent, model, raw.speed) : null;
       this.rememberModelPreference(agent, { model, effort, speed });
     }
@@ -1335,7 +1813,12 @@ export class ThreadManager {
     let archived = 0;
     for (const thread of this.store.listThreads()) {
       const updatedAt = Date.parse(thread.updatedAt);
-      if (!Number.isFinite(updatedAt) || updatedAt >= cutoff) continue;
+      // A thread the person marked done is closed by its own clock: N days after it was finished it
+      // goes, however much later touches followed. New work reopens it (doneAt cleared) before this.
+      const doneAt = thread.doneAt ? Date.parse(thread.doneAt) : NaN;
+      const aged = (Number.isFinite(updatedAt) && updatedAt < cutoff)
+        || (Number.isFinite(doneAt) && doneAt < cutoff);
+      if (!aged) continue;
       if (thread.pinned || thread.unread || thread.status === 'running') continue;
       if (this.view(thread).waiting) continue;
       try {
@@ -1347,6 +1830,19 @@ export class ThreadManager {
       }
     }
     return archived;
+  }
+
+  /**
+   * Wakes the threads whose snooze ran out: each leaves quiet mode and, having something to look
+   * at again, is marked unread — a waiting thread says so on its own the moment it wakes. The
+   * records carry the snooze that ended, so callers can say which time came due.
+   */
+  async wakeSnoozedThreads(now = new Date()): Promise<ThreadRecord[]> {
+    const due = this.store.listSnoozeDue(now.toISOString());
+    for (const thread of due) {
+      await this.updateThread(thread.id, { snoozedUntil: null, unread: true });
+    }
+    return due;
   }
 
   threadView(id: string): ThreadView {
@@ -1409,8 +1905,7 @@ export class ThreadManager {
     } : null;
     const failed = thread.status === 'error' ? this.store.lastTurnFailure(thread.id) : null;
     const failure = failed ? { code: failed.code, message: failed.message.slice(0, 500), at: failed.at } : null;
-    const normalized = adapter?.normalizeModel ? adapter.normalizeModel(thread.model, thread.effort) : { model: thread.model, effort: thread.effort };
-    return { ...thread, model: normalized.model, effort: normalized.effort, failure, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, handover: thread.handover ? { ...thread.handover, mode: this.store.handoverMode(thread)!, automatic: thread.handover.mode === 'continue', sourceMoved: this.store.handoverSourceMoved(thread)! } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, autoRetry: this.autoRetry.view(thread.id), advance: this.autoAdvance.view(thread.id), worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id) };
+    return { ...thread, failure, writing: thread.writing ? { ...thread.writing, habits: habitsPath() } : null, autoHandover: { ...this.autoHandover.view(thread.id), resume: this.quotaResume.view(thread.id) }, autoRetry: this.autoRetry.view(thread.id), advance: this.autoAdvance.view(thread.id), followUp: this.autoAdvance.state(thread.id), supervision: this.topicSupervision.view(thread.id), worktree, resumeCommand, cwdReal, waiting, waitingReason, queued, modelQueue, terminalActivity, scratch, projectGone, runningSince, coordination: this.coordination?.metadata(thread.id) };
   }
 
   /**
@@ -1557,13 +2052,32 @@ export class ThreadManager {
     return { root: real, ...(await findFiles(real, query)) };
   }
 
-  /** A text file in the thread's directory, for the file viewer. A binary one comes back without text. */
-  /** One file of the thread's directory (or an artifact dir), resolved and checked, for previews. */
-  threadFile(threadId: string, rawPath: unknown): { real: string; rel: string } {
+  /** One file of the thread's directory (or another allowed browse root), resolved and checked, for previews. */
+  threadFile(threadId: string, rawPath: unknown, rootKey?: string): { real: string; rel: string; rootKey: string | null } {
     const notFound = new HttpError(404, 'no such file in this thread');
+    const keyOf = (rootPath: string) => createHash('sha256').update(rootPath).digest('hex').slice(0, 12);
+    if (rootKey !== undefined) {
+      const thread = this.getThread(threadId);
+      if (typeof rawPath !== 'string' || !rawPath || rawPath.length > 4096 || isAbsolute(rawPath)) throw notFound;
+      const target = this.browseRoots(thread).find((r) => keyOf(r.path) === rootKey);
+      if (!target) throw notFound;
+      let real: string;
+      try {
+        real = realpathSync(resolve(target.path, rawPath));
+      } catch {
+        throw notFound;
+      }
+      const prefix = target.path.endsWith(sep) ? target.path : target.path + sep;
+      if (real !== target.path && !real.startsWith(prefix)) throw notFound;
+      if (!statSync(real).isFile()) throw notFound;
+      return { real, rel: (real === target.path ? '' : real.slice(target.path.length + 1)).split(sep).join('/'), rootKey };
+    }
+    const thread = this.getThread(threadId);
     const { real, root } = this.resolveInThread(threadId, rawPath, notFound);
     if (!statSync(real).isFile()) throw notFound;
-    return { real, rel: real === root ? '' : real.slice(root.length + 1) };
+    const threadRoot = this.browseRoots(thread).find((r) => r.kind === 'thread')?.path;
+    const key = root === threadRoot ? null : keyOf(root);
+    return { real, rel: (real === root ? '' : real.slice(root.length + 1)).split(sep).join('/'), rootKey: key };
   }
 
   readThreadText(threadId: string, rawPath: unknown): { root: string; path: string; hash: string | null; editable: boolean } & TextFile {
@@ -1805,9 +2319,17 @@ export class ThreadManager {
       archived?: boolean;
       sectionId?: string | null;
       unread?: boolean;
+      /** A future time the thread goes quiet until; null wakes it at once. */
+      snoozedUntil?: string | null;
       done?: boolean;
       /** The person places the thread on the board; it stands until a later turn reports again. */
       stage?: ProgressStage;
+      /** Root topic id to nest under, or null to promote a derived thread to a standalone topic. */
+      forkGroup?: string | null;
+      /** Kind of derived thread nested under a topic. */
+      forkKind?: ForkKind | null;
+      /** Short purpose tag for a forked sub-conversation. */
+      forkTag?: string | null;
     },
   ): Promise<ThreadView> {
     const thread = this.getThread(id);
@@ -1831,6 +2353,32 @@ export class ThreadManager {
       if (updates.done !== undefined) throw new HttpError(400, 'set done or stage, not both');
       if (!PROGRESS_STAGES.includes(updates.stage)) throw new HttpError(400, 'stage must be backlog, doing, blocked or review');
       this.store.setThreadProgress(id, { doneAt: null, report: { stage: updates.stage, note: '', at: new Date().toISOString(), by: 'user' } });
+    }
+    if (updates.forkGroup !== undefined) {
+      if (updates.forkGroup === null) {
+        patch.forkGroup = null;
+        patch.forkKind = null;
+        if (updates.forkTag === undefined) patch.forkTag = null;
+      } else if (typeof updates.forkGroup === 'string' && updates.forkGroup.trim()) {
+        const parent = this.store.getThread(updates.forkGroup.trim());
+        if (!parent) throw new HttpError(400, 'forkGroup thread not found');
+        const rootId = this.forkGroupRoot(parent);
+        patch.forkGroup = rootId === id ? null : rootId;
+      } else {
+        throw new HttpError(400, 'forkGroup must be a thread id or null');
+      }
+    }
+    if (updates.forkKind !== undefined) {
+      if (updates.forkKind !== null && !['fork', 'handoff', 'ask'].includes(updates.forkKind)) {
+        throw new HttpError(400, 'forkKind must be fork, handoff, ask or null');
+      }
+      patch.forkKind = updates.forkKind;
+    }
+    if (updates.forkTag !== undefined) {
+      if (updates.forkTag !== null && typeof updates.forkTag !== 'string') throw new HttpError(400, 'forkTag must be a string or null');
+      const trimmed = typeof updates.forkTag === 'string' ? updates.forkTag.trim() : '';
+      if (trimmed.length > 40) throw new HttpError(400, 'forkTag must be at most 40 characters');
+      patch.forkTag = trimmed || null;
     }
     if (updates.speed !== undefined) {
       patch.speed = updates.speed === null ? (thread.speed ? 'default' : null) : await this.validateSpeed(thread.agent, updates.model === undefined ? thread.model : updates.model, updates.speed);
@@ -1859,6 +2407,13 @@ export class ThreadManager {
       if (typeof updates.unread !== 'boolean') throw new HttpError(400, 'unread must be true or false');
       patch.unread = updates.unread;
     }
+    if (updates.snoozedUntil !== undefined) {
+      // Only a time still to come quiets a thread; a wrong type or a past time is refused, not rounded.
+      if (updates.snoozedUntil !== null && typeof updates.snoozedUntil !== 'string') throw new HttpError(400, 'snoozedUntil must be a time or null');
+      const at = updates.snoozedUntil === null ? null : Date.parse(updates.snoozedUntil);
+      if (at !== null && (!Number.isFinite(at) || at <= Date.now())) throw new HttpError(400, 'snoozedUntil must be a future time');
+      patch.snoozedUntil = at === null ? null : new Date(at).toISOString();
+    }
     if (updates.workMode !== undefined) {
       const mode = this.validateWorkMode(thread.agent, updates.workMode);
       if (this.running.has(id) || this.changingModes.has(id)) throw new HttpError(409, '请等待当前轮结束后切换模式');
@@ -1879,52 +2434,32 @@ export class ThreadManager {
       const session = this.sessions.get(id);
       if (session?.setPermissionMode) await session.setPermissionMode(mode);
     }
-    let requestedModel = updates.model;
-    let requestedEffort = updates.effort;
-    let currentModel = thread.model;
-    let currentEffort = thread.effort;
-    if (updates.model !== undefined || updates.effort !== undefined) {
-      const adapter = this.adapters.get(thread.agent);
-      if (adapter?.normalizeModel) {
-        await this.adapterModels(adapter);
-        const current = adapter.normalizeModel(thread.model, thread.effort);
-        currentModel = current.model;
-        currentEffort = current.effort;
-        if (currentModel !== thread.model) patch.model = currentModel;
-        if (currentEffort !== thread.effort) patch.effort = currentEffort;
-        if (typeof requestedModel === 'string') {
-          const normalized = adapter.normalizeModel(requestedModel, requestedEffort ?? null);
-          requestedModel = normalized.model;
-          if (requestedEffort === undefined && normalized.effort) requestedEffort = normalized.effort;
-        }
-      }
-    }
-    if (requestedModel !== undefined) {
-      if (requestedModel === null) {
+    if (updates.model !== undefined) {
+      if (updates.model === null) {
         // Back to the agent's own default: only a restart can do that.
         patch.model = null;
-        await this.restartForChange(thread, 'model');
+        if (thread.model !== null) await this.restartForChange(thread, 'model');
       } else {
-        const model = await this.validateModel(thread.agent, requestedModel);
+        const model = await this.validateModel(thread.agent, updates.model);
         patch.model = model;
         await this.applyLive(thread, 'model', (s) => s.setModel?.(model) ?? Promise.resolve(false));
       }
     }
     // Effort is checked against the model the thread will have after this update.
-    const nextModel = patch.model !== undefined ? (patch.model as string | null) : currentModel;
-    if (requestedEffort !== undefined) {
-      if (requestedEffort === null) {
+    const nextModel = patch.model !== undefined ? (patch.model as string | null) : thread.model;
+    if (updates.effort !== undefined) {
+      if (updates.effort === null) {
         patch.effort = null;
-        await this.restartForChange(thread, 'effort');
+        if (thread.effort !== null) await this.restartForChange(thread, 'effort');
       } else {
-        const effort = await this.validateEffort(thread.agent, nextModel, requestedEffort);
+        const effort = await this.validateEffort(thread.agent, nextModel, updates.effort);
         patch.effort = effort;
         await this.applyLive(thread, 'effort', (s) => s.setEffort?.(effort) ?? Promise.resolve(false));
       }
-    } else if (patch.model !== undefined && currentEffort) {
+    } else if (patch.model !== undefined && thread.effort) {
       // The model changed but the effort was left alone: drop it if the new model cannot take it.
       const supported = await this.effortsFor(thread.agent, nextModel);
-      if (!supported.includes(currentEffort as EffortLevel)) {
+      if (!supported.includes(thread.effort as EffortLevel)) {
         patch.effort = null;
         await this.restartForChange(thread, 'effort');
       }
@@ -1938,7 +2473,10 @@ export class ThreadManager {
       this.rememberModelPreference(thread.agent, { model: chosen.model, effort: chosen.effort, speed: chosen.speed ?? null });
     }
     // The person named it: nothing renames it for them again.
-    if (patch.title !== undefined && patch.title !== thread.title) this.store.setTitleBy(id, 'user');
+    if (typeof patch.title === 'string' && patch.title !== thread.title) {
+      this.store.setTitleBy(id, 'user');
+      this.syncNativeTitle(id, patch.title);
+    }
     this.emitThreadEvent(id, null, 'thread.updated', {});
     return this.threadView(id);
   }
@@ -2061,7 +2599,7 @@ export class ThreadManager {
    */
   private async modelOption(adapter: AgentAdapter, model: string | null): Promise<ModelOption | undefined> {
     const options = await this.adapterModels(adapter);
-    if (model !== null) return options.find((o) => o.id === model);
+    if (model !== null) return options.find((o) => o.id === model) ?? this.splitCombinedModel(options, model)?.option;
     return options.find((o) => o.id === 'default') ?? options.find((o) => o.isDefault);
   }
 
@@ -2105,6 +2643,53 @@ export class ThreadManager {
     return this.store.history;
   }
 
+  /** A person's answer is recorded with their own words, at the event's real time. */
+  private acceptInput(submission: InputSubmission) {
+    const { inputId, threadId, turnId, request, answer, fromUser, answeredBy } = submission;
+    this.getThread(threadId);
+    const accepted = this.store.transaction(() => {
+      let hasFreeText = false;
+      const userInputs: string[] = [];
+      if ('answers' in answer) {
+        for (const question of request.questions) {
+          const human: string[] = [];
+          for (const field of [question.id, ...(question.note ? [question.note.id] : [])]) {
+            if (answer.answers[field] === undefined) continue;
+            for (const value of answer.answers[field]) {
+              const option = field === question.id ? question.options.find(option => option.value === value) : undefined;
+              if (option) human.push(option.label);
+              else { hasFreeText = true; human.push(value); }
+            }
+          }
+          if (human.length) userInputs.push(`${question.question}\n${human.filter(Boolean).join('\n')}`);
+        }
+      }
+      const person = fromUser && 'answers' in answer && (request.kind !== 'plan' || hasFreeText);
+      const stored = this.store.appendEvent(threadId, turnId, 'input.resolved', {
+        inputId, answer, userOrigin: person ? 'person' : 'hub',
+        ...(person ? { userInput: userInputs.join('\n\n') } : {}),
+        ...(answeredBy ? { answeredBy } : {}),
+      });
+      return { stored };
+    });
+    return { answer: submission.answer, publish: () => {
+      // Delivery observers cannot turn an already committed answer into a failed submission.
+      for (const listener of this.listeners) {
+        try { listener(accepted.stored); } catch { console.error('[input] answer observer failed'); }
+      }
+    } };
+  }
+
+  /** Attachment locations are returned only after the history reader has checked this turn's scope. */
+  contextAttachments(threadId: string, data: Record<string, unknown>) {
+    return ['images', 'videos'].flatMap(kind => (Array.isArray(data[kind]) ? data[kind] as Array<Record<string, unknown>> : []).map(attachment => {
+      const file = typeof attachment.id === 'string' ? this.attachments.find(threadId, attachment.id) : null;
+      return { id: attachment.id, kind: kind === 'images' ? 'image' : 'file', name: attachment.name ?? null,
+        mimeType: file?.mimeType ?? attachment.mimeType ?? null, size: file?.size ?? attachment.size ?? null,
+        path: file?.path ?? null, available: Boolean(file), ...(!file ? { error: 'attachment no longer exists' } : {}) };
+    }));
+  }
+
   /**
    * Everything after a sequence number, however much that is: what a stream replays before it
    * goes live. Stopping at a page size here would leave a hole between the replay and the live
@@ -2113,6 +2698,31 @@ export class ThreadManager {
   listEventsSince(threadId: string, afterSeq: number): StoredEvent[] {
     this.getThread(threadId);
     return compactDeltas(coalesceToolEvents(this.store.iterateEvents(threadId, afterSeq)));
+  }
+
+  /** Recovers only user request text from the latest interrupted turn, never tool output. */
+  private interruptedFollowupContext(threadId: string): string | null {
+    const last = this.store.listTurns(threadId).at(-1);
+    if (!last) return null;
+    const events = this.store.listTurnEvents(threadId, last.turnId);
+    const start = events.find(e => e.type === 'turn.started');
+    const end = [...events].reverse().find(e => e.type === 'turn.done' || e.type === 'turn.error');
+    if (!start || !end) return null;
+    const cancelled = end.type === 'turn.done' && end.data.stopReason === 'cancelled';
+    const interrupted = end.type === 'turn.error' && end.data.code === 'interrupted';
+    if (!cancelled && !interrupted) return null;
+    if (start.data.handover || start.data.coordination || start.data.control || start.data.imported
+      || start.data.fromTerminal || start.data.source === 'background' || start.data.background
+      || start.data.hiddenPrompt || start.data.proactive || start.data.voiceSummary
+      || start.data.scheduled || start.data.review) return null;
+    const text = typeof start.data.followupContextText === 'string'
+      ? start.data.followupContextText
+      : typeof start.data.displayText === 'string'
+        ? start.data.displayText
+        : typeof start.data.text === 'string'
+          ? start.data.text
+          : '';
+    return referenceBody(text).trim().slice(-FOLLOWUP_CONTEXT_LIMIT) || null;
   }
 
   /** How far back, in stored events, one page of history reaches before stopping at a turn's start. */
@@ -2177,6 +2787,19 @@ export class ThreadManager {
     }
   }
 
+  /**
+   * Every `turn.started` key the hub sent into `thread`'s underlying agent session, oldest first,
+   * including earlier segments of a `resume` handover chain whose transcript was copied forward.
+   * `prefixCount` is how many keys came from upstream segments, and `complete` is false when an
+   * ancestor thread was deleted so the session's prefix is no longer known.
+   */
+  private sessionHubTurns(thread: ThreadRecord, upToSeq?: number): { keys: string[]; prefixCount: number; complete: boolean } {
+    const ownStarts = this.store.listEventsOfType(thread.id, 'turn.started');
+    const own = (upToSeq === undefined ? ownStarts : ownStarts.filter((ev) => ev.seq <= upToSeq))
+      .map((ev) => turnKey(String(ev.data.text ?? '')));
+    return { keys: own, prefixCount: 0, complete: true };
+  }
+
   private async doSync(thread: ThreadRecord): Promise<{ added: number; terminalActivity: boolean }> {
     const { id } = thread;
     const adapter = this.adapters.get(thread.agent);
@@ -2184,18 +2807,58 @@ export class ThreadManager {
       throw new HttpError(400, `this thread's session cannot be read back`);
     }
 
-    const agentTurns = await adapter.loadHistory(thread.agentSessionId, thread.cwd);
-    // Reading the history takes a while. A turn the hub started meanwhile is already in the agent's
-    // session, so the hub's turns are read after it, and a turn still running is left for later.
-    if (this.running.has(id)) return { added: 0, terminalActivity: this.view(thread).terminalActivity };
-    // Every turn the hub has, not one page of the log: a turn missing from this list would look
-    // new on the agent's side and be appended again on every sync.
-    const hubTexts = this.store.listEventsOfType(id, 'turn.started').map((ev) => turnKey(String(ev.data.text ?? '')));
-
-    const matched = matchTurns(agentTurns.map((t) => turnKey(t.text)), hubTexts, ThreadManager.SYNC_SKIP_TOLERANCE);
-    if (!matched) return { added: 0, terminalActivity: this.view(thread).terminalActivity }; // histories disagree
-    const fresh = agentTurns.slice(matched.agentNext);
-    if (fresh.length === 0) return { added: 0, terminalActivity: this.view(thread).terminalActivity };
+    const idleView = () => ({ added: 0, terminalActivity: this.view(this.store.getThread(id) ?? thread).terminalActivity });
+    let fresh: HistoryTurn[] = [];
+    const points = (await adapter.forkPoints?.(thread.agentSessionId, thread.cwd)) ?? null;
+    if (points !== null) {
+      if (this.running.has(id) || !this.store.getThread(id)) return idleView();
+      const hub = this.sessionHubTurns(this.getThread(id));
+      if (!hub.complete) return idleView();
+      const pointMatch = matchTurns(points.map((t) => turnKey(t.text)), hub.keys, ThreadManager.SYNC_SKIP_TOLERANCE);
+      if (pointMatch) {
+        if (pointMatch.agentNext >= points.length) return idleView();
+        // The session file has new turns at the tail; load the replay for their answers, tool calls and images.
+        const agentTurns = await adapter.loadHistory(thread.agentSessionId, thread.cwd);
+        const latestPoints = (await adapter.forkPoints?.(thread.agentSessionId, thread.cwd)) ?? points;
+        if (this.running.has(id) || !this.store.getThread(id)) return idleView();
+        const latestHub = this.sessionHubTurns(this.getThread(id));
+        if (!latestHub.complete) return idleView();
+        const latestMatch = matchTurns(latestPoints.map((t) => turnKey(t.text)), latestHub.keys, ThreadManager.SYNC_SKIP_TOLERANCE);
+        if (!latestMatch || latestMatch.agentNext >= latestPoints.length) return idleView();
+        const expected = latestPoints.slice(latestMatch.agentNext);
+        const tailCount = Math.min(agentTurns.length, expected.length);
+        const tail = tailCount > 0 ? agentTurns.slice(agentTurns.length - tailCount) : [];
+        const expectedTail = expected.slice(expected.length - tailCount);
+        if (tail.some((t, i) => turnKey(t.text) !== turnKey(expectedTail[i].text))) return idleView();
+        fresh = [
+          ...expected.slice(0, expected.length - tailCount).map((p): HistoryTurn => ({ text: p.text, images: [], events: [] })),
+          ...tail,
+        ];
+      } else {
+        // An imported post-compaction session only recorded what the replay had; match against the replay itself.
+        if (hub.keys.length === 0) return idleView();
+        const agentTurns = await adapter.loadHistory(thread.agentSessionId, thread.cwd);
+        if (this.running.has(id) || !this.store.getThread(id)) return idleView();
+        const latestHub = this.sessionHubTurns(this.getThread(id));
+        if (!latestHub.complete || latestHub.keys.length === 0) return idleView();
+        const matched = matchTurns(agentTurns.map((t) => turnKey(t.text)), latestHub.keys, ThreadManager.SYNC_SKIP_TOLERANCE);
+        if (!matched) return idleView();
+        fresh = agentTurns.slice(matched.agentNext);
+      }
+    } else {
+      const agentTurns = await adapter.loadHistory(thread.agentSessionId, thread.cwd);
+      // Reading the history takes a while. A turn the hub started meanwhile is already in the agent's
+      // session, so the hub's turns are read after it, and a turn still running is left for later.
+      if (this.running.has(id) || !this.store.getThread(id)) return idleView();
+      // Every turn the hub sent into this session, including earlier `resume` handover segments: a
+      // turn missing from this list would look new on the agent's side and be appended as terminal work.
+      const hub = this.sessionHubTurns(this.getThread(id));
+      if (!hub.complete) return idleView();
+      const matched = matchTurns(agentTurns.map((t) => turnKey(t.text)), hub.keys, ThreadManager.SYNC_SKIP_TOLERANCE);
+      if (!matched) return idleView(); // histories disagree
+      fresh = agentTurns.slice(matched.agentNext);
+    }
+    if (fresh.length === 0) return idleView();
 
     const events: StoredEvent[] = [];
     const images = fresh.map((turn) => {
@@ -2273,16 +2936,8 @@ export class ThreadManager {
     const permissionMode = adapter.capabilities.permissionModes.length === 0 ? 'auto_edit'
       : this.validatePermissionMode(input.agent, input.permissionMode ?? adapter.capabilities.defaultPermissionMode ?? 'auto_edit');
     const workMode = this.validateWorkMode(input.agent, input.workMode ?? 'execute');
-    let rawModel = input.model ?? null;
-    let rawEffort = input.effort ?? null;
-    if (rawModel && adapter.normalizeModel) {
-      await this.adapterModels(adapter);
-      const normalized = adapter.normalizeModel(rawModel, rawEffort);
-      rawModel = normalized.model;
-      rawEffort = normalized.effort;
-    }
-    const model = rawModel ? await this.validateModel(input.agent, rawModel) : null;
-    const effort = rawEffort ? await this.validateEffort(input.agent, model, rawEffort) : null;
+    const model = input.model ? await this.validateModel(input.agent, input.model) : null;
+    const effort = input.effort ? await this.validateEffort(input.agent, model, input.effort) : null;
     const speed = input.speed == null ? null : await this.validateSpeed(input.agent, model, input.speed);
     return { permissionMode, workMode, model, effort, speed };
   }
@@ -2304,9 +2959,22 @@ export class ThreadManager {
     scratch?: boolean;
     /** The scheduled task that starts this thread, if any: shown as its badge. */
     schedule?: { id: string; name: string } | null;
+    /** A fresh conversation where this thread works: its exact directory, sharing its worktree. */
+    besideThread?: string;
+    /** Inherited lineage, grouped fork family, kind & tag (e.g. side-chat asks or assistant switches). */
+    forkedFrom?: string | null;
+    forkGroup?: string | null;
+    forkKind?: ForkKind | null;
+    forkTag?: string | null;
   }, inheritedWorktree?: ThreadWorktree | null, handover?: ThreadRecord['handover']): Promise<ThreadView> {
     const adapter = this.adapters.get(input.agent);
     if (!adapter) throw new HttpError(400, `unknown agent: ${input.agent}`);
+    if (input.besideThread !== undefined) {
+      if (input.worktree || input.scratch) throw new HttpError(400, 'besideThread starts where that thread works, not in a new worktree or scratch folder');
+      const beside = this.getThread(input.besideThread);
+      input = { ...input, cwd: beside.cwd };
+      inheritedWorktree ??= beside.worktree ?? null;
+    }
     let id: string = randomUUID();
     let cwd = input.scratch === true ? this.scratchDirectory(id) : resolve(input.cwd);
     this.checkThreadDirectory(cwd);
@@ -2337,6 +3005,14 @@ export class ThreadManager {
         throw new HttpError(400, WORKTREE_REFUSALS.outside_workdirs);
       }
     }
+    let resolvedForkGroup: string | null = null;
+    if (input.forkGroup) {
+      const parent = this.store.getThread(input.forkGroup);
+      resolvedForkGroup = parent ? this.forkGroupRoot(parent) : input.forkGroup;
+    }
+    const resolvedForkKind: ForkKind | null = input.forkKind && ['fork', 'handoff', 'ask'].includes(input.forkKind)
+      ? input.forkKind
+      : null;
     let thread: ThreadRecord;
     try {
       thread = this.store.createThread({
@@ -2350,6 +3026,10 @@ export class ThreadManager {
         model,
         effort,
         handover,
+        forkedFrom: input.forkedFrom ?? null,
+        forkGroup: resolvedForkGroup,
+        forkKind: resolvedForkKind,
+        forkTag: input.forkTag ?? null,
         schedule: input.schedule ?? null,
         ...(input.sectionId ? { sectionId: input.sectionId } : {}),
         ...(added ? { worktree: { root: added.tree.root, branch: added.tree.branch, of: cwd } } : inheritedWorktree ? { worktree: inheritedWorktree } : {}),
@@ -2364,58 +3044,11 @@ export class ThreadManager {
     return this.view(thread);
   }
 
-  /**
-   * Unlinks a handover: a manual one (made from the handover dialog) leaves its chain and stands on
-   * its own, with both conversations kept as they are; an automatic one splits as below.
-   */
-  detachHandover(threadId: string): { detached: string[]; thread: ThreadView } {
-    const selected = this.getThread(threadId);
-    const link = selected.handover;
-    const all = [...this.store.listThreads(), ...this.store.listThreads({ archived: true })];
-    const continues = all.some(thread => thread.handover?.sourceId === selected.id
-      && thread.handover.mode === 'continue' && this.store.handoverMode(thread) === 'continue');
-    if (link && link.mode !== 'continue' && !link.detached && !continues) {
-      this.store.detachHandover(selected.id);
-      this.emitThreadEvent(selected.id, null, 'thread.updated', {});
-      return { detached: [selected.id], thread: this.threadView(threadId) };
-    }
-    return this.detachAutomaticHandover(threadId);
-  }
-
-  /**
-   * Restore one segment as an independent conversation. Its immediate automatic successors split
-   * off together: leaving any one attached would still make the source read-only. When called on a
-   * leaf, its incoming continuation is split instead. Downstream successor chains stay untouched.
-   */
-  detachAutomaticHandover(threadId: string): { detached: string[]; thread: ThreadView } {
-    const selected = this.getThread(threadId);
-    const all = [...this.store.listThreads(), ...this.store.listThreads({ archived: true })];
-    let source = selected;
-    let detached = all.filter(thread => thread.handover?.sourceId === selected.id
-      && thread.handover.mode === 'continue' && this.store.handoverMode(thread) === 'continue');
-    if (!detached.length && selected.handover?.mode === 'continue' && this.store.handoverMode(selected) === 'continue') {
-      source = this.getThread(selected.handover.sourceId);
-      detached = all.filter(thread => thread.handover?.sourceId === source.id
-        && thread.handover.mode === 'continue' && this.store.handoverMode(thread) === 'continue');
-    }
-    if (!detached.length) throw new HttpError(409, 'this handover is already independent');
-    this.autoHandover.setOverride(source.id, false);
-    for (const thread of detached) this.store.detachHandover(thread.id);
-    const currentMember = detached.find(thread => this.coordination?.metadata(thread.id) && !this.coordination.metadata(thread.id)?.retired);
-    if (this.coordination?.metadata(source.id)?.retired && currentMember) {
-      this.coordination.detachHandoverMember(source.id, currentMember.id);
-    }
-    for (const thread of [source, ...detached]) this.emitThreadEvent(thread.id, null, 'thread.updated', {});
-    return { detached: detached.map(thread => thread.id), thread: this.threadView(threadId) };
-  }
-
-  /** Gives a handover back: the taker loses the collaboration seat it gained (root or member, automatic
-   *  or manual takeover alike) and the still-retired source takes it again. The conversation chain stays
-   *  as it is; only the collaboration returns home. The source's auto handover is turned off so the move
-   *  is not repeated at once. */
+  /** Gives a moved collaboration seat back: the taker retires and the still-retired source takes its
+   *  root or member seat again. The source's auto-continue is turned off so it is not moved again at once. */
   handbackAutomaticHandover(threadId: string): { thread: ThreadView } {
     const selected = this.getThread(threadId);
-    const sourceId = selected.handover?.sourceId;
+    const sourceId = selected.forkedFrom ?? selected.handover?.sourceId;
     if (!sourceId) throw new HttpError(409, 'this thread has no handover behind it');
     if (!this.coordination?.metadata(sourceId)?.retired) throw new HttpError(409, 'the source thread has no collaboration seat to take back');
     this.autoHandover.setOverride(sourceId, false);
@@ -2423,45 +3056,6 @@ export class ThreadManager {
     this.emitThreadEvent(sourceId, null, 'thread.updated', {});
     this.emitThreadEvent(threadId, null, 'thread.updated', {});
     return { thread: this.threadView(threadId) };
-  }
-
-  /** A fresh conversation in the source's exact directory, sharing its existing worktree. No agent is started. */
-  async createHandoverThread(threadId: string, agent: string, model?: string, mode?: unknown, method?: HandoverLink['method'], takeTeam = true): Promise<ThreadView> {
-    const source = this.getThread(threadId);
-    if (mode !== undefined && mode !== 'continue' && mode !== 'branch') throw new HttpError(400, 'invalid handover mode');
-    // Whoever takes over from here, the work leaves this thread; stop waiting for its quota.
-    this.quotaResume.drop(threadId);
-    this.autoRetry.drop(threadId);
-    this.autoAdvance.drop(threadId);
-    const selected = mode ?? 'branch';
-    // A relay between accounts of the same agent keeps the thread's model and effort: without this
-    // the successor falls back to the target account's default (opus, say) and the swap quietly
-    // multiplies the burn and the cache rewrite. Across agent kinds the names mean different
-    // things, so the target keeps its own default.
-    // Accounts of one agent can still serve different catalogs (a gateway's GLM means nothing to a
-    // subscription), so only what the target lists is carried; the rest falls back to its default.
-    const kind = (id: string) => this.adapters.get(id)?.id;
-    const sameKind = kind(agent) !== undefined && kind(agent) === kind(source.agent);
-    const offers = async (pick: () => Promise<boolean>) => { try { return await pick(); } catch { return false; } };
-    const target = this.adapters.get(agent);
-    const chosen = model ?? (sameKind && source.model && target
-      && await offers(async () => (await this.adapterModels(target)).some(o => o.id === source.model)) ? source.model : undefined);
-    const effort = sameKind && source.effort
-      && await offers(async () => (await this.effortsFor(agent, chosen ?? null) as readonly string[]).includes(source.effort!)) ? source.effort : undefined;
-    const successor = await this.createThread({
-      agent,
-      cwd: source.cwd,
-      title: `${source.title}（接手）`,
-      model: chosen,
-      effort,
-      sectionId: source.sectionId,
-    }, source.worktree, { sourceId: source.id, title: source.title, agent: source.agent, mode: selected,
-      sourceSeq: this.store.history.latest(source.id), ...(method ? { method } : {}) });
-    this.personal.inherit(source.id, successor.id);
-    // A collaboration's members answer its lead: by default the successor takes the seat, so the
-    // team and its open deliveries move with the conversation instead of being left behind.
-    if (takeTeam && this.coordination?.metadata(source.id)) this.coordination.replaceHandoverMember(source.id, successor.id, null);
-    return successor;
   }
 
   /** The project roots, each with whether it was added from the page and so can be removed there. */
@@ -2557,7 +3151,8 @@ export class ThreadManager {
     const imageIds = Array.isArray(input.images) ? input.images : [];
     const videoIds = Array.isArray(input.videos) ? input.videos : [];
     if (!text && imageIds.length === 0 && videoIds.length === 0) throw new HttpError(400, 'text is empty');
-    const fingerprint = MessageEdits.fingerprint({ turnId, text, images: imageIds, videos: videoIds, revision });
+    const preparedReferences = this.references.prepare(threadId, text, true);
+    const fingerprint = MessageEdits.fingerprint({ turnId, text: preparedReferences.displayText, images: imageIds, videos: videoIds, revision });
 
     // A retry of an edit that already went through answers with the turn it sent: the turn it
     // replaced is gone from the current history by now, so this is checked before looking for it.
@@ -2589,12 +3184,20 @@ export class ThreadManager {
 
     let branchSession = previous?.state === 'ready' ? previous.branchSession : null;
     if (!branchSession) {
-      const [agentTurns, hubTexts] = await Promise.all([
-        adapter.loadHistory(thread.agentSessionId, thread.cwd),
-        Promise.resolve(starts.map((ev) => turnKey(String(ev.data.text ?? '')))),
-      ]);
-      const matched = matchTurns(agentTurns.map((t) => turnKey(t.text)), hubTexts, ThreadManager.SYNC_SKIP_TOLERANCE);
-      const agentIndex = matched?.hubToAgent[hubIndex] ?? -1;
+      const sessionTurns = this.sessionHubTurns(thread);
+      const hubKeys = sessionTurns.complete ? sessionTurns.keys : starts.map((ev) => turnKey(String(ev.data.text ?? '')));
+      const targetIndex = sessionTurns.complete ? sessionTurns.prefixCount + hubIndex : hubIndex;
+      const replayed = await adapter.loadHistory(thread.agentSessionId, thread.cwd);
+      let agentTurns: Array<Pick<HistoryTurn, 'text' | 'forkRef' | 'forkBeforeRef'>> = replayed;
+      let matched = matchTurns(agentTurns.map((t) => turnKey(t.text)), hubKeys, ThreadManager.SYNC_SKIP_TOLERANCE);
+      if ((!matched || matched.hubToAgent[targetIndex] < 0) && adapter.forkPoints) {
+        const points = await adapter.forkPoints(thread.agentSessionId, thread.cwd);
+        if (points) {
+          agentTurns = points;
+          matched = matchTurns(agentTurns.map((t) => turnKey(t.text)), hubKeys, ThreadManager.SYNC_SKIP_TOLERANCE);
+        }
+      }
+      const agentIndex = matched?.hubToAgent[targetIndex] ?? -1;
       if (agentIndex < 0) throw new HttpError(409, `this turn is not in ${thread.agent}'s own history, so it cannot be edited`);
       const at = agentTurns[agentIndex];
       try {
@@ -2652,6 +3255,14 @@ export class ThreadManager {
     return { turnId: newTurnId, revision: this.store.history.latest(threadId) };
   }
 
+  private async canSeeImages(agent: string, model: string | null): Promise<boolean> {
+    const adapter = this.adapters.get(agent);
+    if (!adapter?.capabilities.images) return false;
+    let option = await this.modelOption(adapter, model);
+    if (adapter.modelForImages) option = await adapter.modelForImages(model);
+    return !(option?.images === false && !option.imagesVia);
+  }
+
   /** Check before creating a team task or reopening one; invalid pictures must not change its state. */
   async checkImages(agent: string, model: string | null, images: unknown[]): Promise<void> {
     if (!images.length) return;
@@ -2694,7 +3305,7 @@ export class ThreadManager {
 
   private async startTurnReady(
     threadId: string,
-    input: { voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean },
+    input: { voiceSummary?: string; workMode?: unknown; text?: unknown; displayText?: string; channel?: TurnChannel; coalesce?: TurnBatch; images?: unknown; videos?: unknown; queue?: unknown; mentions?: unknown; references?: unknown; collaboration?: CoordinationSetup; handoverFrom?: string; handoverReferences?: string[]; autoContinuation?: boolean; handover?: unknown; scheduled?: unknown; review?: boolean; proactive?: unknown; fromUser?: boolean; dispatchRunId?: string },
     delivery?: { turnId: string; source: Record<string, unknown>; displayText: string; claim: () => void },
     fromQueue = false,
     reservedTurnId?: string,
@@ -2705,7 +3316,9 @@ export class ThreadManager {
     if (this.changingModes.has(threadId)) throw new HttpError(409, '模式正在切换，请稍后发送');
     if (input.workMode !== undefined) thread.workMode = this.validateWorkMode(thread.agent, input.workMode);
     const originalText = typeof input.text === 'string' ? input.text.trim() : '';
-    const reference = this.references.prepare(threadId, originalText, input.fromUser === true, input.handoverFrom);
+    const queuedAttachments = this.queuedReferenceInputs.get(input);
+    const humanAttachments = queuedAttachments !== undefined || input.fromUser === true && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.handoverFrom && !input.handover && !input.channel && !input.dispatchRunId;
+    const reference = this.references.prepare(threadId, originalText, humanAttachments, input.handoverFrom, queuedAttachments ?? input.references);
     if (thread.workMode === 'plan' && /^\/goal(?:\s|$)/.test(originalText) && !['/goal', '/goal pause', '/goal clear'].includes(originalText)) throw new HttpError(409, '请切到执行模式后启动目标');
     const mentions = Array.isArray(input.mentions) && input.mentions.length ? input.mentions : undefined;
     if ((mentions || input.collaboration) && !this.coordination) throw new HttpError(400, '协作不可用');
@@ -2714,7 +3327,7 @@ export class ThreadManager {
     const storedVideos = this.attachments.videos(threadId, input.videos);
     const videoIds = storedVideos.map(v => v.id);
     if (storedVideos.length && /^\/\S+/.test(rawText)) throw new HttpError(400, '视频和文件请随普通消息发送，不能附在斜杠命令后');
-    if (!rawText && rawImages.length === 0 && !storedVideos.length) throw new HttpError(400, 'text is empty');
+    if (!rawText && !reference.references.length && rawImages.length === 0 && !storedVideos.length) throw new HttpError(400, 'text is empty');
     personalControl?.authorize?.();
     if (thread.archivedAt && !this.backgroundThreads.has(threadId)) throw new HttpError(409, 'this thread is archived; restore it first');
     if (this.running.has(threadId) || this.autoHandover.held(threadId) && !input.handover && !input.autoContinuation || !fromQueue && this.queues.get(threadId)?.some(q => !q.error)) {
@@ -2745,15 +3358,18 @@ export class ThreadManager {
       if (input.queue !== true) throw new HttpError(409, 'a turn is already running in this thread');
       const queue = this.queues.get(threadId) ?? [];
       const tail = queue.at(-1);
-      const merged = input.coalesce && tail?.coalesce && !tail.error ? mergeBatches(tail.coalesce, input.coalesce) : null;
+      const batch = input.coalesce ? { ...input.coalesce, body: referenceBody(input.coalesce.body) } : undefined;
+      const ids = [...new Set([...(tail?.references ?? []), ...reference.references.map(value => value.id)])];
+      const merged = batch && tail?.coalesce && !tail.error && ids.length <= 12 ? mergeBatches(tail.coalesce, batch) : null;
       if (tail && merged) {
-        this.setQueue(threadId, [...queue.slice(0, -1), { ...tail, text: merged.body + merged.context, coalesce: merged, fromUser: merged.parts.some(part => part.kind === 'person'), ...batchShape(merged.parts) }]);
+        const shape = batchShape(merged.parts);
+        const displayText = referenceDisplay(shape.displayText, this.references.prepare(threadId, '', true, undefined, ids).references);
+        this.setQueue(threadId, [...queue.slice(0, -1), { ...tail, ...shape, displayText, text: merged.body + merged.context, references: ids, coalesce: merged, fromUser: merged.parts.some(part => part.kind === 'person') }]);
         return { queued: true, id: tail.id };
       }
       if (queue.length >= MAX_QUEUED) throw new HttpError(409, `at most ${MAX_QUEUED} messages can wait in a thread`);
       this.attachments.check(rawImages); // a bad image is refused now, not when its turn comes
-      const queued: QueuedTurn = { ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}), voiceSummary: input.voiceSummary, workMode: thread.workMode ?? 'execute', id: randomUUID(), text: originalText, displayText: input.displayText, channel: input.channel, ...(input.coalesce ? { coalesce: input.coalesce } : {}), images: rawImages, videos: videoIds, ...(mentions ? { mentions } : {}), ...(input.collaboration ? { collaboration: input.collaboration } : {}), ...(input.fromUser ? { fromUser: true } : {}) };
-      this.references.grant(threadId, reference.references);
+      const queued: QueuedTurn = { ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}), ...(input.dispatchRunId ? { dispatchRunId: input.dispatchRunId } : {}), voiceSummary: input.voiceSummary, workMode: thread.workMode ?? 'execute', id: randomUUID(), text: reference.displayText, ...(input.displayText !== undefined ? { displayText: referenceDisplay(input.displayText, reference.references) } : {}), channel: input.channel, ...(batch ? { coalesce: batch } : {}), images: rawImages, videos: videoIds, ...(mentions ? { mentions } : {}), references: reference.references.map(value => value.id), ...(input.collaboration ? { collaboration: input.collaboration } : {}), ...(input.fromUser ? { fromUser: true } : {}) };
       this.queues.set(threadId, [...queue, queued]);
       this.emitThreadEvent(threadId, null, 'thread.updated', {});
       return { queued: true, id: queued.id };
@@ -2773,37 +3389,84 @@ export class ThreadManager {
     const coordinated = slashCommand ? rawText : rawText ? (this.coordination?.instructions(input.handoverFrom ?? threadId, rawText, fromUser, gate) ?? rawText) : '';
     // A background question goes as asked: no hints, tools or progress request around it.
     const bare = this.backgroundThreads.has(threadId);
-    const discoverable = slashCommand || !rawText || bare ? coordinated : this.personal.instructions(threadId, this.borrowing?.instructions(threadId, coordinated, gate) ?? coordinated, gate);
+    const interruptedContext = !bare && !slashCommand && Boolean(rawText) && !input.voiceSummary && !input.handover
+      && !input.autoContinuation && !input.scheduled && !input.review && !input.proactive && !delivery
+      && input.displayText === undefined
+      ? this.interruptedFollowupContext(threadId)
+      : null;
+    const discoverable = slashCommand || !rawText || bare ? coordinated : this.personal.instructions(threadId, coordinated, gate);
     // With the board's consent, the agent is asked to say where the work stands; read back at the end.
     // Writing mode's way of working for its stage; an edit the person made is mentioned once.
     const writing = !slashCommand && rawText ? thread.writing : null;
     const written = writing ? writingInstructions(discoverable, writing) : discoverable;
-    // A thread taken over from another carries its chain. The outline is attached when the agent
-    // may no longer have it in view — a fresh session, a compaction, enough turns — so the way
-    // back to earlier segments never vanishes, whatever became of the handover brief itself.
-    const chain = !bare && !slashCommand && Boolean(rawText) && thread.handover && !thread.handover.detached ? this.handoverChain(thread) : [];
-    const chained = chain.length > 1 ? handoverChainInstructions(written, handoverChainBlock(chainOutlineText(chain, thread.id)), gate) : written;
+    const hasUserContent = Boolean(rawText || rawImages.length);
+    const forkBlock = !bare && !slashCommand && hasUserContent ? this.forkDirectoryBlock(thread, rawText) : null;
+    const withForks = forkBlock && (!gate || gate('forks', forkBlock)) ? (written ? `${written}\n\n${forkBlock}` : forkBlock) : written;
+    // On a lightweight fork's first turn (no copied history, no native session yet), attach a
+    // 0-token paired Q&A progress anchor from the source thread so the incoming agent/model can
+    // continue seamlessly without LLM summarization or full-history replay.
+    const isFreshLightFork = !bare && !slashCommand && hasUserContent
+      && Boolean(thread.forkedFrom) && !thread.agentSessionId
+      && this.store.listEventsOfType(threadId, 'turn.started').length === 0;
+    const forkSource = isFreshLightFork ? this.store.getThread(thread.forkedFrom!) : null;
+    const anchorBlock = forkSource
+      ? buildForkAnchor(
+          { id: forkSource.id, title: forkSource.title, cwd: forkSource.cwd, worktree: forkSource.worktree },
+          this.store.listEvents(forkSource.id, 0, -1),
+        )
+      : null;
+    const withAnchor = anchorBlock && (!gate || gate('fork-anchor', anchorBlock)) ? (withForks ? `${withForks}\n\n${anchorBlock}` : anchorBlock) : withForks;
+    // If the prior user request was cancelled before the native agent kept it, a short follow-up
+    // like "what is it for?" still needs that interrupted request to interpret the ask.
+    const contextual = interruptedContext ? interruptedFollowupPrompt(interruptedContext, withAnchor) : withAnchor;
     const askProgress = !bare && !slashCommand && Boolean(rawText) && this.progressWanted();
-    const text = askProgress ? progressInstructions(chained, gate) : chained;
+    const text = askProgress ? progressInstructions(contextual, gate) : contextual;
 
+    const hasQuotedImages = !slashCommand && extractQuotedImages(rawText).length > 0;
+    let canSeeQuoted = false;
     if (rawImages.length > 0) {
       await this.checkImages(thread.agent, thread.model, rawImages);
+      canSeeQuoted = true;
+    } else if (hasQuotedImages) {
+      canSeeQuoted = await this.canSeeImages(thread.agent, thread.model);
+    }
+    if (rawImages.length > 0 || hasQuotedImages) {
       // The model lookup above can take a moment, so check again before claiming the thread.
       if (this.running.has(threadId)) throw new HttpError(409, 'a turn is already running in this thread');
       if (this.changingModes.has(threadId) || input.workMode === undefined && this.getThread(threadId).workMode !== thread.workMode) throw new HttpError(409, '工作模式已变化，请重新发送');
     }
     this.git.assertTurnAllowed(thread.cwd);
     const { stored, images } = this.attachments.save(threadId, rawImages);
+    const quoted = hasQuotedImages
+      ? resolveQuotedImages(text, {
+          canSee: canSeeQuoted,
+          existingCount: images.length,
+          readAttachment: (id) => this.attachments.image(threadId, id)?.image ?? null,
+          readFileImage: (path) => {
+            try { return this.getThreadImage(threadId, path); } catch { return null; }
+          },
+        })
+      : { text, images: [] };
     const personalHuman = this.personal.router.status().threadId === threadId && input.fromUser === true
       && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation;
-    const context = personalHuman && !slashCommand ? await this.personal.router.context(threadId) : null;
-    const promptText = (context?.text ?? '') + text + this.attachments.videoNote(threadId, storedVideos);
+    const personalWorker = this.personal.router.status().threadId === threadId
+      && input.channel?.kind === 'worker' && this.personal.supervision.settings().enabled;
+    const context = (personalHuman || personalWorker) && !slashCommand
+      ? await this.personal.router.context(threadId, { includeCalendar: personalHuman })
+      : null;
+    const suffix = context?.suffix && !quoted.text.includes('<calli-personal-router>') ? context.suffix : '';
+    const promptText = (context?.text ?? '') + quoted.text + suffix + this.attachments.videoNote(threadId, storedVideos);
+    const modelImages = quoted.images.length ? [...images, ...quoted.images] : images;
     // Internal callers may attach protocol context. Only the person's words (or a channel
     // summary) belong in the conversation, its queue, and later replay/continuation views.
-    const displayText = delivery?.displayText ?? input.displayText ?? originalText.split('\n\n[指定协作对象]')[0];
+    const displayText = referenceDisplay(delivery?.displayText ?? input.displayText ?? reference.displayText.split('\n\n[指定协作对象]')[0], reference.references);
+    const followupContextText = interruptedContext
+      ? [interruptedContext, referenceBody(displayText)].filter(Boolean).join('\n\n').slice(-FOLLOWUP_CONTEXT_LIMIT)
+      : null;
 
     const turnId = delivery?.turnId ?? reservedTurnId ?? randomUUID();
     if (askProgress) this.reportTurns.add(turnId);
+    const restoreSeat = input.handoverFrom ? this.coordination?.handoverCheckpoint(input.handoverFrom) : undefined;
     try {
       this.store.transaction(() => {
         delivery?.claim();
@@ -2835,9 +3498,17 @@ export class ThreadManager {
           workMode: thread.workMode ?? 'execute',
           ...(delivery ? { coordination: delivery.source } : {}),
           ...(fromUser ? { fromUser: true } : {}),
+          userOrigin: input.fromUser === true && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.handoverFrom && !input.handover && !input.dispatchRunId ? 'person' : 'hub',
           ...(personalHuman ? { personalOrigin: 'person' } : {}),
           ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}),
+          ...(input.dispatchRunId ? { dispatchRunId: input.dispatchRunId } : {}),
           ...(promptText !== displayText ? { displayText } : {}),
+          ...(interruptedContext ? {
+            // The delivered prompt includes the previous interrupted request.
+            interruptedFollowup: true,
+            // Bounded user request text reused if this follow-up is interrupted too.
+            followupContextText,
+          } : {}),
           ...(stored.length ? { images: stored } : {}),
           ...(storedVideos.length ? { videos: storedVideos } : {}),
           ...(typeof input.handover === 'string' && input.handover ? { handover: input.handover, handoverLabel: this.adapters.get(input.handover)?.label ?? input.handover } : {}),
@@ -2846,23 +3517,9 @@ export class ThreadManager {
           ...(input.proactive === true ? { proactive: true } : {}),
         });
       });
-    } catch (err) { this.running.delete(threadId); this.reportTurns.delete(turnId); throw err; }
-    void this.runTurn(thread, turnId, { text: promptText, images });
+    } catch (err) { restoreSeat?.(); this.running.delete(threadId); this.reportTurns.delete(turnId); throw err; }
+    void this.runTurn(thread, turnId, { text: promptText, images: modelImages });
     return { turnId };
-  }
-
-  /**
-   * Asks this thread's agent to write a handover summary for another agent, in its own session:
-   * it knows its own context best. The turn runs like any other and streams into the thread.
-   */
-  async startHandover(threadId: string, target: string, allowSame = false): Promise<{ turnId: string }> {
-    const thread = this.getThread(threadId);
-    const successor = this.adapters.get(target);
-    if (!successor) throw new HttpError(404, `no such agent: ${target}`);
-    if (!allowSame && target === thread.agent) throw new HttpError(400, 'the successor must be another agent');
-    const started = await this.startTurn(threadId, { text: handoverPrompt(successor.label) + this.personal.context(threadId), handover: target }, undefined, true);
-    if (!('turnId' in started)) throw new HttpError(409, 'a turn is already running in this thread');
-    return started;
   }
 
   /** Session coordinates without reading history or starting an agent. */
@@ -2876,27 +3533,35 @@ export class ThreadManager {
   }
 
   /**
-   * The handover chain of a thread, oldest first, ending at the thread itself. The archive is
-   * included: a chain often reaches back through quiet segments, and the successor can read those too.
+   * The read-only lineage of a thread, oldest first, ending at the thread itself.
+   * Walks `forkedFrom` (and any unmigrated legacy `handover.sourceId`) without loops.
    */
-  private handoverChain(thread: { id: string }): ChainSegment[] {
-    const all = [...this.store.listThreads(), ...this.store.listThreads({ archived: true })];
-    const byId = new Map(all.map((t) => [t.id, t]));
-    const self = byId.get(thread.id);
-    return self ? chainSegments(self, (id) => byId.get(id)) : [];
+  handoverChain(thread: { id: string }): ChainSegment[] {
+    const segments: ChainSegment[] = [];
+    const seen = new Set<string>();
+    for (let cursor: string | null = thread.id; cursor && !seen.has(cursor);) {
+      seen.add(cursor);
+      const current = this.store.getThread(cursor);
+      if (!current) break;
+      segments.unshift({
+        id: current.id,
+        title: current.title,
+        updatedAt: current.updatedAt,
+        archived: Boolean(current.archivedAt),
+        preview: current.preview ?? null,
+        lowerSeq: 0,
+        upperSeq: this.store.history.latest(current.id),
+      });
+      cursor = current.forkedFrom ?? (current.handover && !current.handover.detached ? current.handover.sourceId : null);
+    }
+    return segments;
   }
 
-  /**
-   * The handover summary: what the agent wrote in its handover turn, or — when the turn failed or
-   * none was run — one the hub synthesizes from the event log, which holds the whole process.
-   * `brief` is for a successor the hub starts itself: it can read the source with `calli`, so it gets
-   * where to look and a few lines of progress. Without it the text stands alone, to copy anywhere.
-   */
+  /** Read-only 0-token handover brief for copying to another tool or agent. */
   async handoverSummary(
     threadId: string,
-    turnId: string | null,
-    opts: { carryFailed?: boolean; compress?: boolean | HandoverTarget[] } = {},
-  ): Promise<{ pending: true } | { summary: string; source: 'agent' | 'log' }> {
+    opts: { carryFailed?: boolean } = {},
+  ): Promise<{ summary: string; source: 'log' }> {
     const thread = this.threadView(threadId);
     const events = this.listEventsSince(threadId, 0);
     const adapter = this.adapters.get(thread.agent);
@@ -2904,30 +3569,13 @@ export class ThreadManager {
     const worktree = checkout && !samePath(checkout.top, checkout.main)
       ? { root: checkout.top, branch: checkout.branch, main: checkout.main }
       : thread.worktree ? { root: thread.worktree.root, branch: thread.worktree.branch, main: thread.worktree.of } : null;
-    // The brief of the auto handover: the successor reads the source itself with `calli`, so it gets
-    // where to look and how, plus a few lines of where things stood — not a retelling. When this
-    // handover extends a chain, the outline of every earlier segment rides along as its block: the
-    // injection gate then knows it was read, so it is re-attached only when it may be out of view.
-    const chain = this.handoverChain(thread);
     const context = handoverBrief({ threadId, from: adapter?.label ?? thread.agent, cwd: thread.cwd, worktree, lead: this.coordination?.leads(threadId) })
-      + (chain.length > 1 ? `\n\n${handoverChainBlock(chainOutlineText(chain, thread.id))}` : '')
       + this.personal.context(threadId);
-    if (turnId) {
-      const turnEvents = events.filter((e) => e.turnId === turnId);
-      if (turnEvents.length === 0) throw new HttpError(404, 'no such turn');
-      if (!turnEvents.some((e) => e.type === 'turn.done' || e.type === 'turn.error')) return { pending: true };
-      const written = turnMessage(turnEvents).trim();
-      if (written && !turnEvents.some(e => e.type === 'turn.error' || e.type === 'turn.done' && e.data.stopReason === 'cancelled')) return { summary: `${context}\n\n${written}`, source: 'agent' };
-    }
-    // The brief's 最近的要求 steps over a failed last ask (the auto path carries it word for word
-    // after the text); without this section a handover written on a failed thread would lose it.
     const lastTurn = this.store.listTurns(threadId).at(-1)?.turnId ?? null;
     const failedTurn = lastTurn && this.store.listTurnEvents(threadId, lastTurn).some(e => e.type === 'turn.error') ? lastTurn : null;
     const retryStart = failedTurn ? this.store.listTurnEvents(threadId, failedTurn).find(e => e.type === 'turn.started') : undefined;
     const retry = opts.carryFailed && retryStart ? String(retryStart.data.displayText ?? retryStart.data.text ?? '') : '';
-    // The source could not write its own summary: another agent reads the record, when one is set up for that.
-    const written = opts.compress ? await this.autoCompact.summarizeForHandover(threadId, Array.isArray(opts.compress) ? opts.compress : undefined) : null;
-    const brief = [context, written, synthesizeBrief(events)].filter(Boolean).join('\n\n');
+    const brief = [context, synthesizeBrief(events)].filter(Boolean).join('\n\n');
     return { summary: retry ? `${brief}\n\n## 继续未完成的这一轮\n\n${retry}` : brief, source: 'log' };
   }
 
@@ -2950,38 +3598,24 @@ export class ThreadManager {
     if (id) { if (this.store.getThread(id)) this.emitThreadEvent(id, null, 'thread.updated', {}); }
     else for (const listener of this.listeners) listener({ threadId: '', seq: 0, turnId: null, type: 'handover.updated', ts: new Date().toISOString(), data: {} });
   }
-  recordHandoverModel(id: string, model: string, previous: string | undefined, reason: string): void {
-    this.emitThreadEvent(id, null, 'handover.model', { model, previous, reason });
-  }
-  async cancelHandoverSummary(id: string): Promise<void> {
-    const run = this.running.get(id);
-    if (run && this.store.listTurnEvents(id, run.turnId).some(e => e.type === 'turn.started' && e.data.handover)) await this.stopTurn(id).catch(() => undefined);
-  }
-  async autoHandoverSummary(id: string, target: string, exhausted: boolean): Promise<string> {
-    let summaryTurn: string | null = null;
-    if (!exhausted) {
-      try {
-        const started = await this.startHandover(id, target, true);
-        summaryTurn = started.turnId;
-        await new Promise<void>((resolve) => {
-          const finish = () => { clearTimeout(timer); off(); resolve(); };
-          const off = this.subscribe(e => { if (e.threadId === id && e.type === 'thread.updated' && !this.running.has(id)) finish(); });
-          const timer = setTimeout(() => { void this.stopTurn(id); finish(); }, 60_000);
-          if (!this.running.has(id)) finish();
-        });
-        if (this.running.has(id)) throw new HttpError(409, 'handover summary did not stop');
-      } catch (error) {
-        if (this.running.has(id)) throw error;
-        summaryTurn = null;
-      }
+  /** Cancels an autonomous background turn on this thread so automatic continuation can proceed without colliding with it. */
+  async stopBackgroundTurn(threadId: string): Promise<void> {
+    const run = this.running.get(threadId);
+    const nativeTurns = this.nativeTurns.get(threadId);
+    if (!run || !nativeTurns || ![...nativeTurns.values()].includes(run.turnId)) return;
+    if (!this.store.listTurnEvents(threadId, run.turnId).some(e => e.type === 'turn.started' && e.data.source === 'background')) return;
+    await this.stopTurn(threadId).catch(() => undefined);
+    if (this.running.get(threadId)?.turnId === run.turnId) {
+      await new Promise<void>((resolve) => {
+        const finish = () => { clearTimeout(timer); off(); resolve(); };
+        const off = this.subscribe(e => { if (e.threadId === threadId && e.type === 'thread.updated' && !this.running.has(threadId)) finish(); });
+        const timer = setTimeout(finish, 2000);
+        if (!this.running.has(threadId)) finish();
+      });
     }
-    const result = await this.handoverSummary(id, summaryTurn, { compress: true });
-    if ('summary' in result) return result.summary;
-    const fallback = await this.handoverSummary(id, null, { compress: true });
-    if ('summary' in fallback) return fallback.summary;
-    throw new HttpError(409, 'handover summary unavailable');
   }
   async retryAutoHandoverTurn(id: string, failedTurn: string): Promise<void> {
+    await this.stopBackgroundTurn(id);
     const failed = this.store.listTurnEvents(id, failedTurn).find(e => e.type === 'turn.started');
     if (!failed) throw new HttpError(409, 'failed turn not found');
     const images = ((failed.data.images ?? []) as Array<{ id: string }>).map(img => {
@@ -3014,6 +3648,14 @@ export class ThreadManager {
     if (this.running.has(id) || this.threadView(id).waiting) throw new HttpError(409, 'the thread is busy');
     const failed = thread.status === 'error' ? this.store.lastTurnFailure(id) : null;
     if (!failed) throw new HttpError(409, 'the thread did not stop on an error');
+    if (failed.code === 'session_in_use') {
+      try { await this.ensureSession(thread); }
+      catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (this.adapters.get(thread.agent)?.sessionInUse?.(message)) return this.threadView(id);
+        throw error;
+      }
+    }
     this.quotaResume.drop(id);
     this.autoRetry.drop(id);
     this.autoAdvance.drop(id);
@@ -3022,61 +3664,8 @@ export class ThreadManager {
   }
 
   /**
-   * The person hands the thread to `agent` now, because its own agent cannot go on (its plan ran
-   * out). Same path as an automatic handover, without asking the source for a summary first: the
-   * successor takes over the conversation, its queue and, in a collaboration, its place.
-   * `summary` names who writes the brief when the person chose: `source` asks the thread's own agent
-   * in a summary turn first, an agent target compresses the record; either way the brief goes over,
-   * not a copy of the conversation. Without it the configured method decides.
-   */
-  async takeOver(id: string, agent: unknown, model: unknown, note: unknown, summary?: unknown): Promise<ThreadView> {
-    const thread = this.getThread(id);
-    if (typeof agent !== 'string' || !this.adapters.has(agent) || agent === thread.agent && !model) throw new HttpError(400, 'invalid handover target');
-    if (model !== undefined && typeof model !== 'string') throw new HttpError(400, 'invalid model');
-    if (note !== undefined && (typeof note !== 'string' || note.length > 20_000)) throw new HttpError(400, 'invalid note');
-    const writer = summary as HandoverTarget | 'source' | undefined;
-    if (writer !== undefined && writer !== 'source' && (!writer || typeof writer !== 'object' || typeof writer.agent !== 'string' || !this.adapters.has(writer.agent)
-      || writer.model !== undefined && (typeof writer.model !== 'string' || !writer.model || writer.model.length > 200))) throw new HttpError(400, 'invalid summary writer');
-    if (this.running.has(id) || this.threadView(id).waiting) throw new HttpError(409, 'the thread is busy');
-    this.autoHandover.cancel(id);
-    this.quotaResume.drop(id);
-    this.autoRetry.drop(id);
-    this.autoAdvance.drop(id);
-    // The turn that failed is carried over, so the successor picks up the ask that was cut off.
-    const last = this.store.listTurns(id).at(-1)?.turnId ?? null;
-    const failed = last && this.store.listTurnEvents(id, last).some(e => e.type === 'turn.error') ? last : null;
-    const target = { agent, ...(model ? { model } : {}) };
-    if (writer === 'source') return this.executeAutoHandover(id, target, await this.autoHandoverSummary(id, agent, false), failed, note?.trim());
-    if (!writer && this.autoHandover.settings().method === 'resume' && await this.canResumeHandover(id, agent, failed)) {
-      const sessionId = await this.importHandoverSession(id, agent);
-      if (sessionId) return this.executeResumeHandover(id, target, sessionId, failed, note?.trim());
-    }
-    const result = await this.handoverSummary(id, null, { compress: writer ? [{ agent: writer.agent, ...(writer.model ? { model: writer.model } : {}) }] : true });
-    if (!('summary' in result)) throw new HttpError(409, 'handover summary unavailable');
-    return this.executeAutoHandover(id, target, result.summary, failed, note?.trim());
-  }
-
-  /**
-   * Whether `target` can go on in a copy of this thread's own conversation: another instance (another
-   * account) of the same agent, one that can take in a session the source wrote.
-   */
-  async canResumeHandover(id: string, target: string, failedTurn: string | null): Promise<boolean> {
-    const thread = this.getThread(id);
-    if (target === thread.agent || !thread.agentSessionId || !this.adapters.get(thread.agent)?.sessionLocation || !this.adapters.get(target)?.importSession) return false;
-    // The copy starts the successor with the whole context on a cold cache, and every step after
-    // re-reads it; past this size a brief and `calli history` cost far less than carrying it over.
-    if ((this.store.lastContextUsed(id) ?? 0) > RESUME_HANDOVER_MAX_CONTEXT) return false;
-    // A teammate's place moves with the successor's first turn; without a failed turn to resend there is none.
-    if (!failedTurn && this.coordination?.metadata(id)) return false;
-    const agents = await this.listAgents();
-    const kind = (agent: string) => agents.find(a => a.id === agent)?.adapter;
-    return kind(thread.agent) !== undefined && kind(thread.agent) === kind(target);
-  }
-
-  /**
    * Whether a fork could carry this thread's conversation to another agent as a copy that stands on
-   * its own: the same gate as a resume handover, except a collaboration's seat is not at stake — a
-   * fork never moves the team, so a lead may be forked without a turn to resend.
+   * its own: the same gate as a cross-account copy, without moving any collaboration seat.
    */
   private async canForkAcross(id: string, targetId: string): Promise<boolean> {
     const thread = this.getThread(id);
@@ -3100,81 +3689,41 @@ export class ThreadManager {
   }
 
   /**
-   * Hands the thread to another account of the same agent, which goes on in a copy of the
-   * conversation: no brief, the failed turn resent as it was asked. The successor joins the source as
-   * an automatic continuation, so the page shows one conversation.
+   * Automatic continuation on plan exhaustion: opens a lightweight fork on the chosen target
+   * agent/model with the 0-token Arm 2 progress anchor, carrying over the failed turn, queued
+   * messages, references, linked todos, and (for collaboration leads/members) the collaboration seat.
    */
-  async executeResumeHandover(id: string, target: HandoverTarget, sessionId: string, failedTurn: string | null, note?: string): Promise<ThreadView> {
-    const source = this.getThread(id);
+  async executeAutoFork(id: string, target: HandoverTarget, failedTurnId?: string): Promise<ThreadView> {
     this.quotaResume.drop(id);
     this.autoRetry.drop(id);
     this.autoAdvance.drop(id);
-    const successor = await this.createHandoverThread(id, target.agent, target.model, 'continue', 'resume');
-    this.store.updateThread(successor.id, { agentSessionId: sessionId });
-    this.autoHandover.inherit(id, successor.id);
-    const adapter = this.adapters.get(target.agent)!;
-    if (adapter.capabilities.permissionModes.includes(source.permissionMode as PermissionMode)) await this.updateThread(successor.id, { permissionMode: source.permissionMode });
-    if (adapter.capabilities.workModes?.includes(source.workMode ?? 'execute')) await this.updateThread(successor.id, { workMode: source.workMode ?? 'execute' });
-    this.attachments.copyThread(id, successor.id);
-    const failed = failedTurn ? this.store.listTurnEvents(id, failedTurn).find(e => e.type === 'turn.started') : undefined;
-    if (failed || note) {
-      const images = ((failed?.data.images ?? []) as Array<{ id: string }>).map(img => {
-        const file = this.attachments.find(id, img.id);
-        if (!file) throw new HttpError(409, 'handover attachment unavailable');
-        return { mimeType: file.mimeType, data: readFileSync(file.path).toString('base64') };
-      });
-      const added = note ? `${failed ? '\n\n' : ''}${note}` : '';
-      const text = String(failed?.data.displayText ?? failed?.data.text ?? '') + added;
-      const turnId = randomUUID();
-      await this.startTurn(successor.id, { text: failed?.data.hiddenPrompt ? String(failed.data.text) + added : text, ...(failed?.data.hiddenPrompt ? { displayText: text } : {}), channel: failed?.data.channel as TurnChannel | undefined, images, videos: ((failed?.data.videos ?? []) as Array<{ id: string }>).map(v => v.id), handoverFrom: id }, {
-        turnId, source: { handover: id, ...(failedTurn ? { retry: failedTurn } : {}) }, displayText: text,
-        claim: () => this.coordination?.replaceHandoverMember(id, successor.id, turnId),
-      });
+    await this.stopBackgroundTurn(id);
+    const teamMeta = this.coordination?.metadata(id);
+    const isTeamMember = Boolean(teamMeta && !teamMeta.retired && teamMeta.rootId !== id);
+    const isTeamLead = Boolean(this.coordination?.leads(id));
+    const inTeam = isTeamMember || isTeamLead;
+    const fork = await this.forkThread(id, {
+      grouped: !inTeam,
+      lightweight: true,
+      agent: target.agent,
+      ...(target.model ? { model: target.model } : { model: null }),
+      continueFromSource: true,
+      forkKind: 'handoff',
+      forkTag: inTeam ? null : '自动续跑',
+      claimCollaboration: inTeam,
+      ...(failedTurnId ? { failedTurnId } : {}),
+      awaitStart: true,
+    });
+    if (isTeamLead) this.store.reparentForkGroup(id, fork.id);
+    this.autoHandover.inherit(id, fork.id);
+    const queue = this.queues.get(id) ?? [];
+    if (queue.length) {
+      this.attachments.copyThread(id, fork.id);
+      this.setQueue(id, []);
+      this.setQueue(fork.id, [...(this.queues.get(fork.id) ?? []), ...queue]);
+      this.startNextQueued(fork.id);
     }
-    const queue = this.queues.get(id) ?? [];
-    this.setQueue(id, []);
-    if (queue.length) this.setQueue(successor.id, [...(this.queues.get(successor.id) ?? []), ...queue]);
-    this.startNextQueued(successor.id);
-    return this.threadView(successor.id);
-  }
-
-  async executeAutoHandover(id: string, target: HandoverTarget, summary: string, failedTurn: string | null, note?: string): Promise<ThreadView> {
-    const source = this.getThread(id);
-    // The work moves; waiting for this agent's quota to come back is moot.
-    this.quotaResume.drop(id);
-    this.autoRetry.drop(id);
-    this.autoAdvance.drop(id);
-    const successor = await this.createHandoverThread(id, target.agent, target.model, 'continue', 'summary');
-    this.autoHandover.inherit(id, successor.id);
-    const adapter = this.adapters.get(target.agent)!;
-    // Preserve the user's execution and permission choices when the successor supports them.
-    if (adapter.capabilities.permissionModes.includes(source.permissionMode as PermissionMode)) await this.updateThread(successor.id, { permissionMode: source.permissionMode });
-    if (adapter.capabilities.workModes?.includes(source.workMode ?? 'execute')) await this.updateThread(successor.id, { workMode: source.workMode ?? 'execute' });
-    this.attachments.copyThread(id, successor.id);
-    const failed = failedTurn ? this.store.listTurnEvents(id, failedTurn).find(e => e.type === 'turn.started') : undefined;
-    const images = ((failed?.data.images ?? []) as Array<{ id: string }>).map(img => {
-      const file = this.attachments.find(id, img.id);
-      if (!file) throw new HttpError(409, 'handover attachment unavailable');
-      return { mimeType: file.mimeType, data: readFileSync(file.path).toString('base64') };
-    });
-    const videos = ((failed?.data.videos ?? []) as Array<{ id: string }>).map(v => v.id);
-    const retry = failed ? String(failed.data.displayText ?? failed.data.text ?? '') : '';
-    const turnId = randomUUID();
-    const text = summary + (retry ? '\n\n## 继续未完成的这一轮\n\n' + retry : '') + (note ? '\n\n## 用户补充\n\n' + note : '');
-    const promptText = failed?.data.hiddenPrompt
-      ? summary + '\n\n## 继续未完成的这一轮\n\n' + String(failed.data.text) + (note ? '\n\n## 用户补充\n\n' + note : '')
-      : text;
-    // Reserve the mailbox identity in the same synchronous claim as the first successor turn.
-    await this.startTurn(successor.id, { text: promptText, ...(failed?.data.hiddenPrompt ? { displayText: text } : {}), channel: failed?.data.channel as TurnChannel | undefined, images, videos, handoverFrom: id }, {
-      turnId, source: { handover: id }, displayText: text,
-      claim: () => this.coordination?.replaceHandoverMember(id, successor.id, turnId),
-    });
-    const queue = this.queues.get(id) ?? [];
-    this.attachments.copyThread(id, successor.id);
-    this.setQueue(id, []);
-    if (queue.length) this.setQueue(successor.id, [...(this.queues.get(successor.id) ?? []), ...queue]);
-    this.startNextQueued(successor.id);
-    return this.threadView(successor.id);
+    return this.threadView(fork.id);
   }
 
   /** Takes a waiting message out of the queue and hands it back, so the page can edit and resend it. */
@@ -3197,6 +3746,9 @@ export class ThreadManager {
     if (!chosen) throw new HttpError(404, 'no such waiting message');
     delete chosen.error;
     this.setQueue(threadId, [chosen, ...queue.filter((q) => q !== chosen)]);
+    const handover = this.autoHandover.view(threadId);
+    // Send now lets the user continue after a stopped or failed automatic handover notice.
+    if (handover.state === 'stopped' || handover.state === 'failed') this.autoHandover.clearNotice(threadId);
     if (this.running.has(threadId)) await this.cancelTurn(threadId, { keepQueue: true });
     else this.startNextQueued(threadId);
   }
@@ -3210,6 +3762,7 @@ export class ThreadManager {
   /** Sends the next waiting message, if there is one. Called whenever a turn has finished. */
   private startNextQueued(threadId: string): void {
     if (this.autoHandover.queuePaused(threadId) || this.running.has(threadId) || this.startingTurns.has(threadId) || this.dispatchingQueues.has(threadId)) return;
+    if (this.store.getThread(threadId)?.status === 'error' && this.store.lastTurnFailure(threadId)?.code === 'session_in_use') return;
     const queue = this.queues.get(threadId);
     const next = queue?.find(q => !q.error);
     if (!queue || !next) return;
@@ -3217,7 +3770,9 @@ export class ThreadManager {
     this.dispatchingQueues.add(threadId);
     if (rest.length) this.queues.set(threadId, rest);
     else this.queues.delete(threadId);
-    this.startTurn(threadId, { workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser }, undefined, true, undefined, undefined, next.assistantSay ? { assistantSay: next.assistantSay } : undefined).catch((err) => {
+    const input = { workMode: next.workMode, text: next.text, displayText: next.displayText, channel: next.channel, voiceSummary: next.voiceSummary, images: next.images, videos: next.videos, mentions: next.mentions, collaboration: next.collaboration, fromUser: next.fromUser, ...(next.dispatchRunId ? { dispatchRunId: next.dispatchRunId } : {}) };
+    if (next.references !== undefined) this.queuedReferenceInputs.set(input, next.references);
+    this.startTurn(threadId, input, undefined, true, undefined, undefined, next.assistantSay ? { assistantSay: next.assistantSay } : undefined).catch((err) => {
       // The thread was archived or deleted in the meantime, or the message is no longer acceptable.
       console.error(`could not send a queued message: ${err instanceof Error ? err.message : err}`);
       if (this.store.getThread(threadId)) this.setQueue(threadId, [
@@ -3259,19 +3814,34 @@ export class ThreadManager {
     if (session) await session.cancel();
   }
 
+  /** Pending native approvals on a thread, for inspection by the ledger and supervision. */
+  pendingApprovals(threadId: string): Array<{ approvalId: string; threadId: string; turnId: string; title: string; options: ApprovalRequest['options']; toolCall: Record<string, unknown> }> {
+    const out: Array<{ approvalId: string; threadId: string; turnId: string; title: string; options: ApprovalRequest['options']; toolCall: Record<string, unknown> }> = [];
+    for (const [approvalId, p] of this.approvals) {
+      if (p.threadId === threadId) out.push({ approvalId, threadId: p.threadId, turnId: p.turnId, title: p.title, options: p.options, toolCall: p.toolCall });
+    }
+    return out;
+  }
+
+  /** Pending native questions/plan approvals on a thread, for inspection by the ledger and supervision. */
+  pendingInputs(threadId: string) {
+    return this.inputs.listPending(threadId);
+  }
+
   /**
    * Answers a pending approval. Returns false if there is none with this id.
    * An option the agent did not offer is an error: agents treat unknown ids as a refusal,
    * which would silently turn a mistyped "allow" into "deny".
    */
-  resolveApproval(approvalId: string, decision: ApprovalDecision): boolean {
+  resolveApproval(approvalId: string, decision: ApprovalDecision, answeredBy?: SupervisorAttribution): boolean {
     const p = this.approvals.get(approvalId);
     if (!p) return false;
     if (!('cancelled' in decision) && !p.optionIds.includes(decision.optionId)) {
       throw new HttpError(400, `not one of the offered options: ${decision.optionId}`);
     }
     this.approvals.delete(approvalId);
-    p.resolve(decision);
+    this.personal.supervision.clearFallbackTimer(approvalId);
+    p.resolve(decision, answeredBy);
     return true;
   }
 
@@ -3299,6 +3869,9 @@ export class ThreadManager {
     this.quotaResume.dispose();
     this.autoRetry.dispose();
     this.autoAdvance.dispose();
+    this.topicSupervision.dispose();
+    this.personal.ledger.stop();
+    this.personal.supervision.dispose();
     this.coordination?.suspendAll();
     // The file mirror must finish its queued writes before callers remove the data directory.
     await this.personal.flushMirror().catch(() => undefined);
@@ -3339,11 +3912,13 @@ export class ThreadManager {
       if (result.stopReason === 'error') {
         finalStatus = 'error';
         const message = result.error ?? 'agent error';
-        const code = result.errorCode ?? (this.adapters.get(thread.agent)?.planExhausted?.(message) ? 'plan_exhausted' : undefined);
+        const adapter = this.adapters.get(thread.agent);
+        const code = result.errorCode ?? (adapter?.sessionInUse?.(message) ? 'session_in_use' : adapter?.planExhausted?.(message) ? 'plan_exhausted' : undefined);
         this.emitThreadEvent(thread.id, turnId, 'turn.error', {
           message,
           ...(code ? { code, ...(code === 'permission_refused' ? { refused: result.refused ?? [] } : {}) } : {}),
         });
+        if (code === 'session_in_use') await this.dropSession(thread.id, 'session_in_use');
       } else {
         this.emitThreadEvent(thread.id, turnId, 'turn.done', { stopReason: result.stopReason });
         if (result.stopReason !== 'cancelled' && this.reportTurns.has(turnId)) this.recordProgress(thread.id, turnId);
@@ -3351,8 +3926,9 @@ export class ThreadManager {
     } catch (err) {
       finalStatus = 'error';
       const message = err instanceof Error ? err.message : String(err);
-      const exhausted = this.adapters.get(thread.agent)?.planExhausted?.(message);
-      this.emitThreadEvent(thread.id, turnId, 'turn.error', { message, ...(exhausted ? { code: 'plan_exhausted' } : {}) });
+      const adapter = this.adapters.get(thread.agent);
+      const code = adapter?.sessionInUse?.(message) ? 'session_in_use' : adapter?.planExhausted?.(message) ? 'plan_exhausted' : undefined;
+      this.emitThreadEvent(thread.id, turnId, 'turn.error', { message, ...(code ? { code } : {}) });
       await this.dropSession(thread.id, 'turn_error');
     } finally {
       this.cancelApprovals(thread.id, turnId);
@@ -3405,10 +3981,7 @@ export class ThreadManager {
         // The agent said where the work stands: with auto-advance on, an external wait or unfinished
         // work arms the hub to nudge the thread on by itself (it re-checks all facts itself).
         this.autoAdvance.settled(thread.id, turnId);
-        // Quota is closing in but the handover did not move the work: shrink the context while the
-        // account can still answer, so the rest of the window is not spent re-reading it.
-        if (settled !== 'moved') void this.autoCompact.settled(thread.id, turnId).catch(() => undefined);
-        this.startNextQueued(thread.id);
+        if (failed?.data.code !== 'plan_exhausted' || settled === 'moved') this.startNextQueued(thread.id);
       }
     }
   }
@@ -3610,14 +4183,17 @@ export class ThreadManager {
   }
 
   private sessionOptions(thread: SessionContext, signal?: AbortSignal): StartOptions {
+    const ephemeral = this.backgroundThreads.has(thread.id);
     return {
       signal,
+      ...(ephemeral ? { ephemeral: true } : {}),
+      ...(!ephemeral && thread.title && thread.title !== 'New thread' ? { title: thread.title } : {}),
       borrowedTool: this.borrowing?.toolForThread(thread.id),
-      coordinationEnv: this.backgroundThreads.has(thread.id) ? {} : { ...this.coordination?.environment(thread.id), ...this.borrowing?.environment(thread.id), ...this.personal.environment(thread.id, thread.cwd) },
+      coordinationEnv: ephemeral ? {} : { ...this.coordination?.environment(thread.id), ...this.borrowing?.environment(thread.id), ...this.personal.environment(thread.id, thread.cwd) },
       cwd: thread.cwd,
-      resumeId: thread.agentSessionId ?? undefined,
+      resumeId: ephemeral ? undefined : thread.agentSessionId ?? undefined,
       onSessionId: (id) => {
-        if (!id || !this.store.getThread(thread.id)) return;
+        if (!id || ephemeral || !this.store.getThread(thread.id)) return;
         this.store.updateThread(thread.id, { agentSessionId: id });
         this.emitThreadEvent(thread.id, null, 'thread.updated', {});
       },
@@ -3635,12 +4211,8 @@ export class ThreadManager {
         this.store.updateThread(thread.id, { workMode });
         this.emitThreadEvent(thread.id, null, 'thread.updated', {});
       },
-      ...(this.adapters.get(thread.agent)?.normalizeModel
-        ? (() => {
-            const normalized = this.adapters.get(thread.agent)!.normalizeModel!(thread.model, thread.effort);
-            return { model: normalized.model ?? undefined, effort: normalized.effort ?? undefined };
-          })()
-        : { model: thread.model ?? undefined, effort: (thread.effort ?? undefined) as EffortLevel | undefined }),
+      model: thread.model ?? undefined,
+      effort: (thread.effort ?? undefined) as EffortLevel | undefined,
     };
   }
 
@@ -3734,7 +4306,7 @@ export class ThreadManager {
     this.personalScopes.set(thread.id, personalScope);
     this.sessions.set(thread.id, session);
     this.sessionAdapters.set(thread.id, adapter);
-    if (session.agentSessionId && session.agentSessionId !== thread.agentSessionId) {
+    if (!this.backgroundThreads.has(thread.id) && session.agentSessionId && session.agentSessionId !== thread.agentSessionId) {
       this.store.updateThread(thread.id, { agentSessionId: session.agentSessionId });
     }
     return session;
@@ -3873,9 +4445,12 @@ export class ThreadManager {
           this.approvals.set(approvalId, {
             threadId,
             turnId,
+            title: req.title,
+            options: req.options,
             optionIds: req.options.map((o) => o.optionId),
-            resolve: (decision) => {
-              this.emitThreadEvent(threadId, turnId, 'approval.resolved', { approvalId, decision });
+            toolCall: req.toolCall,
+            resolve: (decision, answeredBy) => {
+              this.emitThreadEvent(threadId, turnId, 'approval.resolved', { approvalId, decision, ...(answeredBy ? { answeredBy } : {}) });
               resolve(decision);
             },
           });

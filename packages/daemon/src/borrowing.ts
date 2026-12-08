@@ -8,7 +8,7 @@ import { sniffImageType } from './attachments.js';
 import { turnAnswer } from './coordination.js';
 import { HttpError } from './errors.js';
 import type { StoredEvent } from './events.js';
-import type { InjectionGate } from './injections.js';
+import type { HostRegistry } from './hosts.js';
 import { turnOutcome } from './lifecycle.js';
 import type { PersonalBrowser } from './personal-browser.js';
 import { signalArchiveKey } from './personal.js';
@@ -45,6 +45,8 @@ export class BorrowingService {
   private stopped = false;
   /** The person's own browser, which agents drive directly with agent-browser. */
   browser?: PersonalBrowser;
+  /** Registered remote machines reachable over the hub's relay. */
+  hosts?: HostRegistry;
 
   constructor(
     private readonly store: Store,
@@ -83,13 +85,6 @@ export class BorrowingService {
     const id = this.byThread.get(threadId);
     const job = id ? this.store.toolJobs.get(id) : undefined;
     return job ? this.tool(job.tool).spec.name : undefined;
-  }
-
-  /** A discovery hint the agent reads once (see injections.ts); schemas and the Skill stay out of context. */
-  instructions(threadId: string, text: string, gate?: InjectionGate): string {
-    if (this.byThread.has(threadId) || (!this.browser && ![...this.adapters.values()].some(a => a.borrowedTools?.length))) return text;
-    const block = '<calli-tools>可按需借用其他 Agent 的能力：calli tools search 关键词。用 calli tools skill 读取使用说明。</calli-tools>';
-    return gate?.('tools', block) === false ? text : `${text}\n\n${block}`;
   }
 
   caller(key: string): string {
@@ -141,6 +136,16 @@ export class BorrowingService {
     switch (input.op) {
       case 'preview.note': return this.manager.previewNotes.read(owner, input.id, true);
       case 'references.read': return this.manager.references.read(owner, input);
+      case 'history':
+      case 'handover':
+      case 'related':
+      case 'related.answer':
+      case 'related.say':
+      case 'related.spawn':
+      case 'related.takeover':
+      case 'related.stop':
+      case 'related.watch':
+      case 'related.finish': return this.manager.references.command(owner, input);
       case 'signals.show': {
         if (owner === 'operator') throw new HttpError(403, 'signals require thread-scoped credentials');
         return this.scopedSignal(owner, signalArchiveKey(input.key));
@@ -181,6 +186,27 @@ export class BorrowingService {
         return { cdp: `http://127.0.0.1:${port}`, port, agentBrowser: status.agentBrowser };
       }
       case 'browser.open': return this.requireBrowser().open(input.url);
+      case 'remote.hosts':
+        return (this.hosts?.list() ?? []).map(h => ({ id: h.id, label: h.label, status: h.status }));
+      case 'remote.exec': {
+        if (!this.hosts) throw new HttpError(503, 'remote machines are not configured on this hub');
+        const machine = typeof input.machine === 'string' ? input.machine.trim() : '';
+        if (!machine || !this.hosts.list().some(h => h.id === machine)) {
+          throw new HttpError(404, `unknown machine; available: ${JSON.stringify(this.hosts.list().map(h => h.id))}`);
+        }
+        if (typeof input.command !== 'string' || !input.command.trim()) throw new HttpError(400, 'command is required');
+        if (input.input !== undefined && typeof input.input !== 'string') throw new HttpError(400, 'input must be a string');
+        let timeoutMs = 60_000;
+        if (input.timeoutMs !== undefined) {
+          const rawTimeout = Number(input.timeoutMs);
+          if (!Number.isFinite(rawTimeout) || rawTimeout < 1_000 || rawTimeout > 300_000) {
+            throw new HttpError(400, 'timeoutMs must be between 1000 and 300000');
+          }
+          timeoutMs = Math.round(rawTimeout);
+        }
+        const result = await this.hosts.exec(machine, input.command, { input: input.input, timeoutMs });
+        return { machine, code: result.code, stdout: result.stdout.toString('base64'), stderr: result.stderr };
+      }
       case 'jobs.get': return this.view(this.owned(owner, input.id));
       case 'jobs.cancel': {
         const job = this.owned(owner, input.id);

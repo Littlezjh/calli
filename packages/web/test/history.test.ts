@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../../daemon/src/store';
-import { buildTimeline, hydrateHistoryFiles, liveWorkFromEvents, type Item, type StoredEvent } from '../src/timeline';
+import { buildTimeline, hydrateHistoryFiles, liveWorkFromEvents, mergeWorkEntries, type Item, type StoredEvent } from '../src/timeline';
 import { historyPage, hydrateWork, mergeHistory, mergeHistoryPage, prependHistory, refreshHistoryPage, watchHistory, type HistoryPage } from '../src/history';
 import type { EventType } from '../../daemon/src/events';
 import type { Api } from '../src/api';
@@ -13,6 +13,8 @@ const visible = (items: Item[]) => items.map(i => i.kind === 'work' ? { kind: i.
   : i.kind === 'changes' ? { kind: i.kind, added: i.added, removed: i.removed, files: i.files.map(f => ({ path: f.path, added: f.added, removed: f.removed })) } : i);
 const thoughts = (item: Extract<Item, { kind: 'work' }> | undefined) =>
   item?.entries.filter(e => e.kind === 'thought').map(e => e.thought.text) ?? [];
+const notes = (item: Extract<Item, { kind: 'work' }> | undefined) =>
+  item?.entries.filter(e => e.kind === 'note').map(e => e.text) ?? [];
 
 const pageEvent = (threadId: string, seq: number): StoredEvent => ({ threadId, seq, turnId: `turn-${seq}`, type: 'turn.started', ts: '', data: { text: `question ${seq}` } });
 
@@ -20,9 +22,9 @@ test('history pages are cached per api, thread and cursor', async () => {
   let calls = 0;
   const api = {
     demo: false,
-    historyPage: async (id: string, before?: number, after?: number, chain?: boolean): Promise<HistoryPage> => {
+    historyPage: async (id: string, before?: number, after?: number): Promise<HistoryPage> => {
       calls++;
-      return { events: [pageEvent(id, calls)], snapshotSeq: calls, nextCursor: before ?? after ?? null, hasOlder: chain === true };
+      return { events: [pageEvent(id, calls)], snapshotSeq: calls, nextCursor: before ?? after ?? null, hasOlder: false };
     },
   } as unknown as Api;
   const first = await historyPage(api, 'thread-a');
@@ -98,6 +100,7 @@ test('projected completed histories have the same visible answers, boundaries, s
       const original = raw.items.find(i => i.kind === 'work' && i.key === `e${work.seq}`);
       assert.equal(loaded?.kind === 'work' && loaded.steps.length, original?.kind === 'work' && original.steps.length);
       assert.deepEqual(thoughts(loaded?.kind === 'work' ? loaded : undefined), thoughts(original?.kind === 'work' ? original : undefined));
+      assert.deepEqual(notes(loaded?.kind === 'work' ? loaded : undefined), notes(original?.kind === 'work' ? original : undefined));
       if (work.turnId === 'cancelled') {
         assert.equal(loaded?.kind === 'work' && loaded.stopped, true);
       }
@@ -144,18 +147,17 @@ test('decision recovery bypasses cached pages and refreshes the compact page cac
   let signal: AbortSignal | undefined;
   const api = {
     demo: false,
-    historyPage: async (_id: string, _before?: number, _after?: number, chain?: boolean, requestSignal?: AbortSignal): Promise<HistoryPage> => {
-      assert.equal(chain, true);
+    historyPage: async (_id: string, _before?: number, _after?: number, requestSignal?: AbortSignal): Promise<HistoryPage> => {
       signal = requestSignal;
       return { events: [pageEvent('th', ++calls)], snapshotSeq: calls, nextCursor: null, hasOlder: false };
     },
   } as unknown as Api;
-  await historyPage(api, 'th', undefined, undefined, true);
-  const fresh = await refreshHistoryPage(api, 'th', true);
+  await historyPage(api, 'th');
+  const fresh = await refreshHistoryPage(api, 'th');
   assert.equal(fresh.snapshotSeq, 2);
   context.mock.timers.tick(20_000);
   assert.equal(signal?.aborted, false, 'the completed refresh clears its timer');
-  assert.equal((await historyPage(api, 'th', undefined, undefined, true)).snapshotSeq, 2);
+  assert.equal((await historyPage(api, 'th')).snapshotSeq, 2);
   assert.equal(calls, 2);
 });
 
@@ -252,5 +254,146 @@ test('reconnect preserves received tool payloads but does not override missed ne
     step = hydrated.items.filter(i => i.kind === 'work').flatMap(i => i.steps)[0];
     assert.ok(step.detail, 'a missed version still requires fetching');
     assert.notEqual(step.output, 'last live output');
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('interrupting a background-timer turn keeps streamed text visible across reload and work hydration', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'calli-cancel-trailing-'));
+  const store = new Store(dir);
+  store.createThread({ id: 'th', agent: 'pi', cwd: dir, title: 'test', permissionMode: 'default', model: null, effort: null });
+  const add = (turnId: string, type: EventType, data: Record<string, unknown>) => store.appendEvent('th', turnId, type, data);
+  try {
+    // Mirrors a schedule-style turn: tool starts, agent prints a full report while waiting, then user cancels.
+    add('t1', 'turn.started', { text: '继续' });
+    add('t1', 'message.delta', { text: '中间进展' });
+    add('t1', 'tool.start', { id: 'sched', kind: 'other', title: 'Run schedule', status: 'in_progress' });
+    add('t1', 'message.delta', { text: '### 现状结论：64/64 推理已冻结' });
+    // Snapshot taken while still running (before cancel) to exercise live folding & cancellation too.
+    const runningPage = await store.history.page('th');
+    const staleWork = runningPage.events.find(e => e.type === 'history.work')!;
+    const staleDetail = await store.history.work('th', 't1', staleWork.seq);
+    const liveCancel = [
+      add('t1', 'tool.end', { id: 'sched', kind: 'other', title: 'Run schedule', status: 'completed' }),
+      add('t1', 'turn.done', { stopReason: 'cancelled' }),
+    ];
+
+    // 1. Live transition from running page to cancelled keeps the trailing report outside WorkGroup.
+    const liveTl = buildTimeline(mergeHistory(runningPage.events, liveCancel));
+    assert.ok(liveTl.items.some(i => i.kind === 'work' && i.stopped));
+    assert.ok(liveTl.items.some(i => i.kind === 'assistant' && i.text === '### 现状结论：64/64 推理已冻结'));
+
+    // 2. Reloaded page + /history/work match raw events identically without dropping or duplicating the report.
+    const reloadedPage = await store.history.page('th');
+    const reloadedTl = buildTimeline(reloadedPage.events);
+    const rawTl = buildTimeline(store.listEvents('th'));
+    assert.deepEqual(visible(reloadedTl.items), visible(rawTl.items));
+    assert.ok(reloadedTl.items.some(i => i.kind === 'assistant' && i.text === '### 现状结论：64/64 推理已冻结'));
+    const reloadedWork = reloadedTl.items.find((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work')!;
+    const detail = await store.history.work('th', 't1', reloadedWork.deferred!.id);
+    const loadedWork = buildTimeline(detail.events).items.find((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work')!;
+    assert.deepEqual(notes(loadedWork), ['中间进展']);
+    assert.equal(loadedWork.steps.length, 1);
+
+    // 3. mergeWorkEntries preserves a pre-snapshot answer folded by a live tool call before work reloads.
+    const liveStep = add('t2', 'turn.started', { text: 'next' });
+    void liveStep;
+    const preSnapshotTool = {
+      threadId: 'th',
+      turnId: 't1',
+      seq: staleDetail.version + 10,
+      type: 'tool.start' as const,
+      ts: '',
+      data: { id: 'after', kind: 'execute', title: 'follow-up', status: 'in_progress' },
+    };
+    const foldedLive = buildTimeline(mergeHistory(runningPage.events, [preSnapshotTool]));
+    const foldedWork = foldedLive.items.find((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work')!;
+    const hydratedStale = buildTimeline(hydrateWork(staleDetail.events, foldedWork.liveEvents ?? [], staleDetail.version))
+      .items.find((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work')!;
+    const mergedEntries = mergeWorkEntries(hydratedStale.entries, foldedWork.entries);
+    assert.deepEqual(
+      mergedEntries.filter(e => e.kind === 'note').map(e => e.text),
+      ['中间进展', '### 现状结论：64/64 推理已冻结'],
+    );
+  } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('supervision.action, silent supervision channel, and answeredBy stay isomorphic across raw, live, reload, and work hydration', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'calli-sup-iso-'));
+  const store = new Store(dir);
+  store.createThread({ id: 'th', agent: 'pi', cwd: dir, title: '主线', permissionMode: 'default', model: null, effort: null });
+  const add = (turnId: string, type: EventType, data: Record<string, unknown>) => store.appendEvent('th', turnId, type, data);
+  try {
+    add('t1', 'turn.started', {
+      text: '<calli-supervision-wake>\ncheck\n</calli-supervision-wake>',
+      displayText: '督办巡检 · 2 个分支',
+      channel: { kind: 'supervise', count: 2, mode: 'watch', label: '督办巡检 · 2 个分支' },
+    });
+    add('t1', 'tool.start', { id: 'call-1', kind: 'execute', title: 'calli related answer', status: 'in_progress' });
+    add('t1', 'tool.end', { id: 'call-1', kind: 'execute', title: 'calli related answer', status: 'completed', output: '{}' });
+    add('t1', 'message.delta', { text: '先巡检分支：' });
+    add('t1', 'supervision.action', {
+      action: 'answer',
+      targetId: 'child-1',
+      targetTitle: '分支 A',
+      requestId: 'req-1',
+      requestKind: 'question',
+      question: '缓存选哪种？',
+      picked: '方案：LRU 内存缓存',
+      allowed: true,
+      reason: '按推荐项选择',
+      at: '2026-12-04T14:00:00.000Z',
+    });
+    const runningPage = await store.history.page('th');
+    const liveTail = [
+      add('t1', 'tool.start', { id: 'call-2', kind: 'execute', title: 'calli related finish', status: 'in_progress' }),
+      add('t1', 'tool.end', { id: 'call-2', kind: 'execute', title: 'calli related finish', status: 'completed', output: '{}' }),
+      add('t1', 'supervision.action', {
+        action: 'branch',
+        targetId: 'child-1',
+        targetTitle: '分支 A',
+        tag: '续接',
+        forkKind: 'handoff',
+        wake: 'continued',
+        at: '2026-12-04T14:00:04.000Z',
+      }),
+      add('t1', 'supervision.action', {
+        action: 'finish',
+        visibility: 'silent',
+        summary: '已代答分支 A 的缓存选型',
+        at: '2026-12-04T14:00:05.000Z',
+      }),
+      add('t1', 'turn.done', { stopReason: 'end_turn' }),
+    ];
+
+    // Also verify supervisor attribution survives projection on child-style resolved events.
+    add('t2', 'turn.started', { text: '子线任务' });
+    add('t2', 'input.request', { inputId: 'in-1', title: '选择', questions: [{ id: 'q1', question: '选啥', options: [{ value: 'a', label: 'A' }] }] });
+    add('t2', 'input.resolved', { inputId: 'in-1', answer: { answers: { q1: ['a'] } }, answeredBy: { kind: 'supervisor', threadId: 'root', title: '主线', reason: '推荐项' } });
+    add('t2', 'approval.request', { approvalId: 'ap-1', title: '运行测试', options: [{ optionId: 'once', name: '允许', kind: 'allow_once' }], toolCall: {} });
+    add('t2', 'approval.resolved', { approvalId: 'ap-1', decision: { optionId: 'once' }, answeredBy: { kind: 'supervisor', threadId: 'root', title: '主线', reason: '本地单测' } });
+    add('t2', 'turn.done', { stopReason: 'end_turn' });
+
+    const liveMerged = buildTimeline(mergeHistory(runningPage.events, liveTail));
+    const reloadedPage = await store.history.page('th');
+    const reloadedTl = buildTimeline(reloadedPage.events);
+    const rawTl = buildTimeline(store.listEvents('th'));
+
+    assert.deepEqual(visible(reloadedTl.items), visible(rawTl.items));
+    const t1Reloaded = visible(reloadedTl.items.filter(i => i.turnId === 't1'));
+    const t1Live = visible(liveMerged.items.filter(i => i.turnId === 't1'));
+    assert.deepEqual(t1Live, t1Reloaded);
+
+    const work = reloadedTl.items.find((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work' && i.turnId === 't1')!;
+    const workDetail = await store.history.work('th', 't1', work.deferred!.id);
+    const hydratedWork = buildTimeline(workDetail.events).items.find((i): i is Extract<Item, { kind: 'work' }> => i.kind === 'work')!;
+    assert.equal(hydratedWork.steps.length, 2);
+
+    const inputItem = reloadedTl.items.find((i): i is Extract<Item, { kind: 'input' }> => i.kind === 'input')!;
+    assert.equal(inputItem.answeredBy?.kind, 'supervisor');
+    assert.equal(inputItem.answeredBy?.reason, '推荐项');
+
+    const approvalItem = reloadedTl.items.find((i): i is Extract<Item, { kind: 'approval' }> => i.kind === 'approval')!;
+    assert.equal(approvalItem.answeredBy?.kind, 'supervisor');
+    assert.equal(approvalItem.answeredBy?.reason, '本地单测');
   } finally { store.close(); rmSync(dir, { recursive: true, force: true }); }
 });

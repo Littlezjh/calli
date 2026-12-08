@@ -4,16 +4,19 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { startDaemon, openUi, api, launchBrowser, repoRoot } from '../harness.mjs';
 
-/** The desktop dock opens by itself; the phone sheet and a reopened panel need the button. */
-async function openOverview(page) {
-  if (!(await page.locator('.overview-panel').count())) await page.locator('.topbar-overview').click();
+/** The desktop dock opens from the right-edge rail; the phone sheet opens from the top bar. */
+async function openOverview(page, mobile) {
+  if (!(await page.locator('.overview-panel').count())) {
+    if (mobile) await page.locator('.topbar-overview').click();
+    else await page.locator('.right-rail-overview').click();
+  }
   await page.locator('.overview-panel').waitFor();
 }
 
-/** The standing panel's switch closes it; the phone sheet closes from Escape. */
+/** The standing panel closes from its own close button; the phone sheet closes from Escape. */
 async function closeOverview(page, mobile) {
   if (mobile) await page.keyboard.press('Escape');
-  else await page.locator('.topbar-overview').click();
+  else await page.locator('.overview-panel .overview-close').click();
   await page.locator('.overview-panel').waitFor({ state: 'detached' });
 }
 
@@ -39,13 +42,15 @@ test('the newest plan lives in the overview panel, opens to the whole list, and 
         await page.locator('.composer textarea').fill('longplan tool slow');
         await page.getByRole('button', { name: '发送', exact: true }).click();
 
-        // On a desktop the plan is no longer a top-bar button of its own: it is one group of the
-        // overview. A phone keeps the ring button it had, beside the overview.
-        await page.locator('.topbar-overview').waitFor();
-        if (mobile) await page.locator('.topbar-plan').waitFor();
-        else assert.equal(await page.locator('.topbar-plan').count(), 0, 'no separate plan button on the desktop');
-        // A desktop panel stands open by itself; a phone opens its sheet from the button.
-        await openOverview(page);
+        // On a desktop the overview lives in the right-edge rail; a phone keeps topbar overview + plan.
+        if (mobile) {
+          await page.locator('.topbar-overview').waitFor();
+          await page.locator('.topbar-plan').waitFor();
+        } else {
+          await page.locator('.right-rail').waitFor();
+          assert.equal(await page.locator('.topbar-plan').count(), 0, 'no separate plan button on the desktop');
+        }
+        await openOverview(page, mobile);
         const panel = page.locator('.overview-panel');
         await panel.waitFor();
         // A dock already open before the plan arrived keeps its frame. Its fixed footer
@@ -65,7 +70,7 @@ test('the newest plan lives in the overview panel, opens to the whole list, and 
         // Stopped: nothing is in progress any more.
         await closeOverview(page, mobile);
         await page.getByRole('button', { name: '停止', exact: true }).click();
-        await openOverview(page);
+        await openOverview(page, mobile);
         await panel.locator('.overview-plan .plan-entry.active').waitFor({ state: 'detached' });
         await closeOverview(page, mobile);
 
@@ -73,7 +78,7 @@ test('the newest plan lives in the overview panel, opens to the whole list, and 
         await page.locator('.composer textarea').fill('hello');
         await page.getByRole('button', { name: '发送', exact: true }).click();
         await page.locator('.plan-toggle').filter({ hasText: '计划 1/5' }).waitFor();
-        await openOverview(page);
+        await openOverview(page, mobile);
         assert.equal(await panel.locator('.overview-plan').count(), 0, 'the old plan is not shown twice');
         await closeOverview(page, mobile);
         assert.deepEqual(errors, []);

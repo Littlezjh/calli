@@ -89,3 +89,13 @@ export function commandDraft(name: string, text: string, commands: SlashCommand[
     ? text.slice(prefix[0].length) : text;
   return `/${name.replace(/^\//, '')} ${body}`;
 }
+
+/**
+ * What the command typed so far still expects, shown greyed after the text until the first
+ * argument is typed. Empty when nothing should show.
+ */
+export function commandArgHint(text: string, commands: SlashCommand[]): string {
+  const typed = /^\/(\S+) ?$/.exec(text);
+  if (!typed) return '';
+  return commands.find(c => c.name.replace(/^\//, '') === typed[1])?.hint?.trim() ?? '';
+}

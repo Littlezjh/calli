@@ -2,9 +2,10 @@
  * Turns the daemon's event log into the items the thread view renders.
  * Pure: no React, no I/O, so it can be unit-tested directly.
  */
+import type { ContextReference } from './context-references';
 import { diffStats } from './diff';
 import { IMAGE_FILE, relativePath } from './paths';
-import type { TurnChannel, TurnPart, VideoRef } from './api';
+import type { SupervisorAttribution, TurnChannel, TurnPart, VideoRef } from './api';
 import { formatDate, formatList, t } from './i18n';
 import { withVoiceItems, type VoiceTranscript } from './voice-timeline';
 
@@ -134,7 +135,7 @@ export function coordinationNote(shown: string): { note: CoordinationNote; text:
 export function deliveredPreview(text: string): string {
   return text
     .split('\n')
-    .map((line) => line.replace(/^\s*(#{1,6}|[-*+>]|\d+\.)\s+/, '').replace(/[*_`]/g, '').trim())
+    .map((line) => line.replace(/^\s*(#{1,6}|[-*+>]|\d+\.)\s+/, '').replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_`]/g, '').trim())
     // The report's own bookkeeping — tables, rules, the [进度] line — is not its words.
     .filter((line) => line && !line.startsWith('|') && !/^[-=]+$/.test(line) && !line.startsWith('[进度]'))
     .slice(0, 3)
@@ -199,7 +200,142 @@ export function withoutProgress(text: string): string {
     .trim();
 }
 
-export type { TurnChannel, TurnPart };
+export type { SupervisorAttribution, TurnChannel, TurnPart };
+
+export type SupervisionAction =
+  | {
+      action: 'answer';
+      targetId: string;
+      targetTitle: string;
+      requestId: string;
+      requestKind: 'approval' | 'question' | 'plan';
+      question: string;
+      picked: string;
+      allowed?: boolean;
+      reason: string;
+      at: string;
+    }
+  | {
+      action: 'say';
+      targetId: string;
+      targetTitle: string;
+      interrupted: boolean;
+      text: string;
+      at: string;
+    }
+  | {
+      action: 'stop';
+      targetId: string;
+      targetTitle: string;
+      at: string;
+    }
+  | {
+      action: 'watch';
+      active: boolean;
+      mode?: 'watch' | 'loop';
+      intervalMinutes?: number | null;
+      goal?: string | null;
+      nextAt?: string | null;
+      at: string;
+    }
+  | {
+      action: 'finish';
+      visibility: 'silent' | 'user';
+      summary: string;
+      at: string;
+    }
+  | {
+      action: 'branch';
+      targetId: string;
+      targetTitle: string;
+      tag?: string | null;
+      forkKind?: 'fork' | 'handoff' | 'ask' | null;
+      wake: 'created' | 'continued' | 'resumed';
+      at: string;
+    };
+
+function parseAnsweredBy(raw: unknown): SupervisorAttribution | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const { kind, threadId, title, reason } = raw as Record<string, unknown>;
+  if (kind !== 'supervisor' || typeof threadId !== 'string' || !threadId) return undefined;
+  return {
+    kind: 'supervisor',
+    threadId,
+    title: typeof title === 'string' && title ? title : threadId,
+    ...(typeof reason === 'string' && reason.trim() ? { reason: reason.trim() } : {}),
+  };
+}
+
+function parseSupervisionAction(raw: unknown, fallbackTs: string): SupervisionAction | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const d = raw as Record<string, unknown>;
+  const at = typeof d.at === 'string' && d.at ? d.at : fallbackTs;
+  switch (d.action) {
+    case 'answer':
+      if (typeof d.targetId !== 'string') return null;
+      return {
+        action: 'answer',
+        targetId: d.targetId,
+        targetTitle: typeof d.targetTitle === 'string' && d.targetTitle ? d.targetTitle : d.targetId,
+        requestId: typeof d.requestId === 'string' ? d.requestId : '',
+        requestKind: d.requestKind === 'approval' || d.requestKind === 'plan' ? d.requestKind : 'question',
+        question: typeof d.question === 'string' ? d.question : '',
+        picked: typeof d.picked === 'string' ? d.picked : '',
+        ...(typeof d.allowed === 'boolean' ? { allowed: d.allowed } : {}),
+        reason: typeof d.reason === 'string' ? d.reason : '',
+        at,
+      };
+    case 'say':
+      if (typeof d.targetId !== 'string') return null;
+      return {
+        action: 'say',
+        targetId: d.targetId,
+        targetTitle: typeof d.targetTitle === 'string' && d.targetTitle ? d.targetTitle : d.targetId,
+        interrupted: d.interrupted === true,
+        text: typeof d.text === 'string' ? d.text : '',
+        at,
+      };
+    case 'stop':
+      if (typeof d.targetId !== 'string') return null;
+      return {
+        action: 'stop',
+        targetId: d.targetId,
+        targetTitle: typeof d.targetTitle === 'string' && d.targetTitle ? d.targetTitle : d.targetId,
+        at,
+      };
+    case 'watch':
+      return {
+        action: 'watch',
+        active: d.active === true,
+        ...(d.mode === 'watch' || d.mode === 'loop' ? { mode: d.mode } : {}),
+        ...(typeof d.intervalMinutes === 'number' || d.intervalMinutes === null ? { intervalMinutes: d.intervalMinutes as number | null } : {}),
+        ...(typeof d.goal === 'string' || d.goal === null ? { goal: d.goal as string | null } : {}),
+        ...(typeof d.nextAt === 'string' || d.nextAt === null ? { nextAt: d.nextAt as string | null } : {}),
+        at,
+      };
+    case 'finish':
+      if (d.visibility !== 'silent' && d.visibility !== 'user') return null;
+      return {
+        action: 'finish',
+        visibility: d.visibility,
+        summary: typeof d.summary === 'string' ? d.summary : '',
+        at,
+      };
+    case 'branch':
+      if (typeof d.targetId !== 'string') return null;
+      return {
+        action: 'branch',
+        targetId: d.targetId,
+        targetTitle: typeof d.targetTitle === 'string' && d.targetTitle ? d.targetTitle : d.targetId,
+        tag: typeof d.tag === 'string' && d.tag.trim() ? d.tag.trim() : null,
+        forkKind: d.forkKind === 'fork' || d.forkKind === 'handoff' || d.forkKind === 'ask' ? d.forkKind : null,
+        wake: d.wake === 'continued' || d.wake === 'resumed' ? d.wake : 'created',
+        at,
+      };
+    default:
+      return null;
+  }
+}
 
 function turnPart(raw: unknown): TurnPart | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -211,31 +347,40 @@ function turnPart(raw: unknown): TurnPart | null {
 
 export function turnChannel(raw: unknown): TurnChannel | null {
   if (!raw || typeof raw !== 'object') return null;
-  const { kind, count, parts: rawParts } = raw as Record<string, unknown>;
+  const { kind, count, parts: rawParts, mode, label } = raw as Record<string, unknown>;
   if (typeof kind !== 'string' || !kind) return null;
   const parts = Array.isArray(rawParts) ? rawParts.map(turnPart).filter((part): part is TurnPart => part !== null) : [];
   // A batch that cannot say what it holds is shown as a plain message, so a person's words never turn into a quiet line.
   if (kind === 'mixed' && !parts.length) return null;
-  return { kind, count: typeof count === 'number' && Number.isFinite(count) ? count : 0, ...(parts.length ? { parts } : {}) };
+  return {
+    kind,
+    count: typeof count === 'number' && Number.isFinite(count) ? count : 0,
+    ...(parts.length ? { parts } : {}),
+    ...(mode === 'watch' || mode === 'loop' ? { mode } : {}),
+    ...(typeof label === 'string' && label.trim() ? { label: label.trim() } : {}),
+  };
 }
 
 /** The quiet line for what a channel brought; null for a channel this client has no words for. */
-export function channelLabel(kind: string, count: number): string | null {
+export function channelLabel(kind: string, count: number, label?: string): string | null {
   if (kind === 'lark') return t('view.channelLark', count);
   if (kind === 'worker') return t('view.channelWorker', count);
   if (kind === 'meeting-prep') return t('view.channelMeetingPrep', count);
+  if (kind === 'supervise') return label?.trim() || t('supervise.channelWake', count);
   return null;
 }
 
 /** What a channel turn shows, in order: a person's words stay words, the rest are quiet lines. */
 export function channelRows(channel: TurnChannel, text: string): Array<{ kind: 'person' | 'note'; text: string }> {
   if (channel.parts) return channel.parts.map(part => part.kind === 'person' ? { kind: 'person', text: part.text } : { kind: 'note', text: channelLabel(part.kind, part.count) ?? '' });
-  return [{ kind: 'note', text: channelLabel(channel.kind, channel.count) ?? text }];
+  return [{ kind: 'note', text: channelLabel(channel.kind, channel.count, channel.label) ?? text }];
 }
 
 export type Item =
   | { kind: 'handover-summary'; key: string; turnId: string; target: string; done: boolean; version: number }
   | { kind: 'notice'; key: string; turnId: string; text: string; confirmation: boolean }
+  /** A notice from the agent program, not the model's answer; `warning` is the level that wants attention. */
+  | { kind: 'agent-warning'; key: string; turnId: string; text: string; warning: boolean }
   | { kind: 'model-switch'; key: string; turnId: string; model: string; previous: string; reason: string }
   | { kind: 'quota-resume'; key: string; turnId: string | null; resetsAt?: string }
   | { kind: 'turn-retry'; key: string; turnId: string | null; attempt: number; max: number }
@@ -244,9 +389,11 @@ export type Item =
    * A question or plan approval the agent asked. `ended` on a cancelled answer means the turn ran
    * out under it (stopped, failed), not that the user chose to leave it unanswered.
    */
-  | { kind: 'input'; key: string; turnId: string; inputId: string; title: string; inputKind?: string; plan?: string; questions: import('./api').UserQuestion[]; answer: import('./api').UserInputAnswer | { cancelled: true; ended: true } | null; auto?: boolean }
+  | { kind: 'input'; key: string; turnId: string; inputId: string; title: string; inputKind?: string; plan?: string; questions: import('./api').UserQuestion[]; answer: import('./api').UserInputAnswer | { cancelled: true; ended: true } | null; auto?: boolean; answeredBy?: SupervisorAttribution }
+  /** Structured topic main-chat supervision event (auto-answer, push instruction, watch toggle, silent finish). */
+  | { kind: 'supervision'; key: string; turnId: string; data: SupervisionAction }
   | { kind: 'voice-recap'; key: string; turnId: null; sessionId: string; seconds: number; count: number }
-  | { kind: 'user'; voice?: boolean; background?: boolean; streaming?: boolean; handoverCollapsed?: boolean; workMode?: string; key: string; turnId: string; text: string; images: ImageRef[]; videos?: VideoRef[]; fromTerminal?: boolean; scheduled?: boolean; coordination?: CoordinationNote; channel?: TurnChannel }
+  | { kind: 'user'; voice?: boolean; background?: boolean; streaming?: boolean; optimistic?: boolean; handoverCollapsed?: boolean; workMode?: string; key: string; turnId: string; text: string; images: ImageRef[]; videos?: VideoRef[]; fromTerminal?: boolean; scheduled?: boolean; coordination?: CoordinationNote; channel?: TurnChannel }
   /** The turn's answer: the text after everything the agent did. */
   | { kind: 'assistant'; key: string; turnId: string; text: string; done: boolean }
   /**
@@ -259,6 +406,7 @@ export type Item =
       liveEvents?: StoredEvent[];
       count?: number;
       files?: Array<{ path: string; added: number; removed: number; detail: DetailRef }>;
+      images?: string[];
       key: string;
       turnId: string;
       entries: WorkEntry[];
@@ -289,6 +437,8 @@ export type Item =
       diffs: FileDiff[];
       /** The shell command about to run, when the request is for one. */
       command: string | null;
+      /** Present when a supervising main conversation answered this approval. */
+      answeredBy?: SupervisorAttribution;
     }
   /** The agent's task list for a turn. Later updates replace the entries in place. */
   | { kind: 'plan'; key: string; turnId: string; entries: PlanEntry[]; done: boolean }
@@ -297,7 +447,7 @@ export type Item =
   /** The row under a finished answer. `text` is what "copy" copies; `at` is when the turn ended, where the hub saw it end. */
   | { kind: 'actions'; key: string; turnId: string; text: string; at?: string }
   /** `planExhausted`: the agent's account ran out of usage, so another agent can be asked to take over. */
-  | { kind: 'error'; key: string; turnId: string | null; message: string; summary?: string; planExhausted?: boolean; /** Raw provider text, rendered only when details are opened. */ detail?: string }
+  | { kind: 'error'; key: string; turnId: string | null; message: string; summary?: string; sessionInUse?: boolean; planExhausted?: boolean; /** Raw provider text, rendered only when details are opened. */ detail?: string }
   /** Where a fork begins: above it is the conversation it was copied from, below it its own. `branch` when it got a worktree. */
   | { kind: 'fork'; key: string; turnId: null; branch?: string };
 
@@ -306,6 +456,7 @@ export type Item =
  * way out; anything else is shown as the agent reported it.
  */
 export function errorText(data: Record<string, any>): string {
+  if (data.code === 'session_in_use') return t('composer.sessionInUseTitle');
   if (data.code === 'interrupted') return t('timeline.error.interrupted');
   if (data.code === 'plan_exhausted') return t('timeline.error.planExhausted', String(data.message ?? '').replace(/^Internal error:\s*/, ''));
   if (data.code === 'permission_refused') {
@@ -362,17 +513,59 @@ export function withQuote(quote: string, body: string): string {
   return rest ? `${quoted}\n\n${rest}` : quoted;
 }
 
-/** A passage picked out of the conversation to talk about, with what the user says about it. */
+/** An image quoted out of the conversation to refer to in the next message. */
+export type NoteImage =
+  | { kind: 'file'; path: string }
+  | { kind: 'attachment'; id: string }
+  | { kind: 'url'; url: string };
+
+const ATTACHMENT_IMAGE = /^attachment:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+export function formatNoteImage(image: NoteImage): string {
+  return image.kind === 'attachment' ? `attachment:${image.id}` : image.kind === 'url' ? image.url : image.path;
+}
+
+export function parseNoteImage(raw: string): NoteImage | undefined {
+  const value = raw.trim();
+  if (!value) return undefined;
+  const att = ATTACHMENT_IMAGE.exec(value);
+  if (att) return { kind: 'attachment', id: att[1] };
+  if (/^https?:\/\//i.test(value)) return { kind: 'url', url: value };
+  return { kind: 'file', path: value };
+}
+
+export function noteImageKey(image: NoteImage): string {
+  return `${image.kind}:${formatNoteImage(image)}`;
+}
+
+export function noteImageLabel(image: NoteImage, fallback = 'image'): string {
+  if (image.kind === 'attachment') return fallback;
+  if (image.kind === 'url') {
+    try {
+      const last = new URL(image.url).pathname.split('/').filter(Boolean).pop();
+      return last ? decodeURIComponent(last) : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+  return image.path.split(/[\\/]/).pop()?.trim() || fallback;
+}
+
+/** A passage or image picked out of the conversation to talk about, with what the user says about it. */
 export interface Note {
   quote: string;
-  /** Optional: a passage can go along on its own. */
+  /** Optional: a passage or image can go along on its own. */
   comment: string;
   /** The thread-relative path the passage was picked out of, when it is a file's text. Parsed by
    * the agent as the 文件： line, so the note can be found in the file without line numbers. */
   file?: string;
+  /** An image quoted out of the conversation, serialised as the 图片： line. */
+  image?: NoteImage;
   /** The earlier conversation of a handover chain the passage was picked out of. The agent cannot
    * see that one, so the note says where to read it; the person sees the note as any other. */
   source?: NoteSource;
+  /** The visible note owns this permission; it is not kept as an unrelated hidden attachment. */
+  reference?: ContextReference;
 }
 
 /** Where a passage came from: the earlier part of a handover chain, or (`elsewhere`) another thread. */
@@ -380,6 +573,7 @@ export interface NoteSource { threadId: string; turnId: string; elsewhere?: bool
 
 const NOTE_HEAD = /^\[注释 (\d+)\]$/;
 const NOTE_FILE = '文件：';
+const NOTE_IMAGE = '图片：';
 const NOTE_COMMENT = '评论：';
 const NOTE_ELSEWHERE = '另一个会话';
 const NOTE_SOURCE_LINE = /^来源：(交接前的会话|另一个会话)，原文和上下文用 calli history (\S+) --turn (\S+) 读$/;
@@ -391,6 +585,7 @@ const sourceLine = (source: NoteSource) => `来源：${source.elsewhere ? NOTE_E
  *
  *   [注释 1]
  *   文件：writing/题目.md
+ *   图片：docs/metrics/overview-q4.png
  *   来源：交接前的会话，原文和上下文用 calli history THREAD --turn TURN 读
  *   > the passage
  *   评论：what the user says about it
@@ -399,13 +594,22 @@ const sourceLine = (source: NoteSource) => `来源：${source.elsewhere ? NOTE_E
  */
 export function withNotes(notes: Note[], body: string): string {
   const blocks = notes.map((note, i) => {
-    const quoted = note.quote
-      .trim()
-      .split('\n')
-      .map((line) => `> ${line}`.trimEnd())
-      .join('\n');
+    const trimmed = note.quote.trim();
+    const quoted = trimmed
+      ? trimmed
+          .split('\n')
+          .map((line) => `> ${line}`.trimEnd())
+          .join('\n')
+      : '';
     const comment = note.comment.trim().replace(/\s*\n\s*/g, ' ');
-    return [`[注释 ${i + 1}]`, ...(note.file ? [NOTE_FILE + note.file] : []), ...(note.source ? [sourceLine(note.source)] : []), quoted, ...(comment ? [NOTE_COMMENT + comment] : [])].join('\n');
+    return [
+      `[注释 ${i + 1}]`,
+      ...(note.file ? [NOTE_FILE + note.file] : []),
+      ...(note.image ? [NOTE_IMAGE + formatNoteImage(note.image)] : []),
+      ...(note.source ? [sourceLine(note.source)] : []),
+      ...(quoted ? [quoted] : []),
+      ...(comment ? [NOTE_COMMENT + comment] : []),
+    ].join('\n');
   });
   const rest = body.trim();
   return [...blocks, ...(rest ? [rest] : [])].join('\n\n');
@@ -423,13 +627,15 @@ export function splitNotes(text: string): { notes: Note[]; body: string } {
     i += 1;
     let file: string | undefined;
     if (i < lines.length && lines[i].startsWith(NOTE_FILE)) file = lines[i++].slice(NOTE_FILE.length).trim() || undefined;
+    let image: NoteImage | undefined;
+    if (i < lines.length && lines[i].startsWith(NOTE_IMAGE)) image = parseNoteImage(lines[i++].slice(NOTE_IMAGE.length));
     const found = i < lines.length ? NOTE_SOURCE_LINE.exec(lines[i]) : null;
     if (found) i += 1;
     const quoted: string[] = [];
     while (i < lines.length && lines[i].startsWith('>')) quoted.push(lines[i++].replace(/^>\s?/, ''));
     let comment = '';
     if (i < lines.length && lines[i].startsWith(NOTE_COMMENT)) comment = lines[i++].slice(NOTE_COMMENT.length).trim();
-    notes.push({ quote: quoted.join('\n').trim(), comment, ...(file ? { file } : {}), ...(found ? { source: { threadId: found[2], turnId: found[3], ...(found[1] === NOTE_ELSEWHERE ? { elsewhere: true } : {}) } } : {}) });
+    notes.push({ quote: quoted.join('\n').trim(), comment, ...(file ? { file } : {}), ...(image ? { image } : {}), ...(found ? { source: { threadId: found[2], turnId: found[3], ...(found[1] === NOTE_ELSEWHERE ? { elsewhere: true } : {}) } } : {}) });
     end = i;
   }
   if (notes.length === 0) return { notes, body: text };
@@ -560,7 +766,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
   };
 
   /** Ends the open turn's items. A turn that ended gets its duration; one that was cut off keeps its last sign of life. */
-  const closeTurn = (endedAt?: string) => {
+  const closeTurn = (endedAt?: string, keepNotes = false) => {
     const { answer, plan } = open;
     // A card that asked the user something ended the block above it, so a turn can hold several
     // work blocks. All of them are finished here; only the last can hand its closing remark over
@@ -576,7 +782,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
       if (endedAt) work.endedAt = endedAt;
     }
     const last = works.at(-1);
-    if (last && !answer && !last.stopped) {
+    if (last && !answer && !last.stopped && !keepNotes) {
       // A turn whose last act was a tool call still said something: its last remark is the answer.
       const noteAt = last.entries.map((e) => e.kind).lastIndexOf('note');
       if (noteAt >= 0) {
@@ -616,9 +822,19 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
       continue;
     }
     if (ev.type === 'agent.notice') { items.push({ kind: 'notice', key, turnId: turn, text: String(ev.data.text ?? ''), confirmation: Boolean(ev.data.confirmation) }); continue; }
+    if (ev.type === 'agent.warning') { items.push({ kind: 'agent-warning', key, turnId: turn, text: String(ev.data.text ?? ''), warning: ev.data.level === 'warning' }); continue; }
     if (ev.type === 'handover.model') { items.push({ kind: 'model-switch', key, turnId: turn, model: String(ev.data.model ?? ''), previous: String(ev.data.previous ?? ''), reason: String(ev.data.reason ?? 'near') }); continue; }
     if (ev.type === 'handover.resume') { items.push({ kind: 'quota-resume', key, turnId: turn, ...(ev.data.resetsAt ? { resetsAt: String(ev.data.resetsAt) } : {}) }); continue; }
     if (ev.type === 'turn.retry') { items.push({ kind: 'turn-retry', key, turnId: turn, attempt: Number(ev.data.attempt ?? 1) || 1, max: Number(ev.data.max ?? 1) || 1 }); continue; }
+    if (ev.type === 'supervision.action') {
+      const action = parseSupervisionAction(ev.data, ev.ts);
+      if (action) {
+        // Keep chronological order with streamed text identical to daemon partitionHistory().
+        open.answer = null;
+        items.push({ kind: 'supervision', key, turnId: turn, data: action });
+      }
+      continue;
+    }
     // Keep complete events received after a historical snapshot. They also hydrate deferred
     // entries when expanded, including updates for tools whose starts predate this connection.
     if (ev.type === 'tool.update' || ev.type === 'tool.end') {
@@ -658,6 +874,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
           ...(Array.isArray(ev.data.videos) && ev.data.videos.length ? { videos: ev.data.videos } : {}),
           ...(ev.data.fromTerminal ? { fromTerminal: true } : {}),
           ...(ev.data.scheduled ? { scheduled: true } : {}),
+          ...(ev.data.optimistic ? { optimistic: true } : {}),
           ...(ev.data.source === 'background' ? { background: true } : {}),
           ...(delivered ? { coordination: delivered.note } : {}),
           ...(turnChannel(ev.data.channel) ? { channel: turnChannel(ev.data.channel)! } : {}),
@@ -764,6 +981,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
         block.deferred = { turnId: turn, id: ev.seq, version: ev.data.version };
         block.count = ev.data.count;
         block.files = ev.data.files;
+        if (Array.isArray(ev.data.images) && ev.data.images.length) block.images = ev.data.images;
         block.liveEvents = [...(ev.data.liveEvents ?? [])];
         // A deferred stretch that no turn ending ever closes — events that arrived after their
         // turn's ending — still knows how long it ran; the placeholder carries its last timestamp.
@@ -871,6 +1089,8 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
         for (const it of items) if (it.kind === 'input' && it.inputId === ev.data.inputId) {
           // `reason: 'ended'`: the turn ran out under the question, not that the user skipped it.
           it.answer = ev.data.reason === 'ended' ? { cancelled: true, ended: true } : ev.data.answer;
+          const by = parseAnsweredBy(ev.data.answeredBy);
+          if (by) it.answeredBy = by;
         }
         break;
 
@@ -895,8 +1115,12 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
 
       case 'approval.resolved': {
         const id = String(ev.data.approvalId);
+        const by = parseAnsweredBy(ev.data.answeredBy);
         for (const it of items) {
-          if (it.kind === 'approval' && it.approvalId === id) it.decision = ev.data.decision ?? null;
+          if (it.kind === 'approval' && it.approvalId === id) {
+            it.decision = ev.data.decision ?? null;
+            if (by) it.answeredBy = by;
+          }
         }
         break;
       }
@@ -904,11 +1128,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
       case 'turn.done':
         if (ev.data.stopReason === 'cancelled') {
           stopped.add(turn);
-          if (open.answer?.text.trim()) {
-            // A stopped turn has no final answer. Text produced before the stop is process
-            // output, so keep it under the stopped work disclosure instead of a copyable answer.
-            workBlock(key, ev.ts).stopped = true;
-          } else if (open.work) open.work.stopped = true;
+          if (open.work) open.work.stopped = true;
           else {
             const line: Item = { kind: 'stopped', key, turnId: turn, startedAt: open.startedAt || ev.ts, endedAt: ev.ts, timed: !imported.has(turn) };
             // Above whatever the agent had said, where a work block would stand.
@@ -917,7 +1137,7 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
             else items.push(line);
           }
         }
-        closeTurn(ev.ts);
+        closeTurn(ev.ts, Boolean(ev.data.workDetail));
         finished.set(turn, ev.data.imported || ev.data.fromTerminal ? undefined : ev.ts);
         running = false;
         break;
@@ -927,8 +1147,8 @@ export function buildTimeline(events: StoredEvent[], speech: readonly VoiceTrans
         break;
 
       case 'turn.error':
-        closeTurn(ev.ts);
-        items.push({ kind: 'error', key, turnId: turn, message: errorText(ev.data), summary: errorSummary(ev.data), detail: String(ev.data.message ?? ''), ...(ev.data.code === 'plan_exhausted' ? { planExhausted: true } : {}) });
+        closeTurn(ev.ts, Boolean(ev.data.workDetail));
+        items.push({ kind: 'error', key, turnId: turn, message: errorText(ev.data), summary: errorSummary(ev.data), detail: String(ev.data.message ?? ''), ...(ev.data.code === 'session_in_use' ? { sessionInUse: true } : {}), ...(ev.data.code === 'plan_exhausted' ? { planExhausted: true } : {}) });
         running = false;
         break;
 
@@ -969,7 +1189,7 @@ export function usageSummary(usage: Usage): { percent: number; high: boolean; de
   return { percent, high: percent >= 80, detail: t('timeline.contextUsed', compactTokens(usage.used), compactTokens(usage.size)) + cost };
 }
 
-const MAX_IMAGE_PATHS = 6;
+const MAX_IMAGE_PATHS = 16;
 
 /**
  * Local image files an answer points at: Markdown images, and paths written out in the text.
@@ -1166,6 +1386,33 @@ export function stepCommand(step: Pick<Step, 'kind' | 'input'>): string | null {
   return step.kind === 'execute' && typeof command === 'string' && command.trim() ? command : null;
 }
 
+/** Calls that are about a file, by the kind every adapter reports them in. */
+const FILE_KINDS = new Set(['read', 'edit', 'write', 'create']);
+
+/** A title that is a file's path and nothing else, as the adapters name a call about one file. One with a space in it says something else (`ls src`). */
+const TITLE_IS_PATH = /^(?:\S*\/\S*|\S+\.[A-Za-z0-9]{1,12})$/;
+
+/** The one name among the given ones, when they all say the same thing; several, or none, say nothing. */
+const oneName = (values: unknown[]): string | null => {
+  const named = new Set(values.filter((value): value is string => typeof value === 'string' && value.trim() !== ''));
+  return named.size === 1 ? [...named][0]! : null;
+};
+
+/**
+ * The one file a call read or wrote, when that is exactly one: what its row offers to open.
+ * Best known is the change it shows, then its input. A finished call read back from the hub's
+ * history has neither until its detail is opened: it keeps its title, which the adapters make the
+ * file's path, so that counts where it is one. A call about several files, or none, offers nothing.
+ */
+export function stepFile(step: Pick<Step, 'kind' | 'input' | 'diffs'> & Partial<Pick<Step, 'title' | 'files'>>): string | null {
+  if (!FILE_KINDS.has(step.kind)) return null;
+  const input = (step.input ?? {}) as Record<string, unknown>;
+  const title = step.title?.trim();
+  return oneName([...step.diffs.map((diff) => diff.path), ...(step.files ?? []).map((file) => file.path)])
+    ?? oneName([input.file_path, input.filePath, input.notebook_path])
+    ?? (title && TITLE_IS_PATH.test(title) ? title : null);
+}
+
 /** A row shows timing; failure belongs to the tool's expanded detail, not the conversation. */
 export function stepStatusLabel(step: Step): string {
   if (stepActive(step)) return t('step.running');
@@ -1210,6 +1457,24 @@ export function workSections(entries: WorkEntry[]): WorkSection[] {
     }
     run.entries.push(entry);
     if (entry.kind === 'step') run.steps.push(entry.step);
+  }
+  return out;
+}
+
+const entryIdentity = (entry: WorkEntry): string =>
+  entry.kind === 'step' ? `s:${entry.step.id}` : entry.kind === 'thought' ? `t:${entry.thought.key}` : `${entry.kind}:${entry.key}`;
+
+/** Keep any local note folded from a pre-snapshot answer that a stale work snapshot omitted. */
+export function mergeWorkEntries(loaded: WorkEntry[], local: WorkEntry[]): WorkEntry[] {
+  const missing = local.filter((e) => e.kind === 'note' && !loaded.some((x) => x.kind === 'note' && x.key === e.key));
+  if (!missing.length) return loaded;
+  const out = [...loaded];
+  for (const note of missing) {
+    const next = local.slice(local.indexOf(note) + 1).find((e) => e.kind !== 'note');
+    const nextId = next ? entryIdentity(next) : null;
+    const at = nextId ? out.findIndex((x) => entryIdentity(x) === nextId) : -1;
+    if (at >= 0) out.splice(at, 0, note);
+    else out.push(note);
   }
   return out;
 }
@@ -1337,6 +1602,22 @@ export function turnPreviews(items: Item[]): Map<string, TurnPreview> {
     out.set(group.turnId, { question: question.text.trim(), answer });
   }
   return out;
+}
+
+/**
+ * Whether a work block is followed by later output from the same turn (e.g. a streamed answer,
+ * proposal, plan or subsequent work block). Once later output exists, the trailing thought inside
+ * this work block is already over and must not stay labelled "Thinking".
+ */
+export function workHasFollowingOutput(list: readonly Item[], index: number, turnId: string): boolean {
+  if (!turnId) return false;
+  for (let i = index + 1; i < list.length; i++) {
+    const it = list[i];
+    if (it.turnId !== turnId) continue;
+    if (it.kind === 'assistant' && it.text.trim()) return true;
+    if (it.kind === 'proposal' || it.kind === 'plan' || it.kind === 'work') return true;
+  }
+  return false;
 }
 
 /** The conversation as Markdown, for "copy conversation". Tool output is left out; file changes are listed. */

@@ -1,0 +1,62 @@
+/*
+ * Links and the open button of a tool row, as chosen in docs/design/link-color-playground.html:
+ * blue is for what opens somewhere else, a link is underlined while it is hovered, and the words
+ * and actions of a row stay dark. The link colours are --link and --link-hover at the top of
+ * styles.css.
+ */
+
+@media (hover: hover) {
+  .markdown a:hover,
+  .step-open:hover {
+    color: var(--link-hover);
+  }
+
+  .markdown a:hover {
+    text-decoration: underline;
+    text-decoration-color: var(--link);
+    text-decoration-thickness: 1px;
+    text-underline-offset: 3px;
+  }
+}
+
+/* A tool row's line, in order: what the call was, the way into its file when it is about one, how it went. */
+.step-toggle {
+  display: flex;
+  align-items: center;
+  gap: inherit;
+  align-self: stretch;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  transition: color 0.12s;
+}
+
+/* A row with nothing to show is no control, and is not dimmed as a disabled one either. */
+.step-toggle:disabled {
+  opacity: 1;
+}
+
+.step-open {
+  position: relative;
+  display: grid;
+  place-items: center;
+  align-self: stretch;
+  flex: none;
+  width: 30px;
+  margin: 0 -4px 0 -2px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: none;
+  color: var(--link);
+  transition: color 0.12s;
+}
+
+/* What a failed open says is said leftwards: the button stands at the end of the line. */
+.step-open .file-link-note {
+  right: 0;
+  left: auto;
+}

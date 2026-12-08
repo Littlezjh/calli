@@ -1,0 +1,945 @@
+/*
+ * Flat Desktop Chrome & Lightweight Mobile Surfaces:
+ * - Desktop (>= 900px): full-bleed pure canvas, flat hairline chrome, no floating glass pills or
+ *   heavy cast shadows, quiet sidebar hierarchy, and unobtrusive hover-revealed message actions.
+ * - Mobile (< 900px): pure white / unified dark canvas with restrained lightweight iOS glass pills
+ *   and crisp hairline surfaces, preserving the fixed .status-bar-cap for iOS WebKit sampling.
+ * - Shared content craft: framed rounded Markdown tables with tinted header rows and sharp bubbles.
+ */
+
+/* ---------- Refined lightweight glass tokens (used on mobile and transient overlays) ---------- */
+
+:root {
+  --lg-fill: color-mix(in srgb, var(--surface) 84%, transparent);
+  --lg-composer-fill: color-mix(in srgb, var(--surface) 90%, transparent);
+  --lg-pop-fill: color-mix(in srgb, var(--surface) 92%, transparent);
+  --lg-sheen: none;
+  --lg-rim:
+    inset 0 0 0 1px var(--border),
+    0 2px 10px rgba(24, 24, 27, 0.06);
+  --lg-composer-rim:
+    inset 0 0 0 1px var(--border-strong),
+    0 6px 22px rgba(24, 24, 27, 0.07);
+  --lg-pop-rim:
+    inset 0 0 0 1px var(--border),
+    var(--shadow-pop);
+  --lg-filter: blur(18px) saturate(160%);
+  --lg-composer-filter: blur(20px) saturate(160%);
+  --lg-pop-filter: blur(22px) saturate(160%);
+  --seg-track: var(--hover);
+  --seg-active: var(--surface);
+  --seg-active-rim: var(--border);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --lg-fill: color-mix(in srgb, var(--surface) 78%, transparent);
+    --lg-composer-fill: color-mix(in srgb, var(--surface) 86%, transparent);
+    --lg-pop-fill: color-mix(in srgb, var(--surface) 90%, transparent);
+    --lg-sheen: none;
+    --lg-rim:
+      inset 0 0 0 1px var(--border-strong),
+      0 2px 10px rgba(0, 0, 0, 0.28);
+    --lg-composer-rim:
+      inset 0 0 0 1px var(--border-strong),
+      0 8px 26px rgba(0, 0, 0, 0.36);
+    --lg-pop-rim:
+      inset 0 0 0 1px var(--border-strong),
+      var(--shadow-pop);
+    --seg-track: rgba(0, 0, 0, 0.28);
+    --seg-active: var(--active);
+    --seg-active-rim: var(--border-strong);
+  }
+}
+
+:root[data-theme='dark'],
+[data-theme='dark'] {
+  --lg-fill: color-mix(in srgb, var(--surface) 78%, transparent);
+  --lg-composer-fill: color-mix(in srgb, var(--surface) 86%, transparent);
+  --lg-pop-fill: color-mix(in srgb, var(--surface) 90%, transparent);
+  --lg-sheen: none;
+  --lg-rim:
+    inset 0 0 0 1px var(--border-strong),
+    0 2px 10px rgba(0, 0, 0, 0.28);
+  --lg-composer-rim:
+    inset 0 0 0 1px var(--border-strong),
+    0 8px 26px rgba(0, 0, 0, 0.36);
+  --lg-pop-rim:
+    inset 0 0 0 1px var(--border-strong),
+    var(--shadow-pop);
+  --seg-track: rgba(0, 0, 0, 0.28);
+  --seg-active: var(--active);
+  --seg-active-rim: var(--border-strong);
+}
+
+/* ---------- Shared content craft (desktop + mobile) ---------- */
+
+.bubble {
+  padding: 9px 14px;
+  border-radius: 15px;
+}
+
+/* Framed Markdown tables: full width, subtle outer hairline, tinted header, horizontal scroll when wide. */
+.markdown .md-table-wrap {
+  margin: 0 0 1em;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+}
+
+.markdown .md-table-wrap table {
+  display: table;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+.main.lean .thread .markdown .md-table-wrap,
+.main.lean .thread .markdown .code-block {
+  margin-right: 0;
+}
+
+.main.lean .thread .markdown .md-table-wrap table {
+  width: 100%;
+  max-width: none;
+}
+
+.markdown .md-table-wrap th {
+  padding: 9px 14px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.markdown .md-table-wrap td {
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.markdown .md-table-wrap tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+/* Quiet attention typography: readable emphasis without every row shouting in heavy bold. */
+.thread-row.attention .thread-title {
+  font-weight: 500;
+}
+
+/* ---------- Desktop borderless Linear-style nav & shared borderless workspace filter ---------- */
+
+.sidebar-ws {
+  padding: 2px 0 6px;
+}
+
+.sidebar-ws-pills {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.sidebar-ws-pills::-webkit-scrollbar {
+  display: none;
+}
+
+.sidebar-ws-pill {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 450;
+  white-space: nowrap;
+  transition: background 0.12s, color 0.12s;
+}
+
+.sidebar-ws-pill:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.sidebar-ws-pill.active {
+  background: var(--hover);
+  color: var(--text);
+  font-weight: 600;
+}
+
+:root[data-theme='dark'] .sidebar-ws-pill.active,
+[data-theme='dark'] .sidebar-ws-pill.active {
+  background: var(--active);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .sidebar-ws-pill.active {
+    background: var(--active);
+  }
+}
+
+.sidebar-ws-dot {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--warn);
+}
+
+.compact .sidebar-ws {
+  padding: 4px 0 8px;
+}
+
+.compact .sidebar-ws-pill {
+  height: 32px;
+  padding: 0 11px;
+  font-size: 13px;
+}
+
+/* ---------- Mobile vertical nav & pressed bell button ---------- */
+
+.compact .side-nav {
+  gap: 2px;
+  padding: 2px 0 8px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.compact .side-link {
+  gap: 12px;
+  min-height: 44px;
+  padding: 0 10px;
+  border-radius: 10px;
+  font-size: 15.5px;
+  color: var(--muted);
+}
+
+.compact .side-link > svg {
+  flex: none;
+}
+
+.compact .side-link.active {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.compact .side-nav-row > .side-more {
+  width: 44px;
+  min-height: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 10px;
+}
+
+.compact .sidebar-top-actions .round-btn {
+  width: 40px;
+  height: 40px;
+  color: var(--muted);
+  box-shadow: inset 0 0 0 1px var(--border);
+  transition: transform 0.12s ease, background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.compact .sidebar-top-actions .round-btn:active {
+  transform: translateY(0.5px) scale(0.93);
+}
+
+.compact .sidebar-top-actions .round-btn.activity-btn.on {
+  background: color-mix(in srgb, var(--text) 12%, var(--bg));
+  color: var(--text);
+  box-shadow:
+    inset 0 1.5px 3px rgba(0, 0, 0, 0.16),
+    inset 0 0 0 1px var(--border-strong);
+  transform: translateY(0.5px);
+}
+
+.compact .sidebar-top-actions .round-btn.activity-btn.on svg {
+  fill: currentColor;
+  fill-opacity: 0.18;
+}
+
+:root[data-theme='dark'] .compact .sidebar-top-actions .round-btn.activity-btn.on,
+[data-theme='dark'] .compact .sidebar-top-actions .round-btn.activity-btn.on {
+  background: color-mix(in srgb, var(--text) 16%, var(--bg));
+  box-shadow:
+    inset 0 1.5px 3px rgba(0, 0, 0, 0.45),
+    inset 0 0 0 1px var(--border-strong);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .compact .sidebar-top-actions .round-btn.activity-btn.on {
+    background: color-mix(in srgb, var(--text) 16%, var(--bg));
+    box-shadow:
+      inset 0 1.5px 3px rgba(0, 0, 0, 0.45),
+      inset 0 0 0 1px var(--border-strong);
+  }
+}
+
+/* Desktop topbar project / title breadcrumb (replaces folder icon). */
+.place-icon.place-breadcrumb {
+  width: auto;
+  max-width: 180px;
+  height: 28px;
+  padding: 0 4px;
+  margin-right: -4px;
+  gap: 6px;
+  border-radius: 7px;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 450;
+}
+
+.place-crumb {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.place-sep {
+  flex: none;
+  color: var(--faint);
+  font-weight: 400;
+}
+
+/* Crisp menus, popovers & dialogs with hairline framing instead of thick specular glass. */
+.menu-panel,
+.pop-panel.anchored-pop,
+.command-menu,
+.coord-mention-menu,
+.quick-switch-panel,
+.chat-tray {
+  border-radius: 14px;
+}
+
+.menu-row,
+.pop-item,
+.pop-item.compact,
+.quick-switch-card {
+  border-radius: 9px;
+}
+
+.dialog:not(.desk-spread) {
+  border-radius: 18px;
+}
+
+/* ---------- Desktop (>= 900px): flat hairline chrome ---------- */
+
+@media (min-width: 900px) {
+  /* Sleek sidebar brand & quiet ghost header controls. */
+  .sidebar-inner:not(.compact) {
+    padding-top: var(--sidebar-top-pad, 8px);
+  }
+
+  .sidebar-top {
+    min-height: 40px;
+    padding: 0 10px 4px 12px;
+    gap: 6px;
+  }
+
+  .brand {
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    gap: 7px;
+  }
+
+  .brand-icon {
+    width: 20px;
+    height: 20px;
+  }
+
+  .sidebar-top-actions {
+    gap: 1px;
+  }
+
+  .sidebar-top-actions .round-btn,
+  .sidebar-top-actions .round-btn.new-thread {
+    width: 26px;
+    height: 26px;
+    min-height: 26px;
+    padding: 0;
+    gap: 0;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    box-shadow: none;
+    color: var(--muted);
+    font-weight: 400;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    transition: transform 0.12s ease, background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+  }
+
+  .sidebar-top-actions .round-btn:hover,
+  .sidebar-top-actions .round-btn.new-thread:hover {
+    opacity: 1;
+    background: var(--hover);
+    color: var(--text);
+  }
+
+  .sidebar-top-actions .round-btn:active,
+  .sidebar-top-actions .round-btn.new-thread:active {
+    transform: translateY(0.5px) scale(0.93);
+  }
+
+  .sidebar-top-actions .round-btn.activity-btn.on {
+    background: color-mix(in srgb, var(--text) 11%, transparent);
+    color: var(--text);
+    box-shadow:
+      inset 0 1px 2px rgba(0, 0, 0, 0.14),
+      inset 0 0 0 1px var(--border-strong);
+    transform: translateY(0.5px);
+  }
+
+  .sidebar-top-actions .round-btn.activity-btn.on:hover {
+    background: color-mix(in srgb, var(--text) 14%, transparent);
+    color: var(--text);
+  }
+
+  .sidebar-top-actions .round-btn.activity-btn.on svg {
+    fill: currentColor;
+    fill-opacity: 0.18;
+  }
+
+  :root[data-theme='dark'] .sidebar-top-actions .round-btn.activity-btn.on,
+  [data-theme='dark'] .sidebar-top-actions .round-btn.activity-btn.on {
+    background: color-mix(in srgb, var(--text) 16%, transparent);
+    box-shadow:
+      inset 0 1px 2px rgba(0, 0, 0, 0.45),
+      inset 0 0 0 1px var(--border-strong);
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme='light']) .sidebar-top-actions .round-btn.activity-btn.on {
+      background: color-mix(in srgb, var(--text) 16%, transparent);
+      box-shadow:
+        inset 0 1px 2px rgba(0, 0, 0, 0.45),
+        inset 0 0 0 1px var(--border-strong);
+    }
+  }
+
+  /* Classic borderless Linear-style desktop nav rows. */
+  .side-nav {
+    gap: 1px;
+    padding: 2px 0 6px;
+    margin-bottom: 4px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .side-link {
+    min-height: 31px;
+    padding: 0 8px;
+    gap: 8px;
+    border-radius: 7px;
+    font-size: 14px;
+    color: var(--muted);
+  }
+
+  .side-link > svg {
+    flex: none;
+  }
+
+  .side-link:hover {
+    color: var(--text);
+  }
+
+  .side-link.active {
+    color: var(--text);
+    font-weight: 550;
+  }
+
+  .side-nav-row > .side-more {
+    width: 31px;
+    min-height: 31px;
+    height: 31px;
+    padding: 0;
+    border-radius: 7px;
+  }
+
+  .sidebar-scroll {
+    padding: 2px 8px calc(68px + var(--safe-bottom));
+  }
+
+  /* Quiet desktop sidebar typography & hierarchy matching the base 15px reading scale. */
+  .group-label {
+    margin: 10px 8px 3px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--faint);
+  }
+
+  .group-label-row {
+    min-height: 18px;
+    margin: 10px 2px 2px 8px;
+  }
+
+  .group-head-row {
+    border-radius: 7px;
+  }
+
+  .group-head {
+    min-height: 22px;
+    padding: 0 8px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--faint);
+  }
+
+  .group-empty {
+    margin: 2px 8px 6px;
+    font-size: 12px;
+  }
+
+  .thread-row {
+    border-radius: 8px;
+  }
+
+  .thread-item {
+    min-height: 32px;
+    padding: 3px 8px;
+    gap: 6px;
+    border-radius: 8px;
+  }
+
+  .thread-title {
+    font-size: 14px;
+    line-height: 1.35;
+    letter-spacing: -0.005em;
+  }
+
+  .thread-note {
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .thread-note.waiting {
+    color: color-mix(in srgb, var(--warn) 82%, var(--muted));
+  }
+
+  .handover-group.open {
+    margin: 4px 0;
+    padding: 3px;
+    border-radius: 10px;
+    border-color: var(--border);
+    background: color-mix(in srgb, var(--surface) 74%, var(--sidebar));
+  }
+
+  .handover-member {
+    min-height: 30px;
+    padding: 3px 7px;
+    border-radius: 7px;
+    font-size: 13.5px;
+  }
+
+  .handover-member-time {
+    font-size: 12px;
+  }
+
+  /* Quiet hairline floating controls at bottom of desktop sidebar (preserves geometry & isolation). */
+  .sidebar-float {
+    padding: 0 10px 10px;
+  }
+
+  .sidebar-float .done-fold-pill,
+  .sidebar-float .round-btn {
+    height: 32px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    box-shadow: none;
+    font-size: 13px;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .sidebar-float .round-btn {
+    width: 32px;
+  }
+
+  .sidebar-float .done-fold-pill:hover,
+  .sidebar-float .round-btn:hover {
+    background: var(--surface-2);
+    border-color: var(--border-strong);
+  }
+
+  /* Desktop topbar & prose typography (keeps base 15px prose readable on wide columns). */
+  .topbar-heading {
+    gap: 6px;
+  }
+
+  .topbar-title {
+    font-size: 14.5px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+
+  .main .thread {
+    line-height: 1.65;
+  }
+
+  .main .bubble {
+    padding: 8px 14px;
+    border-radius: 14px;
+    line-height: 1.55;
+  }
+
+  .work-toggle {
+    min-height: 26px;
+    font-size: 13.5px;
+  }
+
+  .thinking-toggle {
+    min-height: 26px;
+    font-size: 13.5px;
+  }
+
+  .step-head {
+    min-height: 28px;
+    gap: 7px;
+    font-size: 13.5px;
+  }
+
+  .demo-bar {
+    padding: 5px 6px 5px 12px;
+    border-radius: 10px;
+    background: var(--surface-2);
+    box-shadow: none;
+    font-size: 13.5px;
+  }
+
+  .demo-bar .demo-bar-btn {
+    min-height: 26px;
+    padding: 0 11px;
+    border-radius: 7px;
+    font-size: 13px;
+  }
+
+  /* Flat opaque desktop topbar: scrolled prose clips cleanly below it without glass pill clutter. */
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top) {
+    background: var(--bg);
+    border-bottom: 0;
+  }
+
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top)::before,
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top)::after {
+    display: none;
+  }
+
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top) .menu-btn,
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top) .topbar-actions,
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top) .topbar-lead,
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top):has(.topbar-actions, .topbar-desk, .chat-entries) .topbar-title-pill {
+    height: 34px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top):has(.topbar-actions, .topbar-desk, .chat-entries) .topbar-title-pill {
+    padding: 0 6px 0 0;
+  }
+
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top) .topbar-actions {
+    gap: 2px;
+    padding: 0;
+  }
+
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top) .topbar-actions .icon-btn,
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top) .topbar-lead .icon-btn {
+    border-radius: var(--radius-sm);
+  }
+
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top) .topbar-chip {
+    height: 28px;
+    padding: 0 10px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .app:not(.in-titlebar) .glass-chat > :is(.topbar, .chat-top) .topbar-chip.attention {
+    border-color: color-mix(in srgb, var(--warn) 32%, var(--border));
+    background: color-mix(in srgb, var(--warn) 8%, var(--bg));
+    box-shadow: none;
+  }
+
+  /* Same flat topbar treatment in side-by-side Assistant split view. */
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .agent-panel-head {
+    background: var(--surface);
+  }
+
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .agent-panel-head::before,
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .agent-panel-head::after {
+    display: none;
+  }
+
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .agent-panel-head > .agent-panel-heading,
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .agent-panel-head > .agent-panel-head-actions {
+    height: 34px;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  /* Flat precision desktop composer: 14px corners, 1px crisp border, balanced controls. */
+  .glass-chat > :is(.composer-slot, .chat-composer) .composer-box,
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .composer .composer-box {
+    border: 1px solid var(--border-strong);
+    border-radius: 14px;
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .glass-chat > :is(.composer-slot, .chat-composer) .composer-box textarea,
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .composer .composer-box textarea {
+    min-height: 46px;
+    padding: 11px 14px 4px;
+    font-size: 15px;
+    line-height: 1.5;
+  }
+
+  .glass-chat > :is(.composer-slot, .chat-composer) .composer-box .composer-context {
+    min-height: 34px;
+    padding: 3px 8px;
+    border-radius: 13px 13px 0 0;
+    background: var(--surface-2);
+    font-size: 13px;
+  }
+
+  .glass-chat > :is(.composer-slot, .chat-composer) .composer-box .context-btn {
+    min-height: 26px;
+    padding: 0 7px;
+    font-size: 13px;
+  }
+
+  .glass-chat > :is(.composer-slot, .chat-composer) .composer-bar,
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .composer .composer-bar {
+    padding: 4px 8px 7px;
+    gap: 2px;
+  }
+
+  .glass-chat > :is(.composer-slot, .chat-composer) .composer-bar .composer-permission,
+  .glass-chat > :is(.composer-slot, .chat-composer) .composer-bar .icon-btn,
+  .glass-chat > :is(.composer-slot, .chat-composer) .composer-bar .send-btn,
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .composer .composer-bar .send-btn {
+    width: 30px;
+    height: 30px;
+  }
+
+  .glass-chat > :is(.composer-slot, .chat-composer) .composer-bar .model-control-trigger {
+    height: 28px;
+    font-size: 13px;
+  }
+
+  .glass-chat > :is(.composer-slot, .chat-composer) .composer-sheen,
+  .app:not(.in-titlebar) .chat-home > .agent-panel > .composer .composer-sheen {
+    display: none;
+  }
+
+  /* Compact inline-style approval & question cards. */
+  .action-sheet-card,
+  .approval-sheet .action-sheet-card {
+    padding: 14px 16px 12px;
+    border: 1px solid var(--border-strong);
+    border-radius: 14px;
+    background: var(--surface);
+    box-shadow: var(--shadow-card);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .sheet-title {
+    margin: 2px 0 6px;
+    font-size: 15px;
+    font-weight: 600;
+  }
+
+  .sheet-command {
+    padding: 9px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+
+  .sheet-option {
+    padding: 9px 8px;
+  }
+
+  .sheet-option-name {
+    font-size: 14.5px;
+    font-weight: 500;
+  }
+
+  .sheet-option-desc {
+    font-size: 13px;
+  }
+
+  .sheet-approval-footer {
+    margin-top: 10px;
+    padding-top: 10px;
+  }
+
+  .sheet-approval-actions > button {
+    min-height: 32px;
+    height: 32px;
+    padding: 0 14px;
+    border-radius: 8px;
+    font-size: 13.5px;
+  }
+
+  /* Align overview dock cleanly now that the 8px outer desktop frame is gone. */
+  .pop-panel.overview-dock {
+    top: calc(var(--titlebar-row, calc(52px + env(safe-area-inset-top))) + 6px);
+    right: 16px;
+  }
+
+  /* Slim right-edge vertical tool rail (only when wide enough not to crowd prose). */
+  .right-rail {
+    position: fixed;
+    top: calc(var(--titlebar-row, 52px) + 8px);
+    right: 14px;
+    z-index: 6;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    width: 34px;
+    padding: 4px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--bg);
+    transition: opacity 0.14s ease;
+  }
+
+  .right-rail-btn {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--muted);
+    transition: transform 0.12s ease, background 0.12s ease, color 0.12s ease;
+  }
+
+  .right-rail-btn:hover {
+    background: var(--hover);
+    color: var(--text);
+  }
+
+  .right-rail-btn:active {
+    transform: translateY(0.5px) scale(0.94);
+  }
+
+  .right-rail-btn.attention {
+    color: var(--text);
+  }
+
+  .right-rail-dot {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--warn);
+  }
+
+  .right-rail-badge {
+    position: absolute;
+    top: -2px;
+    right: -3px;
+    min-width: 14px;
+    height: 14px;
+    padding: 0 3px;
+    border-radius: 999px;
+    background: var(--warn);
+    color: var(--on-color);
+    font-size: 9.5px;
+    font-weight: 600;
+    line-height: 14px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .right-rail-overview[aria-busy='true'] > svg {
+    animation: spin 1s linear infinite;
+  }
+
+  .overview-close {
+    flex: none;
+    width: 26px;
+    height: 26px;
+    color: var(--muted);
+  }
+
+  body:has(.menu-float) .right-rail {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+@media (max-width: 1239.98px) {
+  .right-rail {
+    display: none;
+  }
+}
+
+/* ---------- Hover-capable desktop: quiet assistant message toolbar until needed ---------- */
+
+@media (hover: hover) {
+  .row.message-actions {
+    opacity: 0.26;
+    transition: opacity 0.14s ease;
+  }
+
+  .row.message-actions:hover,
+  .row.message-actions:focus-within,
+  .row.assistant:hover + .row.message-actions {
+    opacity: 1;
+  }
+}
+
+/* ---------- Mobile (< 900px): calmer edge handle & crisp approval card ---------- */
+
+@media (max-width: 899.98px) {
+  .quick-switch-handle {
+    opacity: 0.42;
+  }
+
+  .approval-sheet .action-sheet-card {
+    border: 1px solid var(--border-strong);
+    border-radius: 18px;
+  }
+
+  .sheet-command {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+  }
+}

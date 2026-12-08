@@ -18,7 +18,7 @@ import { HttpError } from './errors.js';
 import type { ExtensionHost } from './extension-host.js';
 import type { HostRegistry } from './hosts.js';
 import { PREVIEW_PICKER } from './preview-picker.js';
-import { checkGrant, cookieValue, LEGACY_PREVIEW_COOKIE, makeGrant, PREVIEW_COOKIE, readPreviewFile } from './preview.js';
+import { checkGrant, cookieValues, LEGACY_PREVIEW_COOKIE, makeGrant, PREVIEW_COOKIE, readPreviewFile } from './preview.js';
 import type { Scheduler } from './scheduler.js';
 import type { TerminalEvent, TerminalManager } from './terminals.js';
 import type { ThreadManager } from './threads.js';
@@ -88,6 +88,7 @@ const GLOBAL_EVENT_TYPES = new Set([
   'input.request',
   'input.resolved',
   'todo.updated',
+  'handover.updated',
   'agent.modelsChanged',
   // An account's plan usage moved: what the agent said while answering, or a probe.
   'quota.updated',
@@ -104,6 +105,9 @@ const MIME: Record<string, string> = {
   '.png': 'image/png',
   '.ico': 'image/x-icon',
   '.webmanifest': 'application/manifest+json',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
 };
 
 /** Constant-time check of a bearer token. Hashing first makes the length comparison safe. */
@@ -343,6 +347,40 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'GET') return sendJson(res, 200, await manager.personal.settingsView());
       if (method === 'PUT') { manager.personal.putSettings(await readJson(req)); return sendJson(res, 200, await manager.personal.settingsView()); }
     }
+    if (path === '/api/personal/superagent/settings') {
+      if (method === 'GET') return sendJson(res, 200, manager.personal.supervision.settings());
+      if (method === 'PUT') return sendJson(res, 200, manager.personal.supervision.saveSettings(await readJson(req)));
+    }
+    if (path === '/api/personal/superagent/triage' && method === 'GET') {
+      const limitParam = url.searchParams.get('limit');
+      return sendJson(res, 200, manager.personal.ledger.triage({
+        ...(limitParam ? { limit: Number(limitParam) } : {}),
+      }));
+    }
+    if (parts[1] === 'personal' && parts[2] === 'superagent' && parts[3] === 'triage' && parts[4] && parts[5] === 'shelve' && parts.length === 6 && method === 'POST') {
+      return sendJson(res, 200, manager.personal.ledger.shelveTriage(decodeURIComponent(parts[4])));
+    }
+    if (path === '/api/personal/ledger' && method === 'GET') {
+      const limitParam = url.searchParams.get('limit');
+      return sendJson(res, 200, manager.personal.ledger.snapshot({
+        ...(url.searchParams.get('includeDoneSince') ? { includeDoneSince: url.searchParams.get('includeDoneSince')! } : {}),
+        ...(url.searchParams.get('cursor') ? { cursor: url.searchParams.get('cursor')! } : {}),
+        ...(limitParam ? { limit: Number(limitParam) } : {}),
+      }));
+    }
+    if (path === '/api/personal/superagent/grants' && method === 'GET') {
+      return sendJson(res, 200, { grants: manager.personal.supervision.listGrants() });
+    }
+    if (parts[1] === 'personal' && parts[2] === 'superagent' && parts[3] === 'grants' && parts[4] && parts.length === 5 && method === 'DELETE') {
+      return sendJson(res, 200, manager.personal.supervision.revoke(parts[4]));
+    }
+    if (path === '/api/personal/thread-open' && method === 'POST') {
+      return sendJson(res, 201, manager.personal.ledger.recordThreadOpen(await readJson(req)));
+    }
+    if (path === '/api/personal/metrics/thread-opens' && method === 'GET') {
+      const days = Number(url.searchParams.get('days') ?? 14);
+      return sendJson(res, 200, manager.personal.ledger.threadOpenMetrics(Number.isFinite(days) ? days : 14));
+    }
     if (path === '/api/personal/proactive' && method === 'GET') {
       const proactive = manager.personal.proactive;
       return sendJson(res, 200, url.searchParams.get('summary') === 'true'
@@ -555,7 +593,10 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
 
     // GET /api/agents
-    if (method === 'GET' && path === '/api/agents') return sendJson(res, 200, await manager.listAgents());
+    if (method === 'GET' && path === '/api/agents') {
+      res.setHeader('Cache-Control', 'no-store');
+      return sendJson(res, 200, await manager.listAgents());
+    }
 
     // GET /api/agents/supported: all agent types supported by the hub
     if (method === 'GET' && path === '/api/agents/supported') {
@@ -671,13 +712,6 @@ export function createHttpServer(deps: HttpDeps): Server {
     if (parts[0] === 'api' && parts[1] === 'advance' && parts[2] === 'settings' && !parts[3]) {
       if (method === 'GET') return sendJson(res, 200, manager.autoAdvance.settings());
       if (method === 'PUT') return sendJson(res, 200, manager.autoAdvance.configure(await readJson(req)));
-    }
-
-    // Auto-compact: quota-aware context compression ahead of the handover. The agent named in the
-    // settings writes the brief (a bridge to third-party models spends no official-account quota).
-    if (parts.join('/') === 'api/autocompact-settings') {
-      if (method === 'GET') return sendJson(res, 200, { settings: manager.autoCompact.settings(), status: manager.autoCompact.status() });
-      if (method === 'PUT') return sendJson(res, 200, manager.autoCompact.configure(await readJson(req)));
     }
 
     // GET /api/agents/:id/quota: plan usage, read outside any session and cached briefly.
@@ -833,6 +867,9 @@ export function createHttpServer(deps: HttpDeps): Server {
     // GET /api/config: the project roots, and whether threads can work outside a project
     if (method === 'GET' && path === '/api/config') return sendJson(res, 200, manager.workdirsConfig());
 
+    // An authenticated caller can copy a portable pointer without creating a grant or reading history.
+    if (method === 'GET' && path === '/api/context-references/machine') return sendJson(res, 200, { machineId: manager.references.machineId });
+
     // Browse candidate project folders without widening file access or allowed working directories.
     if (method === 'POST' && path === '/api/context-references') {
       return sendJson(res, 201, manager.references.create((await readJson(req)) ?? {}));
@@ -924,6 +961,9 @@ export function createHttpServer(deps: HttpDeps): Server {
             sectionId: body.sectionId,
             worktree: body.worktree === true,
             scratch: body.scratch === true,
+            ...(typeof body.besideThread === 'string' ? { besideThread: body.besideThread } : {}),
+            ...(typeof body.forkGroup === 'string' && body.forkGroup ? { forkGroup: body.forkGroup } : {}),
+            ...(body.forkKind === 'fork' || body.forkKind === 'handoff' || body.forkKind === 'ask' ? { forkKind: body.forkKind } : {}),
           }),
         );
       }
@@ -1105,7 +1145,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (id && sub === 'export' && method === 'GET') return sendJson(res, 200, teams.export(id));
       if (id && sub === 'tasks' && method === 'POST') {
         const body = await readJson(req, MAX_TURN_BODY);
-        return sendJson(res, 202, await teams.dispatch({ teamId: id, text: body.text, images: body.images, cwd: body.cwd, source: { kind: body.source?.kind === 'web' ? 'web' : body.source?.kind === 'cli' ? 'cli' : 'http' } }));
+        return sendJson(res, 202, await teams.dispatch({ teamId: id, text: body.text, images: body.images, references: body.references, cwd: body.cwd, source: { kind: body.source?.kind === 'web' ? 'web' : body.source?.kind === 'cli' ? 'cli' : 'http' } }, true));
       }
       throw new HttpError(404, 'not found');
     }
@@ -1186,8 +1226,12 @@ export function createHttpServer(deps: HttpDeps): Server {
             archived: body.archived,
             sectionId: body.sectionId,
             unread: body.unread,
+            snoozedUntil: body.snoozedUntil,
             done: body.done,
             stage: body.stage,
+            forkGroup: body.forkGroup,
+            forkKind: body.forkKind,
+            forkTag: body.forkTag,
           }),
         );
       }
@@ -1201,8 +1245,7 @@ export function createHttpServer(deps: HttpDeps): Server {
           return n;
         };
         if (!parts[4] && url.searchParams.get('head') === '1') return sendJson(res, 200, { snapshotSeq: history.latest(threadId) });
-        if (!parts[4]) return sendJson(res, 200, await history.page(threadId, positive(url.searchParams.get('before'), true), positive(url.searchParams.get('after'), true), url.searchParams.get('chain') === '1', url.searchParams.get('forward') === '1'));
-        if (parts[4] === 'handover') return sendJson(res, 200, history.handoverInfo(threadId, url.searchParams.get('text') === '1'));
+        if (!parts[4]) return sendJson(res, 200, await history.page(threadId, positive(url.searchParams.get('before'), true), positive(url.searchParams.get('after'), true), url.searchParams.get('forward') === '1'));
         if (parts[4] === 'voice') return sendJson(res, 200, history.voiceText(threadId, url.searchParams.get('session') ?? '', positive(url.searchParams.get('cursor'), true)));
         const turn = url.searchParams.get('turn');
         if (!turn) throw new HttpError(400, 'turn is required');
@@ -1211,7 +1254,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         const cursor = positive(url.searchParams.get('cursor'), true);
         const version = positive(url.searchParams.get('version'), true);
         if (cursor !== undefined && version === undefined) throw new HttpError(400, 'version is required to continue');
-        if (parts[4] === 'work') return sendJson(res, 200, await history.work(threadId, turn, id, cursor, version, url.searchParams.get('chain') === '1'));
+        if (parts[4] === 'work') return sendJson(res, 200, await history.work(threadId, turn, id, cursor, version));
         if (parts[4] === 'detail') {
           const detail = await history.detail(threadId, turn, id, cursor, version, url.searchParams.get('path') ?? undefined) as Record<string, unknown>;
           detail.fullAvailable = manager.canReadToolOutput(threadId);
@@ -1264,15 +1307,15 @@ export function createHttpServer(deps: HttpDeps): Server {
           const off = manager.subscribe(ev => {
             if (ev.threadId !== threadId) return;
             if (buffer) buffer.push(ev);
-            else writeEvent(res, url.searchParams.get('chain') === '1' ? history.handoverEvent(history.summaryEvent(ev)) : history.summaryEvent(ev));
+            else writeEvent(res, history.summaryEvent(ev));
           });
           res.once('close', off);
           try {
-            const backlog = await history.since(threadId, after, url.searchParams.get('chain') === '1');
+            const backlog = await history.since(threadId, after);
             if (res.destroyed) return off();
             openSse(res);
             writeEvent(res, { threadId, turnId: null, type: 'history.reset', seq: backlog.snapshotSeq, ts: new Date().toISOString(), data: backlog });
-            for (const ev of buffer) if (ev.seq > backlog.snapshotSeq) writeEvent(res, url.searchParams.get('chain') === '1' ? history.handoverEvent(history.summaryEvent(ev)) : history.summaryEvent(ev));
+            for (const ev of buffer) if (ev.seq > backlog.snapshotSeq) writeEvent(res, history.summaryEvent(ev));
             buffer = null;
             return finishStream(req, res, off);
           } catch (err) { off(); throw err; }
@@ -1305,11 +1348,6 @@ export function createHttpServer(deps: HttpDeps): Server {
         return sendJson(res, 200, manager.coordination?.setAutoHandover(threadId, (await readJson(req)).enabled));
       }
 
-      if (method === 'POST' && sub === 'handover-thread') {
-        const body = await readJson(req);
-        // `takeTeam` (default true) moves a collaboration's members to the successor with the conversation.
-        return sendJson(res, 201, await manager.createHandoverThread(threadId, body.agent, body.model, body.mode, undefined, body?.takeTeam !== false));
-      }
       // POST /api/threads/:id/autotitle: the person's 「重新取名」, through the 自动取名 extension.
       if (method === 'POST' && sub === 'autotitle') {
         if (!autotitle) throw new HttpError(501, '此 daemon 没有自动取名扩展');
@@ -1337,29 +1375,32 @@ export function createHttpServer(deps: HttpDeps): Server {
         manager.autoAdvance.drop(threadId);
         return sendJson(res, 200, { advance: manager.autoAdvance.view(threadId) });
       }
-      if (method === 'POST' && sub === 'takeover') {
-        const body = await readJson(req);
-        return sendJson(res, 201, await manager.takeOver(threadId, body.agent, body.model, body.note, body.summary));
-      }
-      if (method === 'DELETE' && sub === 'handover-link') {
-        return sendJson(res, 200, manager.detachHandover(threadId));
+      // GET/PUT/DELETE /api/threads/:id/supervision: topic main-chat supervision watch & recurring wakeup.
+      if (sub === 'supervision' && !parts[4]) {
+        manager.getThread(threadId);
+        if (method === 'GET') {
+          const listing = manager.topicSupervision.enrichRelated(threadId, manager.forkFamilyList(threadId));
+          return sendJson(res, 200, { watch: listing.watch, threads: listing.threads });
+        }
+        if (method === 'PUT') {
+          const body = await readJson(req);
+          const result = manager.topicSupervision.watch(threadId, { mode: 'on', ...body }, { emitTimeline: false });
+          return sendJson(res, 200, result);
+        }
+        if (method === 'DELETE') {
+          const stopped = manager.topicSupervision.disableWatch(threadId, false);
+          return sendJson(res, 200, { watch: null, stopped });
+        }
       }
       if (method === 'POST' && sub === 'handback') {
         return sendJson(res, 200, manager.handbackAutomaticHandover(threadId));
       }
 
-      if (method === 'POST' && sub === 'handover') {
-        // Asks the thread's agent to write a summary for another agent; the GET reads it back.
-        const body = await readJson(req);
-        return sendJson(res, 202, await manager.startHandover(threadId, String(body.target ?? '')));
-      }
       if (method === 'GET' && sub === 'handover') {
         return sendJson(
           res,
           200,
-          // The clean brief of the auto handover: where to look with `calli`, a few lines of progress,
-          // and the interrupted ask when the thread ends on a failure.
-          await manager.handoverSummary(threadId, url.searchParams.get('turn'), { carryFailed: true }),
+          await manager.handoverSummary(threadId, { carryFailed: true }),
         );
       }
 
@@ -1380,7 +1421,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         }
         await manager.coordination?.previewMentions(threadId, typeof body.text === 'string' ? body.text : '', body.mentions, body.collaboration);
         await manager.coordination?.userSpoke(threadId);
-        return sendJson(res, 202, await manager.startTurn(threadId, { text: body.text, images: body.images, videos: body.videos, queue: body.queue, mentions: body.mentions, collaboration: body.collaboration, workMode: body.workMode, fromUser: true }));
+        return sendJson(res, 202, await manager.startTurn(threadId, { text: body.text, images: body.images, videos: body.videos, references: body.references, queue: body.queue, mentions: body.mentions, collaboration: body.collaboration, workMode: body.workMode, fromUser: true }));
       }
 
       if (method === 'POST' && sub === 'videos' && !parts[4]) {
@@ -1501,16 +1542,24 @@ export function createHttpServer(deps: HttpDeps): Server {
       // short-lived cookie that opens it. The iframe loads from the preview port and the cookie
       // rides along on every request the page makes under its own path, signature or not.
       if (method === 'GET' && sub === 'preview-link') {
-        const { rel } = manager.threadFile(threadId, url.searchParams.get('path'));
+        const { rel, rootKey } = manager.threadFile(threadId, url.searchParams.get('path'));
         if (!deps.previewPort) throw new HttpError(503, 'the preview port is not available on this daemon');
         const host = (req.headers.host ?? '').replace(/:\d+$/, '');
         if (!host) throw new HttpError(400, 'the request names no host');
-        const grant = makeGrant(token, threadId);
+        const encodePath = (p: string) => p.split('/').map(encodeURIComponent).join('/');
+        // Files outside the thread's own directory (e.g. home/session/project roots) get a rooted
+        // URL prefix and a directory-scoped grant so relative assets load while sibling folders stay unreachable.
+        const scopeDir = rootKey ? (rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '') : '';
+        const scope = rootKey ? (scopeDir ? `~r/${rootKey}/${scopeDir}` : `~r/${rootKey}`) : '';
+        const grant = makeGrant(token, threadId, Date.now(), scope);
+        const cookiePath = rootKey
+          ? `/api/threads/${threadId}/files/~r/${rootKey}${scopeDir ? `/${encodePath(scopeDir)}` : ''}`
+          : `/api/threads/${threadId}/files`;
         res.setHeader(
           'Set-Cookie',
-          `${PREVIEW_COOKIE}=${grant.value}; Path=/api/threads/${threadId}/files; Max-Age=${grant.maxAge}; HttpOnly; SameSite=Lax`,
+          `${PREVIEW_COOKIE}=${grant.value}; Path=${cookiePath}; Max-Age=${grant.maxAge}; HttpOnly; SameSite=Lax`,
         );
-        const file = rel.split('/').map(encodeURIComponent).join('/');
+        const file = rootKey ? `~r/${rootKey}/${encodePath(rel)}` : encodePath(rel);
         return sendJson(res, 200, { url: `http://${host}:${deps.previewPort}/api/threads/${threadId}/files/${file}` });
       }
 
@@ -1518,18 +1567,38 @@ export function createHttpServer(deps: HttpDeps): Server {
       // preview-link is the auth here — subresources of a page carry no query string, but a
       // cookie scoped to this thread's path comes along on its own.
       if (method === 'GET' && sub === 'files' && parts[4]) {
-        const rel = parts
-          .slice(4)
-          .map((p) => {
+        const segments = parts.slice(4).map((p) => {
+          try {
+            return decodeURIComponent(p);
+          } catch {
+            return p;
+          }
+        });
+        const isRooted = segments[0] === '~r' && Boolean(segments[1]) && segments.length >= 3;
+        const rootKey = isRooted ? segments[1] : undefined;
+        const rel = (isRooted ? segments.slice(2) : segments).join('/');
+        const targetPath = isRooted ? `~r/${rootKey}/${rel}` : rel;
+        const candidates = [
+          ...cookieValues(req.headers.cookie, PREVIEW_COOKIE),
+          ...cookieValues(req.headers.cookie, LEGACY_PREVIEW_COOKIE),
+        ];
+        if (!candidates.length) {
+          checkGrant(token, threadId, undefined, Date.now(), targetPath);
+        } else {
+          let lastErr: unknown;
+          let ok = false;
+          for (const candidate of candidates) {
             try {
-              return decodeURIComponent(p);
-            } catch {
-              return p;
+              checkGrant(token, threadId, candidate, Date.now(), targetPath);
+              ok = true;
+              break;
+            } catch (err) {
+              lastErr = err;
             }
-          })
-          .join('/');
-        checkGrant(token, threadId, cookieValue(req.headers.cookie, PREVIEW_COOKIE) ?? cookieValue(req.headers.cookie, LEGACY_PREVIEW_COOKIE));
-        const { real } = manager.threadFile(threadId, rel);
+          }
+          if (!ok) throw lastErr;
+        }
+        const { real } = manager.threadFile(threadId, rel, rootKey);
         const file = readPreviewFile(real);
         let body = file.body;
         const contentType = file.contentType;
@@ -1567,12 +1636,14 @@ export function createHttpServer(deps: HttpDeps): Server {
         return sendJson(res, 200, await manager.syncThread(threadId));
       }
 
-      if (method === 'GET' && sub === 'fork-options') return sendJson(res, 200, await manager.forkOptions(threadId));
+      if (method === 'GET' && sub === 'fork-options') {
+        return sendJson(res, 200, await manager.forkOptions(threadId, { lightweight: url.searchParams.get('lightweight') === '1' }));
+      }
 
       if (method === 'POST' && sub === 'fork') {
         // An empty body copies the whole thread; `turnId` names the turn the copy ends with;
-        // `agent` hands the copy to another agent, its whole conversation carried over.
-        const body = await readJson(req);
+        // `lightweight: true` opens a fresh session on any agent/model with a 0-token progress anchor.
+        const body = await readJson(req, MAX_TURN_BODY);
         return sendJson(
           res,
           201,
@@ -1580,6 +1651,17 @@ export function createHttpServer(deps: HttpDeps): Server {
             ...(typeof body?.turnId === 'string' ? { turnId: body.turnId } : {}),
             worktree: body?.worktree === true,
             ...(typeof body?.agent === 'string' && body.agent ? { agent: body.agent } : {}),
+            ...(typeof body?.model === 'string' && body.model ? { model: body.model } : body?.model === null ? { model: null } : {}),
+            ...(typeof body?.effort === 'string' && body.effort ? { effort: body.effort } : body?.effort === null ? { effort: null } : {}),
+            ...(typeof body?.speed === 'string' && body.speed ? { speed: body.speed } : body?.speed === null ? { speed: null } : {}),
+            ...(body?.grouped === true ? { grouped: true } : {}),
+            ...(body?.lightweight === true ? { lightweight: true } : {}),
+            ...(body?.continueFromSource === true ? { continueFromSource: true } : {}),
+            ...(body?.forkKind === 'fork' || body?.forkKind === 'handoff' || body?.forkKind === 'ask' ? { forkKind: body.forkKind } : {}),
+            ...(typeof body?.forkTag === 'string' ? { forkTag: body.forkTag } : {}),
+            ...(typeof body?.firstMessage === 'string' ? { firstMessage: body.firstMessage } : {}),
+            ...(Array.isArray(body?.images) && body.images.length ? { images: body.images } : {}),
+            ...(Array.isArray(body?.references) && body.references.length ? { references: body.references } : {}),
           }),
         );
       }
@@ -1590,7 +1672,7 @@ export function createHttpServer(deps: HttpDeps): Server {
     }
 
     if (method === 'POST' && parts[1] === 'inputs' && parts[2] && parts.length === 3) {
-      if (!manager.inputs.answer(parts[2], await readJson(req))) throw new HttpError(404, '问题已结束或已经回答');
+      if (!manager.inputs.answer(parts[2], await readJson(req), true)) throw new HttpError(404, '问题已结束或已经回答');
       res.writeHead(204).end();
       return;
     }

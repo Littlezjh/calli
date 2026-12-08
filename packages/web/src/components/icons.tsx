@@ -20,6 +20,10 @@ export const AgentMark = ({ path, size = 16 }: { path: string; size?: number }) 
   </svg>
 );
 
+export const IconLock = (p: { size?: number }) => (
+  <Svg {...p}><rect x="5" y="10" width="14" height="11" rx="3" /><path d="M8 10V7a4 4 0 0 1 8 0v3" /></Svg>
+);
+
 export const IconMenu = (p: { size?: number }) => (
   <Svg {...p}>
     <path d="M4 7h16M4 12h16M4 17h10" />
@@ -34,6 +38,13 @@ export const IconPlus = (p: { size?: number }) => (
 export const IconCompact = (p: { size?: number }) => (
   <Svg {...p}>
     <path d="M8 3H5a2 2 0 0 0-2 2v3m13-5h3a2 2 0 0 1 2 2v3M3 16v3a2 2 0 0 0 2 2h3m8 0h3a2 2 0 0 0 2-2v-3M8 9h8M8 15h5" />
+  </Svg>
+);
+
+export const IconDrawer = (p: { size?: number }) => (
+  <Svg {...p}>
+    <rect x="3" y="4" width="18" height="16" rx="3" />
+    <path d="M9 4v16" />
   </Svg>
 );
 
@@ -280,6 +291,18 @@ export const IconCheck = (p: { size?: number }) => (
     <path d="M5 12.5l4.5 4.5L19 7.5" />
   </Svg>
 );
+export const IconCheckCircle = ({ size = 16, filled = false }: { size?: number; filled?: boolean }) =>
+  filled ? (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <circle cx="12" cy="12" r="9" fill="currentColor" />
+      <path d="M8.7 12.3l2.2 2.2 4.5-4.7" stroke="var(--check-cutout, var(--sidebar))" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  ) : (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.55" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="8.75" />
+      <path d="M8.7 12.3l2.2 2.2 4.5-4.7" />
+    </svg>
+  );
 export const IconPin = (p: { size?: number }) => (
   <Svg {...p}>
     <path d="M9 4h6l-1 6 3 3H7l3-3zM12 13v7" />

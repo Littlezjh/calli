@@ -43,8 +43,11 @@ export class SummaryService {
   constructor(private readonly store: Store, private readonly manager: ThreadManager, private readonly personal: PersonalService,
     private readonly adapters: Map<string, AgentAdapter>) {}
 
-  /** Threads with turns since `since`, newest first. Summary runs, plan reviews and quiet scheduled runs are left out. */
+  /** Threads with turns since `since`, newest first. When `query` or `cursor` is given, searches the full thread index. */
   threads(input: Record<string, unknown>, owner: string) {
+    if (input.query !== undefined || input.cursor !== undefined) {
+      return this.personal.ledger.searchThreads(input, owner);
+    }
     let since = dayStart(6);
     if (input.since !== undefined) {
       if (typeof input.since !== 'string' || !/^\d{4}-\d{2}-\d{2}/.test(input.since) || !Number.isFinite(Date.parse(input.since))) throw new HttpError(400, 'since must be ISO 8601');
@@ -93,18 +96,30 @@ export class SummaryService {
     const current = this.status();
     if (current.running && current.threadId) return this.manager.threadView(current.threadId);
     const text = (value: unknown, fallback: string) => typeof value === 'string' && value.trim() && [...value].length <= 100 ? value.trim() : fallback;
-    const now = new Date(), date = `${now.getMonth() + 1}-${now.getDate()}`;
-    const heading = text(input.heading, `今日 TODO ${date}`), title = text(input.title, heading);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const now = new Date(), date = `${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+    const heading = text(input.heading, `${date} 今日 TODO`), title = text(input.title, heading);
     const settings = await this.personal.resolvedSettings(), adapter = settings.agent ? this.adapters.get(settings.agent) : undefined;
     if (!settings.directory || !adapter) throw new HttpError(409, 'personal agent is not configured');
-    const thread = await this.manager.createThread({ agent: settings.agent!, cwd: settings.directory, title,
-      permissionMode: adapter.capabilities.defaultPermissionMode, ...(settings.model ? { model: settings.model } : {}) });
-    this.store.saveSummaryRun(randomUUID(), thread.id, days);
+    const prevRun = this.store.latestSummaryRun();
+    const prev = prevRun ? this.store.getThread(prevRun.threadId) : null;
+    let threadId: string;
+    let created = false;
+    if (prev && !prev.archivedAt && prev.status !== 'running' && prev.agent === settings.agent && prev.cwd === settings.directory && prev.model === (settings.model ?? null)) {
+      if (prev.title !== title) await this.manager.updateThread(prev.id, { title });
+      threadId = prev.id;
+    } else {
+      const thread = await this.manager.createThread({ agent: settings.agent!, cwd: settings.directory, title,
+        permissionMode: adapter.capabilities.defaultPermissionMode, ...(settings.model ? { model: settings.model } : {}) });
+      threadId = thread.id;
+      created = true;
+    }
+    this.store.saveSummaryRun(randomUUID(), threadId, days);
     try {
-      await this.manager.startTurn(thread.id, { text: summaryPrompt(dayStart(days - 1, now), days, heading) });
-      return this.manager.threadView(thread.id);
+      await this.manager.startTurn(threadId, { text: summaryPrompt(dayStart(days - 1, now), days, heading) });
+      return this.manager.threadView(threadId);
     } catch (error) {
-      if (!this.store.listEventsOfType(thread.id, 'turn.started').length) await this.manager.deleteThread(thread.id);
+      if (created && !this.store.listEventsOfType(threadId, 'turn.started').length) await this.manager.deleteThread(threadId);
       throw error;
     }
   }

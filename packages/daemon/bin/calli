@@ -3,38 +3,62 @@ import './legacy-env.mjs';
 import { personalMain, personalHelp } from './calli-personal.mjs';
 import { readFileSync } from 'node:fs';
 import { request } from 'node:http';
-import { browserMain, notifyMain, previewNoteMain, referencesMain, help as toolsHelp, toolsMain } from './calli-tools.mjs';
+import { browserMain, notifyMain, previewNoteMain, referencesMain, remoteExecMain, help as toolsHelp, toolsMain } from './calli-tools.mjs';
 const args = process.argv.slice(2);
-if (!args.length || (args[0] !== 'browser' && args.includes('--help'))) {
+const dash = args.indexOf('--');
+const ownArgs = dash === -1 ? args : args.slice(0, dash);
+if (!args.length || (args[0] !== 'browser' && ownArgs.includes('--help'))) {
   console.log(`calli agents | status | result ID | stop NAME
 calli spawn --agent ID --name NAME [--cwd DIR] [--model ID] [--effort LEVEL] --message-file FILE [--handoff-file FILE] --request-id KEY
+calli spawn --fork --name NAME [--worktree] --message-file FILE --request-id KEY
 calli send NAME --message-file FILE [--handoff-file FILE] --request-id KEY
 calli dirs MACHINE [PATH]
+calli remote hosts
+calli remote exec MACHINE [--timeout SECONDS] [--input-file FILE|-] [--json] (-- COMMAND [ARGS...] | -c SHELL_COMMAND)
 calli remote ls MEMBER [PATH]
 calli remote read MEMBER PATH [--offset N] [--limit N]
 calli remote write MEMBER PATH --file FILE|- [--expect-hash HASH]
+calli related
+calli related answer THREAD_ID --request-id ID (--recommended | --option-id OPT | --answers-file FILE|-) [--reason TEXT]
+calli related say THREAD_ID --text-file FILE|- [--interrupt]
+calli related spawn [--tag TAG] [--agent ID] [--model ID] [--worktree] (--text TEXT | --text-file FILE|-)
+calli related takeover THREAD_ID [--tag TAG] [--agent ID] [--model ID] [--worktree] [--interrupt] [--text TEXT | --text-file FILE|-]
+calli related stop THREAD_ID
+calli related watch on|off|status [--interval MINUTES] [--goal TEXT | --goal-file FILE|-] [--max N]
+calli related finish --visibility silent|user --summary TEXT
 calli handover
 calli history THREAD_ID [--before TURN_CURSOR] [--turns N]
-calli history THREAD_ID --turn TURN_ID [--offset N --snapshot SEQ]
+calli history THREAD_ID --turn TURN_ID [--offset N --snapshot SNAPSHOT]
+calli history THREAD_ID --turn TURN_ID --tool TOOL_ID [--offset N --snapshot SNAPSHOT]
+calli history THREAD_ID --tools TURN_ID [--offset N --snapshot SNAPSHOT]
+calli history THREAD_ID --input TURN_ID | --answer INPUT_ID
+calli history THREAD_ID --user-inputs [--cursor CURSOR] [--turns N]
 History options:
   --before TURN_CURSOR  Read older rounds using nextCursor; null means the beginning.
-  --turns N             Complete rounds per page, default 10, maximum 50.
+  --turns N             Rounds or inputs per page, default 10, maximum 50.
   --turn TURN_ID        Read one answer in full, in 16000-Unicode-character chunks.
+  --tool TOOL_ID        With --turn: one tool call's full record, same chunking.
+  --tools TURN_ID       List up to 50 tool ids of that turn; page with --offset.
+  --input TURN_ID       Read the person's input text that started that turn.
+  --answer INPUT_ID     Read one resolved person answer by input id, same chunking.
+  --user-inputs         List only what people said; page with --cursor and nextCursor.
   --offset N            Start at this Unicode character offset (default 0); continue with nextOffset.
-  --snapshot SEQ        Keep snapshotSeq fixed across chunks; required when --offset is positive.
+  --snapshot SNAPSHOT   Keep the view fixed: the snapshot id (or legacy seq) from the previous response.
+  --segment THREAD_ID   Read only one segment of a handed-over chain.
 Pages preview up to 4000 answer characters and the latest 30 tools per round; length/truncated and toolCount/toolsOmitted describe omissions.
 Run answer.fullText.command to read a truncated answer, then each response's command to continue; null means the end.
 Do not combine --turn with --before or --turns. If calli is not on PATH, use "$CALLI_BIN_DIR/calli".
-Handover commands are read-only and use CALLI_HANDOVER_SOCKET / CALLI_HANDOVER_KEY; collaboration is not required.
+calli related lists every conversation linked to this thread (subchats, teammates, handover ancestors and attached references) with live progress, pending prompts/options, and watch status.
+calli related answer/say/spawn/takeover/stop/watch/finish supervise local branches in the same topic fork family (safe single-use approvals and choices only; red-line actions are refused).
+Handover/related commands use CALLI_TOOLS_SOCKET or CALLI_HANDOVER_SOCKET; collaboration is not required.
 calli team ls
 calli team run NAME|ID [--cwd DIR] --task-file FILE|-
-calli autohandover THREAD [cancel|off|on|inherit|members off|on|detach|giveback]
-  Shows the thread's automatic handover state; cancel calls off an in-flight one; off/on/inherit
+calli autohandover THREAD [cancel|off|on|inherit|members off|on|giveback]
+  Shows the thread's automatic continuation state; cancel calls off an in-flight one; off/on/inherit
   override it for that thread (inherit clears the override); members off|on turns member migration
-  off or on for the thread's collaboration (given on its root thread); detach undoes this thread's
-  automatic handover chain, restoring the source as an independent conversation; giveback returns
-  the collaboration the handover moved (root or member seat) to that source thread, which then
-  leads it again.
+  off or on for the thread's collaboration (given on its root thread); giveback returns the
+  collaboration moved by automatic continuation (root or member seat) to that source thread, which
+  then leads it again.
 Team and autohandover commands use CALLI_URL (or CALLI_HOST and CALLI_PORT) and CALLI_TOKEN.
 calli ask --text-file FILE|- [--timeout SECONDS]
   Says the text to the personal assistant (Router) and waits for its reply, default 300 seconds.
@@ -60,6 +84,9 @@ try {
   if (args[0] === 'notify') { await notifyMain(args.slice(1)); process.exit(0); }
   if (args[0] === 'browser') {
     process.exit(await browserMain(args.slice(1)));
+  }
+  if (args[0] === 'remote' && (args[1] === 'exec' || args[1] === 'hosts')) {
+    process.exit(await remoteExecMain(args.slice(1)));
   }
   if (args[0] === 'tools' || args[0] === 'jobs') {
     await toolsMain(args);
@@ -133,7 +160,7 @@ try {
       if (!response.ok) throw new Error(value.error || `HTTP ${response.status}`);
       return value;
     };
-    const usage = 'Use calli autohandover THREAD [cancel|off|on|inherit|members off|on|detach].';
+    const usage = 'Use calli autohandover THREAD [cancel|off|on|inherit|members off|on|giveback].';
     const [id, action, value] = args.slice(1);
     if (!id || id.startsWith('--') || value !== undefined && action !== 'members') throw new Error(usage);
     const thread = encodeURIComponent(id);
@@ -143,17 +170,17 @@ try {
       console.log(JSON.stringify(await api(`/api/threads/${thread}/auto-handover`, 'PATCH', { enabled: action === 'off' ? false : action === 'on' ? true : null })));
     else if (action === 'members' && (value === 'off' || value === 'on'))
       console.log(JSON.stringify(await api(`/api/threads/${thread}/collaboration-handover`, 'PATCH', { enabled: value === 'on' })));
-    else if (action === 'detach') console.log(JSON.stringify(await api(`/api/threads/${thread}/handover-link`, 'DELETE')));
     else if (action === 'giveback') console.log(JSON.stringify(await api(`/api/threads/${thread}/handback`, 'POST', {})));
     else throw new Error(usage);
     process.exit(0);
   }
   const send = (input, readonly) => {
-    const socket = readonly ? process.env.CALLI_HANDOVER_SOCKET : process.env.CALLI_TEAM_SOCKET;
-    const key = readonly ? process.env.CALLI_HANDOVER_KEY : process.env.CALLI_TEAM_KEY;
-    if (!socket || !key) throw new Error(readonly ? 'Run this command in a handover recipient session.' : 'Enable collaboration in calli before running this command.');
+    const tools = readonly && Boolean(process.env.CALLI_TOOLS_SOCKET || process.env.CALLI_TOOLS_KEY);
+    const socket = readonly ? tools ? process.env.CALLI_TOOLS_SOCKET : process.env.CALLI_HANDOVER_SOCKET : process.env.CALLI_TEAM_SOCKET;
+    const key = readonly ? tools ? process.env.CALLI_TOOLS_KEY : process.env.CALLI_HANDOVER_KEY : process.env.CALLI_TEAM_KEY;
+    if (!socket || !key) throw new Error(readonly ? 'Run this command inside a Calli thread with read credentials.' : 'Enable collaboration in calli before running this command.');
     const payload = JSON.stringify(input);
-    const req = request({ socketPath: socket, path: readonly ? '/handover' : '/command', method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } }, res => {
+    const req = request({ socketPath: socket, path: readonly && !tools ? '/handover' : '/command', method: 'POST', headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } }, res => {
       let text = ''; res.setEncoding('utf8'); res.on('data', chunk => { text += chunk; });
       res.on('end', () => { console.log(text); if (res.statusCode >= 400) process.exitCode = 1; });
     });
@@ -162,7 +189,124 @@ try {
     req.end(payload);
   };
 
-  if (args[0] === 'remote') {
+  if (args[0] === 'related') {
+    const [, sub, ...rest] = args;
+    if (!sub) {
+      send({ op: 'related' }, true);
+    } else if (sub === 'answer') {
+      const target = rest.shift();
+      if (!target || target.startsWith('--')) throw new Error('Give a thread ID from calli related.');
+      const input = { op: 'related.answer', target };
+      while (rest.length) {
+        const flag = rest.shift();
+        if (flag === '--recommended') {
+          if (input.recommended) throw new Error('Duplicate argument: --recommended');
+          input.recommended = true; continue;
+        }
+        const value = rest.shift();
+        if (value === undefined) throw new Error(`Missing value: ${flag}`);
+        if (flag === '--request-id') input.requestId = value;
+        else if (flag === '--option-id') input.optionId = value;
+        else if (flag === '--reason') input.reason = value;
+        else if (flag === '--answers-file') {
+          try { input.answers = JSON.parse(readFileSync(value === '-' ? 0 : value, 'utf8')); }
+          catch { throw new Error('--answers-file must contain valid JSON'); }
+        } else throw new Error(`Invalid argument: ${flag}`);
+      }
+      if (!input.requestId) throw new Error('--request-id is required.');
+      send(input, true);
+    } else if (sub === 'say') {
+      const target = rest.shift();
+      if (!target || target.startsWith('--')) throw new Error('Give a thread ID from calli related.');
+      const input = { op: 'related.say', target };
+      while (rest.length) {
+        const flag = rest.shift();
+        if (flag === '--interrupt') {
+          if (input.interrupt) throw new Error('Duplicate argument: --interrupt');
+          input.interrupt = true; continue;
+        }
+        const value = rest.shift();
+        if (value === undefined) throw new Error(`Missing value: ${flag}`);
+        if (flag === '--text-file') input.text = readFileSync(value === '-' ? 0 : value, 'utf8');
+        else throw new Error(`Invalid argument: ${flag}`);
+      }
+      if (!input.text) throw new Error('Give --text-file FILE or --text-file - for stdin.');
+      send(input, true);
+    } else if (sub === 'spawn') {
+      const input = { op: 'related.spawn' };
+      while (rest.length) {
+        const flag = rest.shift();
+        if (flag === '--worktree') {
+          if (input.worktree) throw new Error('Duplicate argument: --worktree');
+          input.worktree = true; continue;
+        }
+        const value = rest.shift();
+        if (value === undefined) throw new Error(`Missing value: ${flag}`);
+        if (flag === '--tag') input.tag = value;
+        else if (flag === '--agent') input.agent = value;
+        else if (flag === '--model') input.model = value;
+        else if (flag === '--text') input.text = value;
+        else if (flag === '--text-file') input.text = readFileSync(value === '-' ? 0 : value, 'utf8');
+        else throw new Error(`Invalid argument: ${flag}`);
+      }
+      if (!input.text) throw new Error('Give --text TEXT or --text-file FILE|- for the spawned branch task.');
+      send(input, true);
+    } else if (sub === 'takeover') {
+      const target = rest.shift();
+      if (!target || target.startsWith('--')) throw new Error('Give a thread ID from calli related.');
+      const input = { op: 'related.takeover', target };
+      while (rest.length) {
+        const flag = rest.shift();
+        if (flag === '--worktree' || flag === '--interrupt') {
+          const key = flag.slice(2);
+          if (input[key]) throw new Error(`Duplicate argument: ${flag}`);
+          input[key] = true; continue;
+        }
+        const value = rest.shift();
+        if (value === undefined) throw new Error(`Missing value: ${flag}`);
+        if (flag === '--tag') input.tag = value;
+        else if (flag === '--agent') input.agent = value;
+        else if (flag === '--model') input.model = value;
+        else if (flag === '--text') input.text = value;
+        else if (flag === '--text-file') input.text = readFileSync(value === '-' ? 0 : value, 'utf8');
+        else throw new Error(`Invalid argument: ${flag}`);
+      }
+      send(input, true);
+    } else if (sub === 'stop') {
+      const target = rest.shift();
+      if (!target || target.startsWith('--') || rest.length) throw new Error('Use calli related stop THREAD_ID.');
+      send({ op: 'related.stop', target }, true);
+    } else if (sub === 'watch') {
+      const mode = rest.shift() || 'status';
+      if (!['on', 'off', 'status'].includes(mode)) throw new Error('Use calli related watch on|off|status [options].');
+      const input = { op: 'related.watch', mode };
+      while (rest.length) {
+        const flag = rest.shift();
+        const value = rest.shift();
+        if (value === undefined) throw new Error(`Missing value: ${flag}`);
+        if (flag === '--interval') input.intervalMinutes = Number(value);
+        else if (flag === '--max') input.maxAttempts = Number(value);
+        else if (flag === '--goal') input.goal = value;
+        else if (flag === '--goal-file') input.goal = readFileSync(value === '-' ? 0 : value, 'utf8');
+        else throw new Error(`Invalid argument: ${flag}`);
+      }
+      send(input, true);
+    } else if (sub === 'finish') {
+      const input = { op: 'related.finish' };
+      while (rest.length) {
+        const flag = rest.shift();
+        const value = rest.shift();
+        if (value === undefined) throw new Error(`Missing value: ${flag}`);
+        if (flag === '--visibility') input.visibility = value;
+        else if (flag === '--summary') input.summary = value;
+        else throw new Error(`Invalid argument: ${flag}`);
+      }
+      if (!input.visibility || !input.summary) throw new Error('Use calli related finish --visibility silent|user --summary TEXT.');
+      send(input, true);
+    } else {
+      throw new Error('Use calli related [answer|say|spawn|takeover|stop|watch|finish].');
+    }
+  } else if (args[0] === 'remote') {
     const [, action, member, ...rest] = args;
     if (!['ls', 'read', 'write'].includes(action) || !member) throw new Error('Use calli remote ls|read|write MEMBER [PATH] [options].');
     const input = { op: 'remote', action, target: member };
@@ -188,12 +332,21 @@ try {
     const [op, ...rest] = args;
     const input = { op };
     if (rest[0] && !rest[0].startsWith('--')) input.target = rest.shift();
-    const readonly = op === 'handover' || op === 'history';
+    const readonly = op === 'handover' || op === 'history' || op === 'related';
     if (op === 'dirs' && rest[0] && !rest[0].startsWith('--')) input.path = rest.shift();
-    const names = readonly ? { '--before': 'before', '--turns': 'turns', '--turn': 'turn', '--offset': 'offset', '--snapshot': 'snapshot' } : { '--agent': 'agent', '--name': 'name', '--cwd': 'cwd', '--model': 'model', '--effort': 'effort', '--request-id': 'requestId', '--message-file': 'file', '--handoff-file': 'handoffFile' };
+    const names = readonly ? { '--before': 'before', '--turns': 'turns', '--turn': 'turn', '--offset': 'offset', '--snapshot': 'snapshot', '--tool': 'tool', '--tools': 'tools', '--input': 'input', '--answer': 'answer', '--cursor': 'cursor', '--segment': 'segment' } : { '--agent': 'agent', '--name': 'name', '--cwd': 'cwd', '--model': 'model', '--effort': 'effort', '--request-id': 'requestId', '--message-file': 'file', '--handoff-file': 'handoffFile' };
     while (rest.length) {
-      const flag = rest.shift(); const key = names[flag]; const value = rest.shift();
-      if (!key || value === undefined) throw new Error(`Invalid argument: ${flag}`);
+      const flag = rest.shift();
+      if (op === 'spawn' && (flag === '--fork' || flag === '--worktree')) {
+        if (input[flag.slice(2)]) throw new Error(`Duplicate argument: ${flag}`);
+        input[flag.slice(2)] = true; continue;
+      }
+      if (readonly && flag === '--user-inputs') {
+        if (input.userInputs) throw new Error(`Duplicate argument: ${flag}`);
+        input.userInputs = true; continue;
+      }
+      const key = names[flag]; const value = rest.shift();
+      if (!key || value === undefined || input[key] !== undefined) throw new Error(`Invalid argument: ${flag}`);
       input[key] = value;
     }
     if (input.file === '-' && input.handoffFile === '-') throw new Error('Only one file can come from stdin.');
@@ -203,8 +356,8 @@ try {
       delete input.handoffFile;
       if (input.handoff.length > 64000) throw new Error('The handoff file is over the 64000 character limit.');
     }
-    if (op === 'handover' && Object.keys(input).length > 1) throw new Error('Use calli handover without arguments.');
-    if (op === 'history' && !input.target) throw new Error('Give a thread ID from calli handover.');
+    if ((op === 'handover' || op === 'related') && Object.keys(input).length > 1) throw new Error(`Use calli ${op} without arguments.`);
+    if (op === 'history' && !input.target) throw new Error('Give a thread ID from calli related or calli handover.');
     send(input, readonly);
   }
 } catch (err) { console.error(err.message); process.exitCode = 1; }

@@ -1,18 +1,15 @@
 import { useState, type ReactNode } from 'react';
 import { ApiError, type AgentInfo, type Api, type HandoverTarget, type Section, type Thread, type Todo } from '../api';
-import { copyText } from '../clipboard';
+import { conversationPointer, copyText } from '../clipboard';
+import { referenceMachine, useReferenceMachine } from '../reference-input';
 import { folderName } from '../paths';
-import { cancellableHandover } from '../handover';
-import { ChoiceDialog, Dialog } from './Dialog';
-import { HandoverChainDialog } from './HandoverTrail';
-import { HandoverDialog } from './HandoverDialog';
-import { TakeoverDialog } from './TakeoverDialog';
+import { Dialog, DialogSurface } from './Dialog';
+import { HandoffComposer, type HandoffChoice, type HandoffTarget } from './HandoffComposer';
 import { Menu, type MenuEntry } from './Menu';
-import { AgentPicker } from './Pickers';
 import { ChatQuotaMenu } from './ChatQuotaMenu';
-import { IconArchive, IconBack, IconBoard, IconCheck, IconCopy, IconDot, IconEdit, IconFiles, IconFork, IconHand, IconHandover, IconList, IconPin, IconPlus, IconSparkle, IconTerminal, IconTrace, IconTrash, IconWorktree } from './icons';
+import { IconDesktop, IconArchive, IconBoard, IconCheck, IconClock, IconCopy, IconDot, IconEdit, IconExternal, IconFiles, IconFork, IconHandover, IconList, IconPin, IconPlus, IconSparkle, IconTerminal, IconTrace, IconTrash, IconWorktree } from './icons';
 import { formatList, t } from '../i18n';
-import { boardStage, threadAttention, type BoardStage } from '../sidebar';
+import { boardStage, snoozed, threadAttention, type BoardStage } from '../sidebar';
 
 interface Deps {
   api: Api | null;
@@ -33,6 +30,10 @@ interface Deps {
   onSectionsChange: () => void;
   /** Opens the web terminal, from a menu item tied to the thread's directory. */
   onOpenTerminal: () => void;
+  /** Opens the machine desktop beside the conversation when it is available. */
+  onOpenDesktop?: () => void;
+  /** Opens a new-thread draft in the thread's exact directory and worktree. */
+  onNewBeside?: (thread: Thread) => void;
   /** Opens the open thread's files, from its own page menu. */
   onOpenFiles: (thread: Thread) => void;
   onOpenGit?: () => void;
@@ -46,18 +47,14 @@ interface Deps {
   onArchived: (thread: Thread) => void;
   /** The whole conversation as Markdown, for the copy menu. */
   markdownOf: (thread: Thread) => Promise<string>;
+  /** Opens the inline Scheme A handoff/fork composer in the active view when available. */
+  onOpenHandoff?: (target: HandoffTarget) => void;
   /** The auto-titles extension is installed and on: threads get "name it again". */
   autotitle?: boolean;
   /** The board extension is installed and on: threads can be placed in its columns. */
   board?: boolean;
-  /** The handover chain record, offered on threads that belong to one. */
-  chain?: {
-    threads: Thread[];
-    isMerged: (thread: Thread) => boolean;
-    onToggle: (thread: Thread) => void;
-    onSelect: (id: string) => void;
-    onRefresh: () => void;
-  };
+  /** The durable assistant conversation id, never offered per-thread auto follow-up toggles. */
+  routerThreadId?: string | null;
 }
 
 type MenuState = { x: number; y: number; where: 'list' | 'page' } & ({ thread: Thread } | { section: Section });
@@ -67,20 +64,15 @@ type DialogState =
   | { kind: 'delete'; thread: Thread }
   /** The worktree to be deleted holds work that exists nowhere else: asked once more, with the count. */
   | { kind: 'delete-worktree'; thread: Thread; agentSession: boolean; changes: number; commits: number }
-  /** Where the copy should run: beside the original, or in a git worktree of its own. */
-  | { kind: 'fork'; thread: Thread; turnId?: string; branch: string | null; changes: number }
-  | { kind: 'fork-agent'; thread: Thread }
+  /** Fallback floating handoff/fork composer when triggered from a menu without a local composer. */
+  | { kind: 'fork-subchat'; target: HandoffTarget }
+  /** Edit the short purpose tag of a grouped forked sub-conversation. */
+  | { kind: 'fork-tag'; thread: Thread }
   | { kind: 'new-section'; thread: Thread | null }
   | { kind: 'rename-section'; section: Section }
-  | { kind: 'delete-section'; section: Section }
-  /** Get source-session coordinates and progress for another agent to continue in the same directory. */
-  | { kind: 'handover'; thread: Thread }
-  /** Hand the thread over now, choosing who takes over and who writes the summary. */
-  | { kind: 'takeover'; thread: Thread }
-  /** The audit trail of a handover chain this thread belongs to. */
-  | { kind: 'chain'; thread: Thread };
+  | { kind: 'delete-section'; section: Section };
 
-export type ThreadAction = 'rename' | 'pin' | 'fork' | 'archive' | 'restore' | 'delete';
+export type ThreadAction = 'rename' | 'pin' | 'done' | 'fork' | 'handoff' | 'fork-lightweight' | 'fork-subchat' | 'fork-tag' | 'archive' | 'restore' | 'delete';
 
 /** Why a thread cannot be forked right now, or null when it can. */
 export function forkBlocked(thread: Thread, turnId?: string): string | null {
@@ -97,10 +89,13 @@ export function forkBlocked(thread: Thread, turnId?: string): string | null {
  * open thread's own menu serves the conversation being read.
  */
 export function useThreadActions(deps: Deps) {
-  const { api, agents, sections, todos, chain, onTodosChange, onThreadChange, onThreadRemove, onThreadOpen, onMarkedUnread, onSectionsChange, onOpenTerminal, onOpenFiles, onOpenGit, onOpenTrace, onError, onBusy, onArchived, markdownOf, autotitle, board } = deps;
-  /** The chain record when this thread belongs to any handover chain, automatic or manual. */
-  const chainOf = (thread: Thread) => chain && (thread.handover
-    || chain.threads.some(x => x.handover?.sourceId === thread.id)) ? chain : undefined;
+  const { api, agents, sections, todos, onTodosChange, onThreadChange, onThreadRemove, onThreadOpen, onMarkedUnread, onSectionsChange, onOpenTerminal, onOpenDesktop, onNewBeside, onOpenFiles, onOpenGit, onOpenTrace, onError, onBusy, onArchived, markdownOf, onOpenHandoff, autotitle, board, routerThreadId } = deps;
+  const machineId = useReferenceMachine(api?.demo ? null : api);
+  const warmReferenceMachine = () => { if (api && !api.demo) void referenceMachine(api).catch(() => {}); };
+  const copyReference = async (thread: Thread) => {
+    if (!machineId) { warmReferenceMachine(); onError(t('references.copyUnavailable')); return; }
+    if (!await copyText(conversationPointer(thread, undefined, machineId))) onError(t('actions.copyFailed'));
+  };
 
   // The agent chosen in the auto-titles settings names the thread now, by the person's rules. The
   // title itself says when it lands; until then the thread says it is busy naming it.
@@ -118,8 +113,26 @@ export function useThreadActions(deps: Deps) {
   };
   const [menu, setMenu] = useState<MenuState | null>(null);
   const [dialog, setDialog] = useState<DialogState | null>(null);
-  // The agent chosen in the fork-to-another-agent dialog; kept between opens of the same kind.
-  const [forkAgentPick, setForkAgentPick] = useState<string>('');
+
+  const toggleFollowUp = async (thread: Thread) => {
+    if (!api || api.demo) return;
+    try {
+      let res = await api.setThreadAdvance(thread.id, thread.followUp?.enabled ? false : null);
+      if (!thread.followUp?.enabled && !res.enabled) res = await api.setThreadAdvance(thread.id, true);
+      onThreadChange({ ...thread, followUp: { enabled: res.enabled, source: res.source, override: res.override }, advance: res.advance });
+    } catch (e) {
+      onError(e);
+    }
+  };
+  const followUpItem = (thread: Thread): MenuEntry[] =>
+    api && !api.demo && !thread.archivedAt && !thread.coordination && thread.id !== routerThreadId && thread.followUp
+      ? [{
+          id: 'follow-up',
+          label: thread.followUp.enabled ? t('actions.pauseFollowUp') : t('actions.enableFollowUp'),
+          icon: IconSparkle,
+          onSelect: () => void toggleFollowUp(thread),
+        }]
+      : [];
 
   const patch = async (thread: Thread, body: Parameters<Api['updateThread']>[1], then?: () => void) => {
     if (!api) return;
@@ -131,32 +144,110 @@ export function useThreadActions(deps: Deps) {
     }
   };
 
-  // The agent copies its side of the conversation, which can take a few seconds. With a turn, the
-  // copy ends where that turn ended; the agent's own history is read to find that place.
-  //
-  // `where` is left out when the user has not been asked yet. They are asked only when there is
-  // something to choose: the agent can move a copy, and the thread stands in a git repository.
-  const fork = async (thread: Thread, turnId?: string, where?: 'here' | 'worktree', agent?: string) => {
+  const fullForkBlocked = (thread: Thread, turnId?: string): string | null => {
+    const caps = agents.find((a) => a.id === thread.agent)?.capabilities;
+    if (!caps?.fork) return t('actions.forkFullUnsupported');
+    if (turnId && !caps.forkAt) return t('actions.forkFullUnsupported');
+    if (!thread.agentSessionId) return t('actions.forkEmpty');
+    if (thread.status === 'running' && (!turnId || !caps.forkAt)) return t('actions.forkRunning');
+    return null;
+  };
+
+  /** One-click lightweight fork continuation onto a chosen agent/model (with 0-token Arm 2 anchor). */
+  const forkContinue = async (thread: Thread, target: HandoverTarget, firstMessage?: string) => {
     if (!api) return;
-    const blocked = forkBlocked(thread, agent ? undefined : turnId);
-    if (blocked) return onError(blocked);
-    if (!agent && !where && agents.find((a) => a.id === thread.agent)?.capabilities.forkInto) {
-      // An older daemon has no such question to answer; then the copy is made in place, as before.
-      const options = await api.forkOptions(thread.id).catch(() => null);
-      if (options?.worktree.available) {
-        return setDialog({ kind: 'fork', thread, turnId, branch: options.worktree.branch ?? null, changes: options.worktree.changes ?? 0 });
-      }
-    }
-    onBusy({ threadId: thread.id, message: where === 'worktree' ? t('actions.forkingWorktree') : t('actions.forking') });
+    onBusy({ threadId: thread.id, message: t('actions.forking') });
     try {
-      // To another agent the whole conversation goes over; a turn of arrival is its own agent's to ask.
-      const copy = agent
-        ? await api.forkThread(thread.id, { agent })
-        : await api.forkThread(thread.id, { turnId, worktree: where === 'worktree' });
+      const copy = await api.forkThread(thread.id, {
+        grouped: true,
+        lightweight: true,
+        forkKind: 'handoff',
+        agent: target.agent,
+        ...(target.model !== undefined ? { model: target.model } : {}),
+        continueFromSource: true,
+        ...(firstMessage ? { firstMessage } : {}),
+      });
       onThreadOpen(copy);
     } catch (e) {
-      // The agent keeps its own record of the conversation. A turn it has no record of (one that
-      // never reached it, say) is not a place its copy can stop.
+      onError(e);
+      throw e;
+    } finally {
+      onBusy(null);
+    }
+  };
+
+  const submitHandoff = async (thread: Thread, choice: HandoffChoice) => {
+    if (!api) return;
+    onBusy({ threadId: thread.id, message: choice.worktree ? t('actions.forkingWorktree') : t('actions.forking') });
+    try {
+      const copy = await api.forkThread(thread.id, {
+        agent: choice.agent,
+        model: choice.model,
+        effort: choice.effort,
+        speed: choice.speed,
+        worktree: choice.worktree,
+        grouped: true,
+        lightweight: choice.lightweight,
+        continueFromSource: choice.continueFromSource,
+        forkKind: choice.forkKind,
+        firstMessage: choice.firstMessage || undefined,
+        images: choice.images.length ? choice.images : undefined,
+        references: choice.references.length ? choice.references : undefined,
+      });
+      onThreadOpen(copy);
+    } catch (e) {
+      onError(e);
+      throw e;
+    } finally {
+      onBusy(null);
+    }
+  };
+
+  const openForkSheet = async (thread: Thread, mode: 'fork' | 'handoff') => {
+    if (!api) return;
+    const isHandoff = mode === 'handoff';
+    const [options, fresh] = await Promise.all([
+      api.forkOptions(thread.id, { lightweight: isHandoff }).catch(() => null),
+      thread.agentSessionId ? Promise.resolve(thread) : api.thread(thread.id).catch(() => thread),
+    ]);
+    const resolved = fresh.agentSessionId && !thread.agentSessionId
+      ? { ...fresh, status: thread.status }
+      : thread;
+    const effectiveMode = !isHandoff && fullForkBlocked(resolved) ? 'handoff' : mode;
+    const target: HandoffTarget = {
+      thread: resolved,
+      mode: effectiveMode,
+      worktreeAvailable: Boolean(options?.worktree.available),
+      worktreeBranch: options?.worktree.branch ?? null,
+      worktreeChanges: options?.worktree.changes ?? 0,
+    };
+    if (onOpenHandoff) onOpenHandoff(target);
+    else setDialog({ kind: 'fork-subchat', target });
+  };
+
+  /**
+   * Codex-style 1-click native fork from a reply's fork icon (grouped under the parent topic).
+   * Falls back cleanly to the "Continue in new chat" sheet while running or when the agent lacks native fork.
+   */
+  const forkDirect = async (thread: Thread, turnId?: string) => {
+    if (!api) return;
+    const fresh = thread.agentSessionId ? thread : await api.thread(thread.id).catch(() => thread);
+    const target = fresh.agentSessionId && !thread.agentSessionId
+      ? { ...fresh, status: thread.status }
+      : thread;
+    if (fullForkBlocked(target, turnId)) {
+      return void openForkSheet(target, 'handoff');
+    }
+    onBusy({ threadId: target.id, message: t('actions.forking') });
+    try {
+      const copy = await api.forkThread(target.id, {
+        ...(turnId ? { turnId } : {}),
+        grouped: true,
+        lightweight: false,
+        forkKind: 'fork',
+      });
+      onThreadOpen(copy);
+    } catch (e) {
       if (turnId && e instanceof Error && /own history|cannot stop a copy|whole conversation/.test(e.message)) {
         return onError(t('actions.forkMismatch'));
       }
@@ -166,24 +257,22 @@ export function useThreadActions(deps: Deps) {
     }
   };
 
-  // Unlinks a handover made by hand: the conversation stays where it is and leaves the chain.
-  const cancelHandover = async (thread: Thread) => {
-    if (!api) return;
-    try {
-      onThreadChange((await api.detachAutomaticHandover(thread.id)).thread);
-    } catch (e) {
-      onError(e);
-    }
-  };
-
   const run = (action: ThreadAction, thread: Thread) => {
     switch (action) {
       case 'fork':
-        return void fork(thread);
+        return void openForkSheet(thread, 'fork');
+      case 'handoff':
+      case 'fork-lightweight':
+      case 'fork-subchat':
+        return void openForkSheet(thread, 'handoff');
+      case 'fork-tag':
+        return setDialog({ kind: 'fork-tag', thread });
       case 'rename':
         return setDialog({ kind: 'rename', thread });
       case 'pin':
         return void patch(thread, { pinned: !thread.pinned });
+      case 'done':
+        return void patch(thread, { done: !thread.doneAt });
       case 'archive':
         // The row is about to vanish; the undo is offered where the thread was noticed.
         return void patch(thread, { archived: true }, () => onArchived(thread));
@@ -205,6 +294,33 @@ export function useThreadActions(deps: Deps) {
     }
   };
 
+  /** The snooze menu, the same in every menu that holds it: quiet this thread until a chosen time,
+   *  as an inbox is snoozed. Presets only — an exact minute is rarely the point. */
+  const snoozeMenu = (thread: Thread): MenuEntry => {
+    const set = (at: number) => () => void patch(thread, { snoozedUntil: new Date(at).toISOString() });
+    const morning = (days: number) => {
+      const d = new Date();
+      d.setDate(d.getDate() + days);
+      d.setHours(9, 0, 0, 0);
+      return d.getTime();
+    };
+    return {
+      id: 'snooze',
+      label: t('actions.snooze'),
+      icon: IconClock,
+      submenu: [
+        { id: 'snooze-1h', label: t('actions.snooze1h'), onSelect: set(Date.now() + 3600_000) },
+        { id: 'snooze-morning', label: t('actions.snoozeMorning'), onSelect: set(morning(1)) },
+        { id: 'snooze-week', label: t('actions.snoozeWeek'), onSelect: set(morning(7)) },
+        // Only a thread that is quiet now has something to call off.
+        ...(snoozed(thread) ? [
+          'separator',
+          { id: 'snooze-off', label: t('actions.snoozeOff'), onSelect: () => void patch(thread, { snoozedUntil: null }) },
+        ] as MenuEntry[] : []),
+      ],
+    };
+  };
+
   /** What a row's menu offers: how the thread sits in the list. As in ChatGPT and the Claude app,
    *  a row menu holds only row management, never the conversation's own tools. */
   const listItems = (thread: Thread): MenuEntry[] => {
@@ -223,6 +339,12 @@ export function useThreadActions(deps: Deps) {
       onSelect: () => void (id === 'done' ? patch(thread, { done: stage !== 'done' }) : stage !== id && patch(thread, { stage: id })),
     });
     return [
+      ...(onNewBeside ? [{ id: 'new-beside', label: t('actions.newBeside'), icon: IconPlus, onSelect: () => onNewBeside(thread) }] : []),
+      ...(!thread.archivedAt ? [
+        { id: 'fork', label: t('sidebar.fork'), icon: IconFork, disabled: Boolean(fullForkBlocked(thread)), onSelect: () => run('fork', thread) },
+        { id: 'handoff', label: t('actions.handoffContinue'), icon: IconHandover, onSelect: () => run('handoff', thread) },
+        { id: 'done', label: thread.doneAt ? t('actions.unmarkDone') : t('actions.markDone'), icon: IconCheck, onSelect: () => run('done', thread) },
+      ] : []),
       { id: 'pin', label: thread.pinned ? t('actions.unpin') : t('actions.pin'), icon: IconPin, onSelect: () => run('pin', thread) },
       {
         id: 'unread',
@@ -230,7 +352,13 @@ export function useThreadActions(deps: Deps) {
         icon: IconDot,
         onSelect: () => void patch(thread, { unread: !thread.unread }, thread.unread ? undefined : () => onMarkedUnread(thread)),
       },
+      snoozeMenu(thread),
+      ...followUpItem(thread),
       { id: 'rename', label: t('actions.rename'), icon: IconEdit, onSelect: () => run('rename', thread) },
+      ...(thread.forkGroup ? [
+        { id: 'fork-tag', label: t('actions.editForkTag'), icon: IconFork, onSelect: () => run('fork-tag', thread) },
+        { id: 'fork-promote', label: t('actions.forkPromote'), icon: IconExternal, onSelect: () => void patch(thread, { forkGroup: null }) },
+      ] : []),
       ...(autotitle ? [{ id: 'autotitle', label: t('actions.autotitle'), icon: IconSparkle, onSelect: () => void autoName(thread) }] : []),
       ...(board ? [{ id: 'board', label: t('actions.board'), icon: IconBoard, submenu: (['backlog', 'doing', 'blocked', 'review', 'done'] as const).map(place) }] : []),
       {
@@ -296,6 +424,9 @@ export function useThreadActions(deps: Deps) {
     { id: 'files', label: t('files.files'), icon: IconFiles, onSelect: () => onOpenFiles(thread) },
     ...(onOpenGit && !api?.demo ? [{ id: 'git', label: t('git.label'), icon: IconWorktree, onSelect: onOpenGit }] : []),
     { id: 'terminal', label: t('actions.terminal'), icon: IconTerminal, onSelect: onOpenTerminal },
+    ...(onOpenDesktop ? [{ id: 'desktop', label: t('desktop.title'), icon: IconDesktop, onSelect: onOpenDesktop }] : []),
+    ...(onNewBeside ? [{ id: 'new-beside', label: t('actions.newBeside'), icon: IconPlus, onSelect: () => onNewBeside(thread) }] : []),
+    ...(!thread.archivedAt ? [{ id: 'done', label: thread.doneAt ? t('actions.unmarkDone') : t('actions.markDone'), icon: IconCheck, onSelect: () => run('done', thread) }] : []),
     { id: 'pin', label: thread.pinned ? t('actions.unpin') : t('actions.pin'), icon: IconPin, onSelect: () => run('pin', thread) },
     {
       id: 'unread',
@@ -303,6 +434,8 @@ export function useThreadActions(deps: Deps) {
       icon: IconDot,
       onSelect: () => void patch(thread, { unread: !thread.unread }, thread.unread ? undefined : () => onMarkedUnread(thread)),
     },
+    snoozeMenu(thread),
+    ...followUpItem(thread),
     { id: 'rename', label: t('actions.rename'), icon: IconEdit, onSelect: () => run('rename', thread) },
     ...(autotitle ? [{ id: 'autotitle', label: t('actions.autotitle'), icon: IconSparkle, onSelect: () => void autoName(thread) }] : []),
     {
@@ -310,6 +443,7 @@ export function useThreadActions(deps: Deps) {
       label: t('common.copy'),
       icon: IconCopy,
       submenu: [
+        { id: 'copy-reference', label: t('actions.copyReference'), onSelect: () => void copyReference(thread) },
         { id: 'copy-md', label: t('actions.copyMarkdown'), onSelect: () => void copy(markdownOf(thread)) },
         {
           id: 'copy-resume',
@@ -324,18 +458,14 @@ export function useThreadActions(deps: Deps) {
           onSelect: () => void copy(thread.agentSessionId),
         },
         { id: 'copy-cwd', label: t('actions.cwd'), onSelect: () => void copy(thread.cwd) },
+        ...(api && !api.demo ? [{ id: 'copy-handover', label: t('handover.copy'), onSelect: () => void copy(api.handoverSummary(thread.id).then((r) => ('summary' in r ? r.summary : ''))) }] : []),
       ],
     },
-    { id: 'continuation', label: t('actions.forkAndHandover'), icon: IconHand, submenu: [
-      ...(agents.find((a) => a.id === thread.agent)?.capabilities.fork
-        ? [{ id: 'fork', label: t('sidebar.fork'), icon: IconFork, disabled: forkBlocked(thread) !== null, onSelect: () => run('fork', thread) }]
-        : []),
-      { id: 'handover', label: t('handover.title'), icon: IconHand, onSelect: () => setDialog({ kind: 'handover', thread }) },
-      ...(chainOf(thread) ? [{ id: 'chain', label: t('handover.trail.title'), icon: IconHandover, onSelect: () => setDialog({ kind: 'chain', thread }) }] : []),
-    ] },
-    // A handover made by hand can be unlinked: both conversations stay, the chain card lets go.
-    ...(cancellableHandover(thread)
-      ? [{ id: 'cancel-handover', label: t('handover.cancel'), icon: IconBack, onSelect: () => void cancelHandover(thread) }]
+    ...(!thread.archivedAt
+      ? [
+          { id: 'fork', label: t('sidebar.fork'), icon: IconFork, disabled: Boolean(fullForkBlocked(thread)), onSelect: () => run('fork', thread) },
+          { id: 'handoff', label: t('actions.handoffContinue'), icon: IconHandover, onSelect: () => run('handoff', thread) },
+        ]
       : []),
     // A phone reaches the trace from the overview instead, so the bar keeps no button of its own.
     ...(onOpenTrace ? [{ id: 'trace', label: t('trace.openTrace'), icon: IconTrace, onSelect: onOpenTrace }] : []),
@@ -430,53 +560,36 @@ export function useThreadActions(deps: Deps) {
           onCancel={close}
         />
       );
-    } else if (dialog.kind === 'fork') {
-      const { thread, turnId, branch, changes } = dialog;
-      // Another agent of the same kind can take the whole conversation: offered when one exists.
-      const kind = agents.find((a) => a.id === thread.agent)?.adapter;
-      const elsewhere = kind !== undefined && agents.some((a) => a.id !== thread.agent && a.adapter === kind && a.available && !a.hidden);
+    } else if (dialog.kind === 'fork-subchat') {
+      const { target } = dialog;
       dialogNode = (
-        <ChoiceDialog
-          title={t('actions.forkTitle')}
-          choices={[
-            { id: 'here', icon: <IconFork size={18} />, label: t('actions.forkHere'), hint: t('actions.forkHereHint') },
-            {
-              id: 'worktree',
-              icon: <IconWorktree size={18} />,
-              label: t('actions.forkWorktree'),
-              hint: t('actions.forkWorktreeHint', branch, changes),
-            },
-            ...(elsewhere ? [{ id: 'agent', icon: <IconHandover size={18} />, label: t('actions.forkAgent'), hint: t('actions.forkAgentHint') }] : []),
-          ]}
-          onPick={(id) => {
-            close();
-            if (id === 'agent') setDialog({ kind: 'fork-agent', thread });
-            else void fork(thread, turnId, id === 'worktree' ? 'worktree' : 'here');
-          }}
-          onCancel={close}
-        />
+        <DialogSurface className="handoff-dialog-float" labelledBy="handoff-dialog-label" onClose={close}>
+          <span id="handoff-dialog-label" className="sr-only">
+            {target.mode === 'handoff' ? t('actions.handoffContinue') : t('sidebar.fork')}
+          </span>
+          <HandoffComposer
+            api={api}
+            agents={agents}
+            target={target}
+            onError={onError}
+            onConfirm={async (choice) => {
+              await submitHandoff(target.thread, choice);
+              close();
+            }}
+            onCancel={close}
+          />
+        </DialogSurface>
       );
-    } else if (dialog.kind === 'fork-agent') {
+    } else if (dialog.kind === 'fork-tag') {
       const { thread } = dialog;
-      const [picked, setPicked] = [forkAgentPick, setForkAgentPick];
-      const kind = agents.find((a) => a.id === thread.agent)?.adapter;
       dialogNode = (
         <Dialog
-          title={t('actions.forkAgentTitle')}
-          message={t('actions.forkAgentNote')}
-          confirmLabel={t('actions.forkAgentGo')}
-          confirmDisabled={!picked || !agents.some((a) => a.id === picked && a.available && !a.hidden)}
-          onConfirm={() => {
-            const agent = picked;
-            close();
-            if (agent) void fork(thread, undefined, undefined, agent);
-          }}
+          title={t('actions.editForkTagTitle')}
+          input={{ initial: thread.forkTag ?? '', label: t('actions.forkTagLabel') }}
+          confirmLabel={t('actions.save')}
+          onConfirm={(value) => void guard(async () => onThreadChange(await api.updateThread(thread.id, { forkTag: (value ?? '').trim() || null })))}
           onCancel={close}
-        >
-          <fieldset className="handover-successor">
-            <AgentPicker api={api} agents={agents.filter((a) => a.adapter === undefined || kind === undefined || a.adapter === kind)} value={picked ?? ''} onChange={setPicked} />
-          </fieldset>
-        </Dialog>
+        />
       );
     } else if (dialog.kind === 'new-section') {
       const { thread } = dialog;
@@ -512,25 +625,6 @@ export function useThreadActions(deps: Deps) {
           onCancel={close}
         />
       );
-    } else if (dialog.kind === 'handover') {
-      const { thread } = dialog;
-      dialogNode = (
-        <HandoverDialog api={api} thread={thread} agents={agents} onOpen={onThreadOpen} onClose={close} />
-      );
-    } else if (dialog.kind === 'takeover') {
-      const { thread } = dialog;
-      dialogNode = (
-        <TakeoverDialog api={api} thread={thread} agents={agents} onClose={close}
-          onTakeOver={async (target, summary) => onThreadOpen(await api.takeOver(thread.id, target, undefined, summary))} />
-      );
-    } else if (dialog.kind === 'chain') {
-      const record = chainOf(dialog.thread);
-      const { thread } = dialog;
-      dialogNode = record && (
-        <HandoverChainDialog api={api} thread={thread} threads={record.threads} agentLabel={(id) => agents.find(a => a.id === id)?.label ?? id}
-          merged={record.isMerged(thread)} onToggle={() => record.onToggle(thread)} onSelect={record.onSelect}
-          onRefresh={record.onRefresh} onClose={close} />
-      );
     } else {
       const { section } = dialog;
       dialogNode = (
@@ -558,6 +652,7 @@ export function useThreadActions(deps: Deps) {
           label={'thread' in menu ? menu.thread.title : menu.section.name}
           x={menu.x}
           y={menu.y}
+          corner={menu.where === 'page' ? 'top-right' : 'top-left'}
           items={'thread' in menu ? (menu.where === 'list' ? listItems(menu.thread) : pageItems(menu.thread)) : sectionItems(menu.section)}
           dense={menu.where === 'page'}
           // The quota belongs to the conversation being read, not to a row in the list.
@@ -573,34 +668,22 @@ export function useThreadActions(deps: Deps) {
   return {
     openThreadMenu: (thread: Thread, x: number, y: number) => setMenu({ thread, x, y, where: 'list' }),
     /** Opens the open thread's own "…": the conversation's tools, without the list's management. */
-    openPageMenu: (thread: Thread, x: number, y: number) => setMenu({ thread, x, y, where: 'page' }),
+    openPageMenu: (thread: Thread, x: number, y: number) => { warmReferenceMachine(); setMenu({ thread, x, y, where: 'page' }); },
     openSectionMenu: (section: Section, x: number, y: number) => setMenu({ section, x, y, where: 'list' }),
     copyConversation: (thread: Thread) => void copy(markdownOf(thread)),
     newSection: () => setDialog({ kind: 'new-section', thread: null }),
-    /** Opens the handover, to pick who takes over or copy what it says. */
-    handover: (thread: Thread) => setDialog({ kind: 'handover', thread }),
-    /** Opens the handover started by hand: who takes over, and who writes its summary. */
-    autoHandover: (thread: Thread) => setDialog({ kind: 'takeover', thread }),
-    /** Opens the handover chain, where an automatic takeover can be called off. */
-    chain: (thread: Thread) => setDialog({ kind: 'chain', thread }),
-    /** Whether the thread is part of a handover chain, so the chain dialog applies to it. */
-    inChain: (thread: Thread) => Boolean(chainOf(thread)),
-    /**
-     * Hands the thread to `target` at once: the hub continues it in a new conversation in the same
-     * place, with its queue and collaboration lead. For when the thread's own agent cannot go on, so
-     * it is not asked. `note` is what the person adds for the successor.
-     */
-    takeOver: async (thread: Thread, target: string | HandoverTarget, note?: string) => {
-      if (!api) return;
-      try {
-        onThreadOpen(await api.takeOver(thread.id, target, note));
-      } catch (e) {
-        onError(e);
-        throw e;
-      }
-    },
-    /** Forks so that the copy ends with the given turn. */
-    forkAt: (thread: Thread, turnId: string) => void fork(thread, turnId),
+    /** Opens the unified Fork sheet. */
+    autoHandover: (thread: Thread) => void openForkSheet(thread, 'handoff'),
+    /** One-click lightweight fork continuation onto a target agent/model. */
+    forkContinue,
+    /** Codex-style 1-click native fork (or fallback handoff sheet while running / unsupported). */
+    forkAt: (thread: Thread, turnId?: string) => void forkDirect(thread, turnId),
+    /** Opens the "Continue in new chat" composer (0-token anchor + cross-Agent/Model switching). */
+    handoff: (thread: Thread) => void openForkSheet(thread, 'handoff'),
+    /** Alias for opening the new-session continuation composer from sidebar / recovery controls. */
+    forkSubchat: (thread: Thread) => void openForkSheet(thread, 'handoff'),
+    /** Executes a confirmed handoff/fork choice against the daemon. */
+    submitHandoff,
     run,
     layer,
   };

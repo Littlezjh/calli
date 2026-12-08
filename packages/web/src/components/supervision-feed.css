@@ -1,0 +1,1234 @@
+/*
+ * Topic main-chat supervision timeline elements and LoopX Mist Blue bottom dock strip.
+ * Strictly scoped under .tsup-* to prevent style clobbering (docs/LESSONS.md #9).
+ */
+
+.tsup-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 4px 0;
+  max-width: 100%;
+}
+
+.tsup-handoff-list {
+  width: 100%;
+  gap: 8px;
+}
+
+/* ---------- 1. Flat inline dispatched branch card (LoopX Screenshot style) ---------- */
+
+.tsup-handoff-card {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text);
+  overflow: hidden;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.tsup-handoff-card.is-waiting {
+  border-color: color-mix(in srgb, var(--warn) 38%, var(--border));
+}
+
+.tsup-handoff-card.is-error {
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--border));
+}
+
+.tsup-handoff-card.interactive:hover {
+  border-color: var(--border-strong);
+}
+
+.tsup-handoff-card.is-waiting.interactive:hover {
+  border-color: color-mix(in srgb, var(--warn) 56%, var(--border));
+}
+
+.tsup-dispatch-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  min-width: 0;
+}
+
+.tsup-dispatch-hit {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: inherit;
+  text-align: left;
+  font: inherit;
+}
+
+button.tsup-dispatch-hit {
+  cursor: pointer;
+}
+
+.tsup-dispatch-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 0.84rem;
+  line-height: 1.38;
+  min-width: 0;
+}
+
+.tsup-dispatch-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.tsup-dispatch-branch {
+  color: var(--faint);
+  font-size: 0.82rem;
+  flex: none;
+}
+
+.tsup-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--muted);
+  flex: none;
+}
+
+.tsup-status-dot.is-waiting {
+  background: var(--warn);
+}
+
+.tsup-status-dot.is-running {
+  background: #3b63b8;
+  animation: tsupBreathe 2.2s ease-in-out infinite;
+}
+
+.tsup-status-dot.is-done {
+  background: var(--positive);
+}
+
+.tsup-status-dot.is-error {
+  background: var(--danger);
+}
+
+@keyframes tsupBreathe {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.86); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tsup-status-dot.is-running,
+  .tsup-dock-dot.running {
+    animation: none;
+  }
+}
+
+.tsup-dispatch-sep {
+  color: var(--faint);
+}
+
+.tsup-dispatch-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.78rem;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.tsup-dispatch-status.is-waiting {
+  color: var(--warn);
+}
+
+.tsup-dispatch-status.is-running {
+  color: #3b63b8;
+}
+
+.tsup-dispatch-status.is-done {
+  color: var(--positive);
+}
+
+.tsup-dispatch-status.is-error {
+  color: var(--danger);
+}
+
+.tsup-sup-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: rgba(22, 163, 74, 0.1);
+  color: #15803d;
+  font-size: 0.72rem;
+  font-weight: 550;
+  flex: none;
+}
+
+.tsup-dispatch-time {
+  font-size: 0.75rem;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.tsup-dispatch-arrow {
+  margin-left: auto;
+  color: var(--faint);
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+
+.tsup-dispatch-meta {
+  padding-left: 24px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 0.75rem;
+  color: var(--muted);
+  min-width: 0;
+}
+
+.tsup-dispatch-agent {
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.tsup-dispatch-meta-item {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tsup-dispatch-detail-btn {
+  flex: none;
+  min-height: 28px;
+  padding: 0 11px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.75rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.tsup-dispatch-detail-btn:hover {
+  background: var(--hover);
+  border-color: var(--border-strong);
+}
+
+.tsup-dispatch-reason {
+  padding: 7px 14px;
+  font-size: 0.78rem;
+  font-weight: 500;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.tsup-dispatch-reason.is-warn {
+  border-top: 1px solid color-mix(in srgb, var(--warn) 22%, var(--border));
+  background: color-mix(in srgb, var(--warn) 6%, var(--surface));
+  color: var(--warn);
+}
+
+.tsup-dispatch-reason.is-error {
+  border-top: 1px solid color-mix(in srgb, var(--danger) 24%, var(--border));
+  background: color-mix(in srgb, var(--danger) 6%, var(--surface));
+  color: var(--danger);
+}
+
+/* ---------- 2. Unified expandable auto-answer capsule ---------- */
+
+.tsup-answer-box {
+  display: flex;
+  flex-direction: column;
+  max-width: 100%;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  background: var(--user-bg);
+  color: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1.35;
+  transition: border-color 0.12s ease;
+}
+
+.tsup-answer-box:hover {
+  border-color: var(--border);
+}
+
+.tsup-answer-box.open {
+  width: 100%;
+  border-radius: var(--radius);
+  border-color: var(--border);
+  background: var(--surface-2);
+}
+
+.tsup-answer-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 4px 12px;
+}
+
+.tsup-answer-branch {
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--text);
+  font: inherit;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tsup-answer-branch.static {
+  cursor: default;
+}
+
+.tsup-answer-branch:not(.static):hover {
+  text-decoration: underline;
+}
+
+.tsup-answer-toggle {
+  flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  border: none;
+  background: transparent;
+  padding: 0;
+  color: var(--muted);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tsup-answer-toggle:hover {
+  color: var(--text);
+}
+
+.tsup-answer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px 12px 10px;
+  border-top: 1px solid var(--border);
+}
+
+/* ---------- 3. Collapsible pills & borderless routine background fold ---------- */
+
+.tsup-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-height: 32px;
+  padding: 5px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill);
+  background: var(--user-bg);
+  color: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1.35;
+  cursor: pointer;
+  text-align: left;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.tsup-pill:hover {
+  background: var(--hover);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+/* LoopX quiet borderless routine fold line (`> 已在后台处理 ... ⌄`). */
+.tsup-pill.tsup-routine-toggle {
+  padding: 4px 8px 4px 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--faint);
+  font-size: 0.78rem;
+}
+
+.tsup-pill.tsup-routine-toggle:hover {
+  background: color-mix(in srgb, var(--hover) 65%, transparent);
+  color: var(--muted);
+}
+
+.tsup-pill.tsup-routine-toggle .tsup-pill-title {
+  color: inherit;
+  font-weight: 500;
+}
+
+.tsup-routine-quote {
+  font-family: var(--mono);
+  color: var(--faint);
+  flex: none;
+}
+
+.tsup-pill-icon {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: var(--positive);
+}
+
+.tsup-pill-icon.rejected {
+  color: var(--warn);
+}
+
+.tsup-pill-icon.muted {
+  color: var(--muted);
+}
+
+.tsup-pill-text {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tsup-pill-title {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.tsup-pill-chevron {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: var(--faint);
+}
+
+.tsup-detail-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.tsup-detail-item:first-of-type {
+  padding-top: 0;
+  border-top: none;
+}
+
+.tsup-detail-q {
+  color: var(--text);
+  font-weight: 500;
+  word-break: break-word;
+}
+
+.tsup-detail-meta {
+  color: var(--muted);
+  word-break: break-word;
+}
+
+/* ---------- 4. @督办巡检 inline soft-grey patrol card (LoopX Screenshot style) ---------- */
+
+.tsup-patrol-card {
+  width: min(540px, 100%);
+  padding: 11px 14px;
+  border-radius: 14px;
+  background: #f4f5f7;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tsup-patrol-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 0.78rem;
+  line-height: 1.3;
+}
+
+.tsup-patrol-tag {
+  color: #1677ff;
+  font-weight: 600;
+}
+
+.tsup-patrol-chip {
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  font-size: 0.72rem;
+  font-weight: 550;
+}
+
+.tsup-patrol-chip.is-warn {
+  background: rgba(194, 65, 12, 0.12);
+  color: #c2410c;
+}
+
+.tsup-patrol-chip.is-info {
+  background: #e8f3ff;
+  color: #1677ff;
+}
+
+.tsup-patrol-chip.is-ok {
+  background: rgba(22, 163, 74, 0.12);
+  color: #15803d;
+}
+
+.tsup-patrol-time {
+  font-size: 0.72rem;
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.tsup-patrol-body {
+  font-size: 0.85rem;
+  line-height: 1.55;
+  color: var(--text);
+  min-width: 0;
+}
+
+.tsup-patrol-body .row.assistant {
+  margin: 0;
+  padding: 0;
+}
+
+.tsup-patrol-body .markdown > :first-child {
+  margin-top: 0;
+}
+
+.tsup-patrol-body .markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.tsup-patrol-body.clamped {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.tsup-patrol-toggle {
+  align-self: flex-start;
+  border: 0;
+  background: transparent;
+  padding: 2px 0;
+  min-height: 24px;
+  color: #1677ff;
+  font-size: 0.78rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .tsup-patrol-toggle:hover {
+    text-decoration: underline;
+  }
+}
+
+/* ---------- 5. Collapsed instruction card & quiet marks ---------- */
+
+.tsup-say {
+  width: 100%;
+  max-width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tsup-say-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.tsup-interrupt-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 2px;
+  background: var(--warn);
+  flex: none;
+}
+
+.tsup-interrupt-label {
+  color: var(--text);
+  font-weight: 500;
+}
+
+.tsup-target-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border-radius: var(--radius-sm);
+  color: var(--link);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tsup-target-link:hover {
+  text-decoration: underline;
+}
+
+.tsup-say-box {
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background: var(--user-bg);
+  color: var(--text);
+  font-size: 0.875rem;
+  line-height: 1.5;
+  word-break: break-word;
+}
+
+.tsup-say-text {
+  white-space: pre-wrap;
+}
+
+.tsup-say-text.clamped {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
+
+.tsup-say-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 6px;
+}
+
+.tsup-expand-btn,
+.tsup-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 0;
+  border: none;
+  background: transparent;
+  color: var(--link);
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.tsup-copy-btn {
+  color: var(--muted);
+}
+
+.tsup-copy-btn:hover {
+  color: var(--text);
+}
+
+.tsup-down-chevron {
+  display: inline-flex;
+  align-items: center;
+  transform: rotate(90deg);
+  transition: transform 0.14s ease;
+}
+
+.tsup-down-chevron.open {
+  transform: rotate(-90deg);
+}
+
+.tsup-watch-line {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 0.8rem;
+  line-height: 1.4;
+  padding: 3px 2px;
+}
+
+.tsup-silent-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 4px 0;
+}
+
+.tsup-silent-body {
+  margin-left: 10px;
+  padding: 4px 0 4px 12px;
+  border-left: 2px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* ---------- 6. Bottom Dock: LoopX Mist Blue frameless pills & popover ---------- */
+
+.tsup-dock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  max-width: calc(var(--content-w) + 32px);
+  margin: 0 auto;
+  padding: 8px 16px 8px;
+  background: linear-gradient(transparent, color-mix(in srgb, var(--bg) 92%, transparent) 34%, var(--bg));
+}
+
+.tsup-dock-watch-row {
+  display: flex;
+  min-width: 0;
+}
+
+.tsup-dock-watch-row .pop {
+  max-width: 100%;
+}
+
+.tsup-dock-watch-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-height: 26px;
+  padding: 2px 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.78rem;
+  line-height: 1.3;
+  cursor: pointer;
+  text-align: left;
+}
+
+.tsup-dock-watch-bar:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.tsup-dock-watch-bar > svg {
+  flex: none;
+}
+
+.tsup-dock-watch-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tsup-dock-pills {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tsup-dock-pills::-webkit-scrollbar {
+  display: none;
+}
+
+.tsup-dock-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 4px 12px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: #f1f2f4;
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  flex: none;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.tsup-dock-pill:hover {
+  background: var(--active);
+  color: var(--text);
+}
+
+/* Mist Blue pill when attention is needed (LoopX Screenshot style). */
+.tsup-dock-pill.is-needs.attention {
+  background: #e8f3ff;
+  color: #1677ff;
+}
+
+.tsup-dock-pill.is-needs.attention:hover {
+  background: #d8ebff;
+  color: #1677ff;
+}
+
+.tsup-dock-pill.is-needs.attention[aria-expanded='true'],
+.tsup-dock-pill.is-progress[aria-expanded='true'] {
+  background: #1677ff;
+  color: var(--on-color);
+}
+
+.tsup-dock-pill.is-progress[aria-expanded='true'] .tsup-dock-dot.running {
+  background: var(--on-color);
+}
+
+.tsup-dock-pill.is-done.is-unseen {
+  background: rgba(22, 163, 74, 0.1);
+  color: #15803d;
+}
+
+.tsup-dock-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--muted);
+  flex: none;
+}
+
+.tsup-dock-dot.warn {
+  background: var(--warn);
+}
+
+.tsup-dock-dot.running {
+  background: #16a34a;
+  animation: tsupBreathe 2.2s ease-in-out infinite;
+}
+
+/* ---------- 7. Popover tray & in-place decision cards ---------- */
+
+.tsup-pop {
+  width: min(388px, calc(100vw - 24px));
+  max-height: min(400px, 58vh);
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.tsup-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px 2px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.tsup-pop-status {
+  padding: 4px 8px;
+  font-size: 0.76rem;
+  color: var(--muted);
+}
+
+.tsup-pop-status.warn {
+  color: var(--warn);
+}
+
+.tsup-needs-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 4px;
+}
+
+.tsup-branch-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.tsup-branch-card:hover {
+  background: var(--surface-2);
+  border-color: var(--border-strong);
+}
+
+.tsup-branch-lead {
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-pill);
+  background: var(--user-bg);
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.tsup-branch-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tsup-branch-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.tsup-branch-title {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tsup-branch-tag {
+  flex: none;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.68rem;
+  font-weight: 500;
+}
+
+.tsup-branch-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.75rem;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tsup-branch-sub.is-waiting,
+.tsup-branch-sub.is-error {
+  color: var(--warn);
+}
+
+.tsup-branch-sub.is-done {
+  color: var(--positive);
+}
+
+.tsup-branch-meta-tail {
+  color: var(--faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tsup-branch-open {
+  flex: none;
+  color: var(--faint);
+  display: inline-flex;
+  align-items: center;
+}
+
+/* In-place approval / question box inside Needs-You popover. */
+.tsup-inline-req {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-2);
+  font-size: 0.78rem;
+}
+
+.tsup-inline-req-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.tsup-inline-req-title {
+  color: var(--text);
+  font-weight: 500;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.tsup-inline-badge.warn {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--writing-todo-bg);
+  color: var(--warn);
+  font-size: 0.68rem;
+  font-weight: 500;
+}
+
+.tsup-inline-reason {
+  color: var(--muted);
+  font-size: 0.74rem;
+  line-height: 1.35;
+}
+
+.tsup-inline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.tsup-inline-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.76rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.tsup-inline-btn:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.tsup-inline-btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+.tsup-inline-btn.primary:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.tsup-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 0.68rem;
+  line-height: 1;
+}
+
+.tsup-inline-btn.primary .tsup-kbd {
+  border-color: transparent;
+  background: rgba(255, 255, 255, 0.2);
+  color: var(--accent-fg);
+}
+
+.tsup-rec-tag {
+  font-size: 0.68rem;
+  opacity: 0.85;
+}
+
+.tsup-inline-done {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  font-size: 0.76rem;
+  color: var(--positive);
+}
+
+.tsup-pop-empty {
+  padding: 12px 10px;
+  font-size: 0.8rem;
+  color: var(--muted);
+  text-align: center;
+}
+
+.tsup-watch-detail {
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.8125rem;
+}
+
+.tsup-watch-goal {
+  color: var(--text);
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.tsup-watch-meta {
+  color: var(--muted);
+  font-size: 0.76rem;
+}
+
+.tsup-watch-stop {
+  align-self: flex-start;
+  min-height: 32px;
+  padding: 5px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.tsup-watch-stop:hover {
+  background: var(--hover);
+}
+
+/* ---------- Dark Theme Overrides ---------- */
+
+:root[data-theme='dark'] .tsup-status-dot.is-running,
+[data-theme='dark'] .tsup-status-dot.is-running {
+  background: #7ea6f8;
+}
+
+:root[data-theme='dark'] .tsup-dispatch-status.is-running,
+[data-theme='dark'] .tsup-dispatch-status.is-running {
+  color: #7ea6f8;
+}
+
+:root[data-theme='dark'] .tsup-sup-chip,
+[data-theme='dark'] .tsup-sup-chip,
+:root[data-theme='dark'] .tsup-dock-pill.is-done.is-unseen,
+[data-theme='dark'] .tsup-dock-pill.is-done.is-unseen {
+  background: rgba(52, 211, 153, 0.16);
+  color: #5eead4;
+}
+
+:root[data-theme='dark'] .tsup-patrol-card,
+[data-theme='dark'] .tsup-patrol-card {
+  background: rgba(255, 255, 255, 0.055);
+}
+
+:root[data-theme='dark'] .tsup-patrol-tag,
+[data-theme='dark'] .tsup-patrol-tag,
+:root[data-theme='dark'] .tsup-patrol-toggle,
+[data-theme='dark'] .tsup-patrol-toggle {
+  color: #6cb2ff;
+}
+
+:root[data-theme='dark'] .tsup-patrol-chip.is-warn,
+[data-theme='dark'] .tsup-patrol-chip.is-warn {
+  background: rgba(240, 147, 90, 0.16);
+  color: #f0935a;
+}
+
+:root[data-theme='dark'] .tsup-patrol-chip.is-info,
+[data-theme='dark'] .tsup-patrol-chip.is-info {
+  background: rgba(43, 127, 255, 0.18);
+  color: #6cb2ff;
+}
+
+:root[data-theme='dark'] .tsup-patrol-chip.is-ok,
+[data-theme='dark'] .tsup-patrol-chip.is-ok {
+  background: rgba(52, 211, 153, 0.16);
+  color: #5eead4;
+}
+
+:root[data-theme='dark'] .tsup-dock-pill,
+[data-theme='dark'] .tsup-dock-pill {
+  background: #2a2932;
+}
+
+:root[data-theme='dark'] .tsup-dock-pill.is-needs.attention,
+[data-theme='dark'] .tsup-dock-pill.is-needs.attention {
+  background: rgba(43, 127, 255, 0.18);
+  color: #6cb2ff;
+}
+
+:root[data-theme='dark'] .tsup-dock-pill.is-needs.attention:hover,
+[data-theme='dark'] .tsup-dock-pill.is-needs.attention:hover {
+  background: rgba(43, 127, 255, 0.26);
+}
+
+:root[data-theme='dark'] .tsup-dock-pill.is-needs.attention[aria-expanded='true'],
+[data-theme='dark'] .tsup-dock-pill.is-needs.attention[aria-expanded='true'],
+:root[data-theme='dark'] .tsup-dock-pill.is-progress[aria-expanded='true'],
+[data-theme='dark'] .tsup-dock-pill.is-progress[aria-expanded='true'] {
+  background: #2b7fff;
+  color: var(--on-color);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .tsup-status-dot.is-running { background: #7ea6f8; }
+  :root:not([data-theme='light']) .tsup-dispatch-status.is-running { color: #7ea6f8; }
+  :root:not([data-theme='light']) .tsup-sup-chip,
+  :root:not([data-theme='light']) .tsup-dock-pill.is-done.is-unseen { background: rgba(52, 211, 153, 0.16); color: #5eead4; }
+  :root:not([data-theme='light']) .tsup-patrol-card { background: rgba(255, 255, 255, 0.055); }
+  :root:not([data-theme='light']) .tsup-patrol-tag,
+  :root:not([data-theme='light']) .tsup-patrol-toggle { color: #6cb2ff; }
+  :root:not([data-theme='light']) .tsup-patrol-chip.is-warn { background: rgba(240, 147, 90, 0.16); color: #f0935a; }
+  :root:not([data-theme='light']) .tsup-patrol-chip.is-info { background: rgba(43, 127, 255, 0.18); color: #6cb2ff; }
+  :root:not([data-theme='light']) .tsup-patrol-chip.is-ok { background: rgba(52, 211, 153, 0.16); color: #5eead4; }
+  :root:not([data-theme='light']) .tsup-dock-pill { background: #2a2932; }
+  :root:not([data-theme='light']) .tsup-dock-pill.is-needs.attention { background: rgba(43, 127, 255, 0.18); color: #6cb2ff; }
+  :root:not([data-theme='light']) .tsup-dock-pill.is-needs.attention[aria-expanded='true'],
+  :root:not([data-theme='light']) .tsup-dock-pill.is-progress[aria-expanded='true'] { background: #2b7fff; color: var(--on-color); }
+}
+
+/* ---------- Mobile Touch Targets (>= 32px) ---------- */
+
+@media (max-width: 640px) {
+  .tsup-dispatch-meta {
+    padding-left: 16px;
+  }
+  .tsup-dispatch-detail-btn,
+  .tsup-patrol-toggle,
+  .tsup-dock-pill,
+  .tsup-target-link,
+  .tsup-expand-btn,
+  .tsup-copy-btn,
+  .tsup-answer-branch,
+  .tsup-answer-toggle,
+  .tsup-dock-watch-bar {
+    min-height: 32px;
+    min-width: 32px;
+  }
+}

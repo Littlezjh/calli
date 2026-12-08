@@ -29,11 +29,11 @@ test('personal plans, delegation, proposals, lazy details, follow-up, wishes and
     const defaults = await json(daemon, '/api/personal/settings');
     assert.equal(defaults.directoryIsDefault, true); assert.equal(defaults.agent, 'pi'); assert.equal(defaults.model, null);
     await page.getByLabel('新计划', { exact: true }).fill('帮我安排周末行程');
-    await page.getByRole('button', { name: '交给 agent', exact: true }).click(); await page.getByRole('menuitem', { name: '新开私人对话', exact: true }).click();
+    await page.getByRole('button', { name: '交给 agent', exact: true }).click(); await page.getByRole('menuitem', { name: '在主对话目录新开会话', exact: true }).click();
     await page.locator('.todos-page').waitFor({ state: 'detached' });
-    assert.equal(await page.getByRole('region', { name: '私人设置' }).count(), 0);
+    assert.equal(await page.getByRole('region', { name: '主对话' }).count(), 0);
     await plans(page); await page.locator('.personal-summary').click();
-    let dialog = page.getByRole('region', { name: '私人设置' });
+    let dialog = page.getByRole('region', { name: '主对话' });
     await dialog.getByRole('button', { name: `${defaults.directoryDisplay}（默认）`, exact: true }).click();
     await page.getByRole('button', { name: '可用目录', exact: true }).click();
     assert.equal(await page.locator('.project-browser-folder', { hasText: defaults.directory }).count(), 0);
@@ -58,12 +58,12 @@ test('personal plans, delegation, proposals, lazy details, follow-up, wishes and
     assert.equal(delegated.threads.length, 1); assert.equal(delegated.threads[0].cwd, defaults.directory);
     await page.evaluate(id => { location.hash = `#/thread/${id}`; }, delegated.threads[0].id);
     await page.locator('.topbar-title', { hasText: delegated.text }).waitFor();
-    assert.ok(await page.locator('.group-name', { hasText: '私人' }).count());
+    assert.ok(await page.locator('.group-name', { hasText: '主对话' }).count());
     await wait(async () => (await json(daemon, `/api/threads/${delegated.threads[0].id}`)).status !== 'running');
     await plans(page);
     await page.getByLabel('新计划', { exact: true }).fill('联系房东确认日期'); await page.getByLabel('新计划', { exact: true }).press('Enter');
     const existing = page.locator('.todo', { hasText: '联系房东确认日期' }); await existing.waitFor(); assert.equal(await existing.locator('.todo-details-toggle').count(), 0); await existing.hover();
-    await existing.getByRole('button', { name: '交给 agent', exact: true }).click(); await page.getByRole('menuitem', { name: '新开私人对话', exact: true }).click();
+    await existing.getByRole('button', { name: '交给 agent', exact: true }).click(); await page.getByRole('menuitem', { name: '在主对话目录新开会话', exact: true }).click();
     await page.locator('.todos-page').waitFor({ state: 'detached' });
     todos = await json(daemon, '/api/todos'); assert.equal(todos.find(t => t.text === '联系房东确认日期').threads.length, 1);
     for (const text of ['周五前交报销', '确认合同修改']) await json(daemon, '/api/todos', 'POST', { text });
@@ -143,7 +143,7 @@ test('personal plans, delegation, proposals, lazy details, follow-up, wishes and
       await screen.getByRole('button', { name: '顺带 1 条', exact: true }).click();
       await screen.getByText('顺路看看周末的展览', { exact: true }).waitFor();
       await screen.screenshot({ animations: 'disabled', path: join(shots, `wishes-${suffix}.png`) });
-      await screen.locator('.personal-summary').click(); await screen.getByRole('region', { name: '私人设置' }).getByRole('button', { name: 'Plain', exact: true }).waitFor();
+      await screen.locator('.personal-summary').click(); await screen.getByRole('region', { name: '主对话' }).getByRole('button', { name: 'Plain', exact: true }).waitFor();
       await screen.screenshot({ animations: 'disabled', path: join(shots, `settings-${suffix}.png`) });
       await closeSettings(screen);
       if (mobile) await screen.locator('.topbar .icon-btn').first().click();

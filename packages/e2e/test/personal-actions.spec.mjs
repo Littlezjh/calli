@@ -39,7 +39,7 @@ test('delegation destinations, searchable mobile models, compact empty notes and
       assert.match(await row(second.id).locator('.todo-details').innerText(), /^还没有说明\s*·\s*设跟进$/);
       await page.screenshot({ animations: 'disabled', path: join(shots, `empty-note-${suffix}.png`) });
       await row(second.id).getByRole('button', { name: '交给 agent', exact: true }).click();
-      await page.getByRole('menuitem', { name: '新开私人对话', exact: true }).waitFor();
+      await page.getByRole('menuitem', { name: '在主对话目录新开会话', exact: true }).waitFor();
       await page.screenshot({ animations: 'disabled', path: join(shots, `delegate-menu-${suffix}.png`) });
       await page.getByRole('menuitem', { name: '在项目里开…', exact: true }).click();
       await page.getByRole('menuitem', { name: '选择目录…', exact: true }).waitFor();
@@ -60,7 +60,7 @@ test('delegation destinations, searchable mobile models, compact empty notes and
       await json(daemon, `/api/todos/${linked.id}`, 'DELETE');
       // Opening the same model picker works in a bottom drawer and a desktop dialog.
       await page.locator('.personal-summary').click();
-      const settings = page.getByRole('region', { name: '私人设置', exact: true });
+      const settings = page.getByRole('region', { name: '主对话', exact: true });
       await settings.locator('.personal-setting-line').nth(2).getByRole('button').click();
       const models = page.getByRole('menu', { name: '模型', exact: true });
       await models.getByLabel('筛选模型').waitFor();
@@ -96,7 +96,7 @@ test('delegation destinations, searchable mobile models, compact empty notes and
       else await route.continue();
     });
     await page.locator('.personal-summary').click();
-    let settings = page.getByRole('region', { name: '私人设置' });
+    let settings = page.getByRole('region', { name: '主对话' });
     await settings.locator('.personal-setting-line').nth(2).getByRole('button').click();
     await page.getByRole('menu', { name: '模型', exact: true }).getByRole('status').waitFor();
     await page.getByRole('menu', { name: '模型', exact: true }).getByRole('button', { name: '重试', exact: true }).click();

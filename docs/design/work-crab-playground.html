@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light" data-device="phone" data-crab-color="brand" data-zoom="1">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>工作中 · 小螃蟹走来走去 · Playground</title>
+<style>
+/* Colours and type copied from packages/web/src/styles.css (pure palette, light and dark). */
+:root {
+  --bg: #ffffff; --text: #18181b; --muted: #6e6e78; --faint: #9898a3;
+  --border: #eae9ef; --border-strong: #dcdbe3; --user-bg: #f1f1f4;
+  --crab: #2f5bd3;
+  --font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Helvetica Neue', 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif;
+}
+[data-theme='dark'] {
+  --bg: #1b1a1f; --text: #ededf0; --muted: #93929d; --faint: #64636e;
+  --border: #2a2930; --border-strong: #393842; --user-bg: #2d2c33;
+  --crab: #97ade8;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--font); -webkit-font-smoothing: antialiased; }
+button { font: inherit; color: inherit; cursor: pointer; }
+
+/* ---------------- Playground controls ---------------- */
+.controls { max-width: 1440px; margin: 0 auto; padding: 14px 18px 4px; display: grid; gap: 9px; }
+.title-row { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.controls h1 { margin: 0; font-size: 15px; font-weight: 650; letter-spacing: -0.01em; }
+.sub { color: var(--faint); font-size: 11.5px; }
+.rowc { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+.lab { color: var(--faint); font-size: 11px; letter-spacing: 0.04em; white-space: nowrap; }
+.seg { display: inline-flex; padding: 2px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg); }
+.seg button { border: 0; background: none; padding: 5px 10px; border-radius: 999px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.seg button[aria-pressed='true'] { background: var(--text); color: var(--bg); }
+.notes { margin-top: 2px; color: var(--muted); font-size: 11.5px; line-height: 1.65; }
+.notes summary { cursor: pointer; color: var(--faint); }
+.notes ul { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 2px; }
+
+/* ---------------- Stage ---------------- */
+.stage { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(420px, 100%), 1fr)); gap: 18px; max-width: 1440px; margin: 0 auto; padding: 10px 18px 48px; align-items: start; overflow-x: clip; }
+.col { display: grid; justify-items: center; min-width: 0; }
+.col > * { width: 100%; max-width: 390px; min-width: 0; }
+[data-device='desktop'] .col > * { max-width: none; }
+/* Magnified: one column, the conversation keeps its own width and the column scrolls sideways. */
+[data-zoom='3'] .stage { grid-template-columns: minmax(0, 1fr); }
+[data-zoom='3'] .col { display: block; justify-items: start; overflow-x: auto; overflow-y: hidden; }
+[data-zoom='3'] .col > * { max-width: none; }
+[data-zoom='3'] .mock { zoom: 3; width: 390px; }
+[data-zoom='3'][data-device='desktop'] .mock { width: 820px; }
+.col-head { display: grid; gap: 3px; margin-bottom: 10px; }
+.col-head h2 { margin: 0; font-size: 13px; font-weight: 650; }
+.col-head p { margin: 0; color: var(--muted); font-size: 11.5px; line-height: 1.55; }
+.badge { justify-self: start; padding: 2px 8px; border-radius: 999px; font-size: 10.5px; letter-spacing: 0.03em; }
+.badge.cur { background: var(--border); color: var(--muted); }
+.badge.rec { background: var(--text); color: var(--bg); }
+.col-tools { display: flex; gap: 8px; margin-top: 8px; }
+.col-tools button { border: 1px solid var(--border); border-radius: 999px; background: none; padding: 4px 11px; font-size: 11.5px; color: var(--muted); }
+.col-tools button:active { background: var(--border); }
+
+/* ---------------- The gait, magnified ---------------- */
+/* One crab unit on the strip, in px: the crab is 22 units tall and the widest lane 112. It is 2.6 where the cells
+   have the room and shrinks where they have not. The plain value first is what a browser without container units keeps. */
+.zoom {
+  --u: 2.6px;
+  --u: calc(min(145.6px, calc((100cqw - 42px) / 8 - 19px)) / 56);
+  container-type: inline-size; max-width: 1440px; margin: 0 auto; padding: 4px 18px 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px;
+}
+.zoom .cell { display: grid; gap: 4px; justify-items: center; padding: 10px 8px 8px; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+.zoom .cell span { color: var(--faint); font-size: 10.5px; white-space: nowrap; }
+.zoom .cell.legend { display: none; }
+.zoom .cell.legend p { margin: 0; color: var(--faint); font-size: 11px; line-height: 1.7; text-align: center; text-wrap: balance; }
+.zoom .crab-slot { --ch: calc(22 * var(--u)); --lane: calc(56 * var(--u)); animation: none; }
+.zoom .crab-slot[data-gait='walk'] { --lane: calc(34.6 * var(--u)); }
+.zoom .crab-slot[data-gait='run'] { --lane: calc(26 * var(--u)); }
+.zoom .crab-slot[data-gait='wide'] { --lane: calc(112 * var(--u)); }
+@media (max-width: 899.98px) {
+  .zoom { --u: 1.73px; --u: calc(min(145.6px, calc((100cqw - 14px) / 2 - 38px)) / 56); grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .zoom .cell[data-id='d'] { grid-column: 1 / -1; }
+  .zoom .cell.legend { display: grid; align-content: center; padding: 10px 14px; }
+}
+
+/* ---------------- Thread, as the product draws it ---------------- */
+/* Phone values measured from the built app at 390 × 844; desktop values at 1440 × 900. */
+.mock {
+  --t-fs: 15px; --t-lh: 24px; --wt-fs: 14px; --wt-lh: 22.4px; --wt-minh: 28px; --bub-pad: 9px 14px; --bub-r: 15px;
+  --sh-minh: 30px; --sh-gap: 9px; --tt-minh: 28px; --ch: 22px;
+  width: 100%; max-width: 390px; padding: 14px 16px 18px; border: 1px solid var(--border); border-radius: 18px;
+  background: var(--bg); color: var(--text); font-size: var(--t-fs); line-height: var(--t-lh);
+}
+[data-device='desktop'] .mock {
+  --t-fs: 14px; --t-lh: 23.1px; --wt-fs: 12.5px; --wt-lh: 20.625px; --wt-minh: 24px; --bub-pad: 8px 13px; --bub-r: 14px;
+  --sh-minh: 26px; --sh-gap: 7px; --tt-minh: 24px; --ch: 20px;
+}
+[data-zoom='3'] .mock { zoom: 3; }
+.thread { display: flex; flex-direction: column; gap: 16px; }
+.row { display: flex; flex-direction: column; min-width: 0; }
+.row.user { align-items: flex-end; margin-top: 6px; }
+.bubble { padding: var(--bub-pad); border-radius: var(--bub-r); background: var(--user-bg); }
+.acts { display: flex; align-items: center; gap: 12px; height: 36px; color: var(--faint); }
+.row.work { gap: 2px; }
+.work-toggle { display: inline-flex; align-items: center; gap: 6px; align-self: flex-start; max-width: 100%; min-height: var(--wt-minh); padding: 0; border: 0; background: none; color: var(--muted); font-size: var(--wt-fs); line-height: var(--wt-lh); transition: color 0.12s; }
+.work-toggle:hover { color: var(--text); }
+.work-toggle .muted { color: inherit; flex: none; }
+.work-toggle svg, .work-label { flex: none; }
+.work-label { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.work-body { display: flex; flex-direction: column; gap: 2px; padding-top: 4px; }
+.thinking { display: flex; flex-direction: column; }
+.thinking-toggle { display: inline-flex; align-items: center; gap: 5px; align-self: flex-start; min-height: var(--tt-minh); padding: 0; border: 0; background: none; color: var(--faint); font-size: 12.5px; }
+.thinking-body { display: flex; flex-direction: column; gap: 3px; margin: 0 0 8px; padding-left: 10px; border-left: 2px solid var(--border-strong); }
+.thinking-live { display: flex; flex-direction: column; gap: 3px; height: calc(13px * 1.55 * 3 + 3px * 2); overflow: hidden; }
+.thinking-para { margin: 0; color: var(--muted); font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.work-note { margin: 6px 0; }
+.work-note p { margin: 0; }
+.step-head { display: flex; align-items: center; gap: var(--sh-gap); width: 100%; min-height: var(--sh-minh); padding: 0; border: 0; background: none; color: var(--muted); text-align: left; }
+.step-head svg { flex-shrink: 0; }
+.step-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; }
+.chev { transition: transform 0.15s; }
+.is-done .work-body { display: none; }
+.is-done .work-toggle > .chev { transform: rotate(-90deg); }
+
+/* ---------------- The crab ---------------- */
+/* The slot is as wide as the lane the crab paces in. The line's own 6px gap is carried inside it on both
+   sides and handed back with negative margins, so when the slot folds away the text sits exactly where it does today. */
+.crab-slot {
+  --cw: calc(var(--ch) * 1.073);
+  --lane: 56px; --travel: calc(var(--lane) - var(--cw));
+  --step: 0.14s; --cycle: 4.6s;
+  flex: none; display: block; width: calc(var(--lane) + 12px); margin: 0 -6px; padding-left: 6px;
+  opacity: 1; pointer-events: none;
+}
+.crab-slot[data-gait='walk'] { --lane: calc(var(--ch) * 1.573); }
+.crab-slot[data-gait='run'] { --lane: calc(var(--cw) + 2px); }
+.crab-slot[data-gait='wide'] { --lane: 112px; --cycle: 5.8s; }
+.crab-move, .crab-bob { display: block; width: var(--cw); height: var(--ch); }
+.crab { display: block; width: var(--cw); height: var(--ch); overflow: visible; color: var(--crab); }
+[data-crab-color='ink'] .crab { color: inherit; }
+.crab path, .crab g { fill: none; stroke: currentColor; stroke-width: var(--sw, 56); stroke-linecap: round; stroke-linejoin: round; transform-box: view-box; }
+.crab .body { fill: currentColor; stroke: none; }
+.crab .claw { fill: currentColor; }
+.crab circle { fill: currentColor; stroke: none; }
+/* Each leg turns about the hip it grows from; the two claws about their shoulders. */
+.crab .lg { transform-origin: var(--ox) var(--oy); }
+.crab .c-big { transform-origin: 450px 414px; }
+.crab .c-small { transform-origin: 170px 434px; }
+@keyframes crab-leg { from { transform: rotate(-14deg); } to { transform: rotate(14deg); } }
+@keyframes crab-bob { from { transform: translateY(0); } to { transform: translateY(calc(var(--ch) * -0.05)); } }
+@keyframes crab-claw-big { from { transform: rotate(-3.5deg); } to { transform: rotate(3.5deg); } }
+@keyframes crab-claw-small { from { transform: rotate(-5deg); } to { transform: rotate(5deg); } }
+/* To the far wall, a hop as it turns on the spot, and back. It leans a little into the way it walks. */
+@keyframes crab-patrol {
+  0%   { transform: translate(0, calc(var(--ch) * -0.14)) rotate(9deg); animation-timing-function: ease-in; }
+  7%   { transform: translate(0, 0) rotate(3deg); animation-timing-function: ease-in-out; }
+  43%  { transform: translate(var(--travel), 0) rotate(3deg); animation-timing-function: ease-out; }
+  50%  { transform: translate(var(--travel), calc(var(--ch) * -0.14)) rotate(-9deg); animation-timing-function: ease-in; }
+  57%  { transform: translate(var(--travel), 0) rotate(-3deg); animation-timing-function: ease-in-out; }
+  93%  { transform: translate(0, 0) rotate(-3deg); animation-timing-function: ease-out; }
+  100% { transform: translate(0, calc(var(--ch) * -0.14)) rotate(9deg); }
+}
+/* B: to the far end of a short lane leaning into the walk, upright as it stops, and back the same way.
+   A step is 0.17s: six take it across, and 0.12s more and it has come to rest. */
+@keyframes crab-walk {
+  0%      { transform: translate(0, 0) rotate(2deg); animation-timing-function: ease-in-out; }
+  22.174% { transform: translate(var(--travel), 0) rotate(2deg); animation-timing-function: ease-out; }
+  24.783% { transform: translate(var(--travel), 0) rotate(0deg); animation-timing-function: linear; }
+  47.391% { transform: translate(var(--travel), 0) rotate(0deg); animation-timing-function: ease-in; }
+  50%     { transform: translate(var(--travel), 0) rotate(-2deg); animation-timing-function: ease-in-out; }
+  72.174% { transform: translate(0, 0) rotate(-2deg); animation-timing-function: ease-out; }
+  74.783% { transform: translate(0, 0) rotate(0deg); animation-timing-function: linear; }
+  97.391% { transform: translate(0, 0) rotate(0deg); animation-timing-function: ease-in; }
+}
+@keyframes crab-walk-leg {
+  0%, 7.391%, 14.783%, 22.174%, 47.391%, 50%, 57.391%, 64.783%, 72.174%, 97.391% { transform: rotate(0deg); }
+  3.696%, 11.087%, 18.478%, 53.696%, 61.087%, 68.478% { transform: rotate(var(--spread)); }
+}
+@keyframes crab-walk-bob {
+  0%, 7.391%, 14.783%, 22.174%, 47.391%, 50%, 57.391%, 64.783%, 72.174%, 97.391% { transform: translateY(0); }
+  3.696%, 11.087%, 18.478%, 53.696%, 61.087%, 68.478% { transform: translateY(calc(var(--ch) * -0.025)); }
+}
+@keyframes crab-walk-claw-big { from { transform: rotate(-2deg); } to { transform: rotate(2deg); } }
+@keyframes crab-walk-claw-small { from { transform: rotate(-3deg); } to { transform: rotate(3deg); } }
+@keyframes crab-enter { from { width: 0; opacity: 0; } to { width: calc(var(--lane) + 12px); opacity: 1; } }
+/* Everything that moves is switched on only for people who have not asked their device for less motion. */
+@media (prefers-reduced-motion: no-preference) {
+  /* Done: the crab fades first and gives up its room 0.1s later, so the returning text never runs through it. */
+  .crab-slot { animation: crab-enter 0.34s cubic-bezier(0.2, 0.8, 0.2, 1); transition: width 0.3s cubic-bezier(0.2, 0.8, 0.2, 1) 0.1s, opacity 0.12s ease; }
+  .crab .lg { animation: crab-leg var(--step) ease-in-out infinite alternate; }
+  .crab .lg.b { animation-delay: calc(var(--step) / -2); }
+  .crab-bob { animation: crab-bob var(--step) ease-in-out infinite alternate; }
+  .crab .c-big { animation: crab-claw-big calc(var(--step) * 2) ease-in-out infinite alternate; }
+  .crab .c-small { animation: crab-claw-small calc(var(--step) * 2) ease-in-out infinite alternate-reverse; }
+  .crab-slot[data-gait='wide'] .crab-move { animation: crab-patrol var(--cycle) infinite; }
+  /* B: one cycle for every part that rests, so the legs stand still while it stands; the claws keep waving. */
+  .crab-slot[data-gait='walk'] .crab-move { animation: crab-walk var(--cycle) infinite; }
+  .crab-slot[data-gait='walk'] .crab-bob { animation: crab-walk-bob var(--cycle) ease-in-out infinite; }
+  .crab-slot[data-gait='walk'] .lg { --spread: 9deg; animation: crab-walk-leg var(--cycle) ease-in-out infinite; }
+  .crab-slot[data-gait='walk'] .lg.b { --spread: -9deg; animation-delay: 0s; }
+  .crab-slot[data-gait='walk'] .c-big { animation: crab-walk-claw-big 0.34s ease-in-out infinite alternate; }
+  .crab-slot[data-gait='walk'] .c-small { animation: crab-walk-claw-small 0.34s ease-in-out infinite alternate-reverse; }
+  /* Walk, stop, raise the big claw, walk back: one cycle for every part, so the legs stand still while it waits. */
+  .crab-slot[data-gait='pause'] { --cycle: 5.7s; }
+  .crab-slot[data-gait='pause'] .crab-move { animation: crab-pause-move var(--cycle) infinite; }
+  .crab-slot[data-gait='pause'] .crab-bob { animation: crab-pause-bob var(--cycle) infinite; }
+  .crab-slot[data-gait='pause'] .lg { animation: crab-pause-leg var(--cycle) infinite; }
+  .crab-slot[data-gait='pause'] .lg.b { animation-name: crab-pause-leg-b; }
+  .crab-slot[data-gait='pause'] .c-big { animation: crab-pause-claw var(--cycle) infinite; }
+  .crab-slot[data-gait='pause'] .c-small { animation: crab-pause-claw-small var(--cycle) infinite; }
+}
+/* Less motion asked for: the crab stands still and only takes the room it needs. */
+@media (prefers-reduced-motion: reduce) {
+  .crab-slot, .crab-slot[data-gait] { --lane: var(--cw); }
+}
+/* The turn ends: the crab leaves and the text returns to the left edge. */
+.is-done .crab-slot { width: 0; opacity: 0; }
+</style>
+</head>
+<body>
+
+<header class="controls">
+  <div class="title-row">
+    <h1>工作中 · 小螃蟹走来走去</h1>
+    <span class="sub">「工作中」这一行前面的 logo 小螃蟹 · 四个候选动作 + 现状对照</span>
+  </div>
+  <div class="rowc">
+    <span class="lab">主题</span>
+    <div class="seg" id="seg-theme"><button data-v="light" aria-pressed="true">亮</button><button data-v="dark">暗</button></div>
+    <span class="lab">宽度</span>
+    <div class="seg" id="seg-device"><button data-v="phone" aria-pressed="true">手机</button><button data-v="desktop">桌面</button></div>
+    <span class="lab">颜色</span>
+    <div class="seg" id="seg-color"><button data-v="brand" aria-pressed="true">品牌蓝</button><button data-v="ink">跟文字一样灰</button></div>
+    <span class="lab">放大</span>
+    <div class="seg" id="seg-zoom"><button data-v="1" aria-pressed="true">1×</button><button data-v="3">3×</button></div>
+  </div>
+  <details class="notes">
+    <summary>要解决什么、参考了谁、四个案怎么选</summary>
+    <ul>
+      <li><b>要解决的事</b>：一轮还在跑的时候，「工作中 · 时间 · 步数」只是一行灰字。前面放 logo 小螃蟹，工作时来回走，像在等人。</li>
+      <li><b>螃蟹</b>：图形就是 <code>calli.svg</code> 的原图形，只把腿、两只钳、眼睛拆开，好让它们动。不动的时候和 logo 一模一样。螃蟹正对着人、横着走，所以左右来回不用转身。</li>
+      <li><b>做完以后</b>：每一栏下面点「看做完时」，螃蟹让开、文字回到最左边，和现在做完的「用时 X」一行一样。</li>
+      <li><b>B 走两步停一下</b>（已采用）＝走一小段、停下、再走回来；<b>C 走走停停</b>＝走到头停下、举起大钳张望一会儿再往回走；<b>A 原地小跑</b>＝腿在动、身子不挪；<b>D 走得更远</b>＝不停地来回走，走的地方是 B 的三倍；<b>对照</b>＝不放螃蟹的样子。</li>
+      <li><b>改过一次</b>：第一版的 B 是不停地来回踱步，到头跳一下转身。上线后在手机上看动作太大，2026-12-07 比了「动作收一半」「走两步停一下」「站在原地」三个更小的做法，选了走两步停一下。</li>
+      <li>最上面一排是放大的动作，速度和下面一样。</li>
+    </ul>
+  </details>
+</header>
+
+<section class="zoom" id="zoom" aria-label="动作放大"></section>
+
+<main class="stage" id="stage"></main>
+
+<template id="crab-tpl">
+<span class="crab-slot" aria-hidden="true">
+<span class="crab-move"><span class="crab-bob">
+<svg class="crab" viewBox="0 0 736 686" focusable="false">
+  <g>
+    <path class="lg a" style="--ox:150px;--oy:484px" d="M150 484 L56 510"/>
+    <path class="lg b" style="--ox:168px;--oy:534px" d="M168 534 L86 596"/>
+    <path class="lg a" style="--ox:220px;--oy:574px" d="M220 574 L162 652"/>
+    <path class="lg b" style="--ox:450px;--oy:586px" d="M450 586 L490 656"/>
+    <path class="lg a" style="--ox:500px;--oy:546px" d="M500 546 L566 594"/>
+  </g>
+  <g class="c-big">
+    <path style="--sw:80" d="M450 414 C510 374 550 314 562 254"/>
+    <path class="claw" style="--sw:45" d="M590.1 156.9 L563.9 26.4 A127.5 127.5 0 1 1 466.2 108.4 Z"/>
+  </g>
+  <g class="c-small">
+    <path style="--sw:50" d="M170 434 C120 414 90 382 78 346"/>
+    <path class="claw" style="--sw:21" d="M70.5 306.6 L125.9 278.9 A59.5 59.5 0 1 1 66.8 244.7 Z"/>
+  </g>
+  <path class="body" d="M300 314 C440 314 526 394 526 484 C526 574 434 620 300 620 C166 620 106 562 106 478 C106 390 168 314 300 314 Z"/>
+  <g class="c-eyes">
+    <path style="--sw:42" d="M254 334 L230 244"/><circle cx="230" cy="244" r="44"/>
+    <path style="--sw:42" d="M356 334 L370 242"/><circle cx="370" cy="242" r="44"/>
+  </g>
+</svg>
+</span></span></span>
+</template>
+
+<template id="mock-tpl">
+<div class="mock">
+  <div class="thread">
+    <div class="row user">
+      <div class="bubble">继续</div>
+      <div class="acts">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16v4zM14 6l4 4"/></svg>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>
+      </div>
+    </div>
+    <div class="row work">
+      <button class="work-toggle" type="button" aria-expanded="true">
+        <span class="work-slot"></span>
+        <span class="work-label"><span class="wl-text">工作中</span> · <span class="wl-time">9 分 8 秒</span></span>
+        <span class="muted">· 45 步</span>
+        <svg class="chev" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+      </button>
+      <div class="work-body">
+        <div class="thinking"><button class="thinking-toggle" type="button">思考 · 10 秒<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button></div>
+        <div class="work-note"><p>接着做。先看上次中断前有没有留下改动，以及助手对话栏现在的消息渲染代码。</p></div>
+        <div class="step"><button class="step-head" type="button"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="17" height="17" rx="3"/><path d="m7.5 8 3 3-3 3M13 15.5h4"/></svg><span class="step-title">已浏览 16 个文件，运行 29 条命令</span></button></div>
+        <div class="thinking"><button class="thinking-toggle" type="button">思考中<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button>
+          <div class="thinking-body"><div class="thinking-live"><p class="thinking-para">2230, 6044–6075). And screenshots of the real hub for reference. Both are useful; screenshots let me verify my playground's</p></div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+</template>
+
+<script>
+const VARIANTS = [
+  { id: 'b', gait: 'walk', badge: 'B', badgeClass: 'rec', title: '走两步停一下', picked: true,
+    desc: '往右走一小段，停下站一秒多，再走回来、再停下；站着的时候腿不动，只有两只钳轻轻晃。不跳，起步时只倾一点。文字往右让出约 41px，做完后回到最左。' },
+  { id: 'c', gait: 'pause', badge: 'C', badgeClass: '', title: '走走停停',
+    desc: '走到头会停下，举起大钳张望一会儿，再往回走。最像「等我」；动作最多，小尺寸下举钳只看得出一点头。' },
+  { id: 'a', gait: 'run', badge: 'A', badgeClass: '', title: '原地小跑',
+    desc: '腿在倒、身子上下颠、两只钳轻轻晃，但不挪地方。最安静，文字只让开一格；代价是看不出「走来走去」。' },
+  { id: 'd', gait: 'wide', badge: 'D', badgeClass: '', title: '走得更远',
+    desc: '第一版的动作：在一小段里不停地来回走，到头跳一下、转身往回，这里走的地方是 B 的三倍，更像在巡逻。文字被推得更靠右，和下面的正文左边不对齐；比这一栏窄的手机上，这一行会挤出去。' },
+  { id: 'cur', gait: null, badge: '对照', badgeClass: 'cur', title: '没有螃蟹',
+    desc: '不放螃蟹的一行：只有灰字。上面四栏都放在同一段对话里，和它比。' },
+];
+
+/* ---- C: one cycle for every part, written out stride by stride ---- */
+function pauseCss() {
+  const step = 0.14, strides = 12, W = step * strides, settle = 0.12, S = 1.15, half = W + S, T = half * 2;
+  const at = (t) => `${+(t / T * 100).toFixed(3)}%`;
+  // While walking the value flips between -amp and amp, every `every` half strides; it rests while it waits.
+  const swing = (amp, fmt, every = 1) => [0, half].flatMap((base) => [
+    ...Array.from({ length: strides / every + 1 }, (_, i) => [base + i * step * every, fmt(i % 2 ? amp : -amp), i < strides / every ? 'ease-in-out' : 'ease-out']),
+    [base + W + settle, fmt(0), 'linear'],
+    [base + half - settle, fmt(0), 'ease-in'],
+  ]);
+  const body = (list) => list.map(([t, v, ease], i) => `${at(t)} { transform: ${v};${ease && i < list.length - 1 ? ` animation-timing-function: ${ease};` : ''} }`).join('\n');
+  const legA = body(swing(14, (v) => `rotate(${v}deg)`));
+  const legB = body(swing(14, (v) => `rotate(${-v}deg)`));
+  const bob = body(swing(1, (v) => `translateY(calc(var(--ch) * ${(-0.05 * v).toFixed(3)}))`));
+  const small = body(swing(5, (v) => `rotate(${v}deg)`, 2));
+  // The big claw lifts while it waits, with a small wave.
+  const big = body([0, half].flatMap((base) => [[base, 'rotate(0deg)', 'linear'], [base + W, 'rotate(0deg)', 'ease-out'], [base + W + 0.28, 'rotate(-13deg)', 'ease-in-out'], [base + W + 0.5, 'rotate(-9deg)', 'ease-in-out'], [base + W + 0.72, 'rotate(-13deg)', 'linear'], [base + half - 0.24, 'rotate(-13deg)', 'ease-in'], [base + half, 'rotate(0deg)']]));
+  const atX = (x, lean) => `translate(${x}, 0) rotate(${lean}deg)`;
+  const move = body([[0, atX('0', 3), 'ease-in-out'], [W, atX('var(--travel)', 3), 'ease-out'], [W + 0.2, atX('var(--travel)', 0), 'linear'], [half - 0.25, atX('var(--travel)', 0), 'ease-in'], [half, atX('var(--travel)', -3), 'ease-in-out'], [half + W, atX('0', -3), 'ease-out'], [half + W + 0.2, atX('0', 0), 'linear'], [T - 0.25, atX('0', 0), 'ease-in'], [T, atX('0', 3)]]);
+  return `@keyframes crab-pause-leg { ${legA} } @keyframes crab-pause-leg-b { ${legB} } @keyframes crab-pause-bob { ${bob} } @keyframes crab-pause-claw-small { ${small} } @keyframes crab-pause-claw { ${big} } @keyframes crab-pause-move { ${move} }`;
+}
+const style = document.createElement('style');
+style.textContent = pauseCss();
+document.head.appendChild(style);
+
+const tokens = (location.hash || '').replace('#', '').split('-').filter(Boolean);
+const focusId = VARIANTS.find((v) => tokens.includes(v.id))?.id ?? '';
+
+const stage = document.getElementById('stage');
+const zoomRow = document.getElementById('zoom');
+const crabTpl = document.getElementById('crab-tpl');
+const mockTpl = document.getElementById('mock-tpl');
+const SECS = 9 * 60 + 8;
+let secs = SECS;
+const clock = (s) => `${Math.floor(s / 60)} 分 ${s % 60} 秒`;
+const crab = (gait) => {
+  const slot = crabTpl.content.firstElementChild.cloneNode(true);
+  slot.dataset.gait = gait;
+  return slot;
+};
+
+function build(v) {
+  const col = document.createElement('section');
+  col.className = 'col';
+  col.id = v.id;
+  col.innerHTML = `<div class="col-head"><span class="badge ${v.badgeClass}">${v.badge}${v.picked ? ' · 已采用' : ''}</span><h2>${v.title}</h2><p>${v.desc}</p></div>`;
+  const mock = mockTpl.content.firstElementChild.cloneNode(true);
+  if (v.gait) mock.querySelector('.work-slot').replaceWith(crab(v.gait));
+  else mock.querySelector('.work-slot').remove();
+  col.appendChild(mock);
+  if (!v.gait) return col;
+  const tools = document.createElement('div');
+  tools.className = 'col-tools';
+  tools.innerHTML = '<button type="button" data-act="end">看做完时</button><button type="button" data-act="reset">↺ 重来</button>';
+  tools.addEventListener('click', (e) => {
+    const act = e.target.closest('button')?.dataset.act;
+    if (act === 'end') end(col);
+    if (act === 'reset') { col.classList.remove('is-done'); rebuild(col, v); }
+  });
+  col.appendChild(tools);
+  return col;
+}
+
+// The turn ends: the label becomes "用时", the steps fold away at once, and the crab's lane folds in.
+function end(col) {
+  if (col.classList.contains('is-done')) return;
+  col.classList.add('is-done');
+  const label = col.querySelector('.work-label');
+  label.textContent = `用时 ${label.querySelector('.wl-time').textContent}`;
+  col.querySelector('.work-toggle').setAttribute('aria-expanded', 'false');
+}
+// "Again": a fresh slot, so the crab walks in from the left as it does when a turn starts.
+function rebuild(col, v) {
+  col.querySelector('.crab-slot')?.remove();
+  col.querySelector('.work-toggle').prepend(crab(v.gait));
+  col.querySelector('.work-label').innerHTML = `<span class="wl-text">工作中</span> · <span class="wl-time">${clock(secs)}</span>`;
+  col.querySelector('.work-toggle').setAttribute('aria-expanded', 'true');
+}
+
+for (const v of VARIANTS) stage.appendChild(build(v));
+for (const v of VARIANTS) {
+  if (!v.gait) continue;
+  const cell = document.createElement('div');
+  cell.className = 'cell';
+  cell.dataset.id = v.id;
+  cell.innerHTML = `<span>${v.badge} ${v.title}</span>`;
+  cell.appendChild(crab(v.gait));
+  zoomRow.appendChild(cell);
+}
+// On a phone the strip is a 2 × 2 grid and the widest lane takes a row of its own; this fills the gap.
+const legend = document.createElement('div');
+legend.className = 'cell legend';
+legend.innerHTML = '<p>放大看的动作，速度和下面一样。不动的时候和 logo 一模一样。</p>';
+zoomRow.children[2].after(legend);
+
+// The label's clock ticks like the product's does.
+setInterval(() => {
+  secs += 1;
+  for (const el of document.querySelectorAll('.col:not(.is-done) .wl-time')) el.textContent = clock(secs);
+}, 1000);
+
+const segs = [['seg-theme', 'data-theme'], ['seg-device', 'data-device'], ['seg-color', 'data-crab-color'], ['seg-zoom', 'data-zoom']];
+function fire(id, val) {
+  const seg = document.getElementById(id);
+  if (![...seg.querySelectorAll('button')].some((b) => b.dataset.v === val)) return;
+  document.documentElement.setAttribute(segs.find(([i]) => i === id)[1], val);
+  seg.querySelectorAll('button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.v === val)));
+  syncHash();
+}
+for (const [id] of segs) {
+  document.getElementById(id).addEventListener('click', (e) => { if (e.target.closest('button')) fire(id, e.target.closest('button').dataset.v); });
+}
+function syncHash() {
+  const h = document.documentElement;
+  const parts = [
+    focusId,
+    h.dataset.theme === 'dark' ? 'dark' : '',
+    h.dataset.device === 'desktop' ? 'desktop' : '',
+    h.dataset.crabColor === 'ink' ? 'gray' : '',
+    h.dataset.zoom === '3' ? '3x' : '',
+  ].filter(Boolean);
+  history.replaceState(null, '', parts.length ? `#${parts.join('-')}` : location.pathname);
+}
+// The hash names a column and the switches: #b-dark-gray-3x
+if (focusId) document.getElementById(focusId).scrollIntoView();
+if (tokens.includes('dark')) fire('seg-theme', 'dark');
+if (tokens.includes('desktop')) fire('seg-device', 'desktop');
+if (tokens.includes('gray')) fire('seg-color', 'ink');
+if (tokens.includes('3x')) fire('seg-zoom', '3');
+</script>
+</body>
+</html>

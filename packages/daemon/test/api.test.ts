@@ -1297,7 +1297,17 @@ test('fork works for pi too, and agents say whether they can import and fork', a
   assert.equal(((await res.json()) as { agentSessionId: string }).agentSessionId, 'pi-session-1-clone');
 
   const agents = (await (await api('/api/agents')).json()) as Array<{ id: string; capabilities: { history: boolean; fork: boolean } }>;
-  assert.deepEqual(agents.map((a) => [a.id, a.capabilities.history, a.capabilities.fork]).sort(), [['agy', false, false], ['claude', true, true], ['pi', true, true]]);
+  assert.deepEqual(agents.map((a) => [a.id, a.capabilities.history, a.capabilities.fork]).sort(), [['agy', false, true], ['claude', true, true], ['pi', true, true]]);
+
+  const agyThread = await newThread({ agent: 'agy' });
+  await api(`/api/threads/${agyThread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'hello' }) });
+  await finishedEvents(agyThread.id);
+  const agyFork = await api(`/api/threads/${agyThread.id}/fork`, { method: 'POST' });
+  assert.equal(agyFork.status, 201);
+  const agyCopy = (await agyFork.json()) as { id: string; agentSessionId: string; forkedFrom: string };
+  assert.equal(agyCopy.forkedFrom, agyThread.id);
+  assert.notEqual(agyCopy.agentSessionId, 'agy-conv-1');
+  assert.match(agyCopy.agentSessionId, /^[0-9a-f-]{36}$/i);
 });
 
 test('fork at a turn: the copy ends where that turn ended, on the hub and on the agent', async () => {
@@ -1414,6 +1424,24 @@ test('fork at a turn: the copy ends where that turn ended, on the hub and on the
   const afterStop = (await (await forkAt(claude.id, claudeFirst.turnId!)).json()) as Record<string, any>;
   assert.equal(afterStop.agentSessionId, 'hist-interrupted-fork-at-m1b');
 
+  // After a compaction Claude replays only what followed it, but its session file has every turn, so
+  // a copy can still stop at a turn from before it.
+  const sessions = join(process.env.HOME!, '.claude', 'projects', '-work');
+  mkdirSync(sessions, { recursive: true });
+  const line = (entry: Record<string, unknown>) => JSON.stringify(entry);
+  writeFileSync(join(sessions, 'hist-compacted.jsonl'), [
+    line({ type: 'user', uuid: 'a1', parentUuid: null, message: { role: 'user', content: 'first question' } }),
+    line({ type: 'assistant', uuid: 'a2', parentUuid: 'a1', message: { id: 'm1b', role: 'assistant', content: [{ type: 'text', text: 'first answer' }] } }),
+    line({ type: 'system', subtype: 'compact_boundary', uuid: 'b1', parentUuid: null, logicalParentUuid: 'not-in-the-file' }),
+    line({ type: 'user', uuid: 'b2', parentUuid: 'b1', isCompactSummary: true, message: { role: 'user', content: 'This session is being continued from a previous conversation' } }),
+    line({ type: 'user', uuid: 'b3', parentUuid: 'b2', message: { role: 'user', content: 'second question' } }),
+    line({ type: 'assistant', uuid: 'b4', parentUuid: 'b3', message: { id: 'm2', role: 'assistant', content: [{ type: 'text', text: 'second answer' }] } }),
+  ].join('\n') + '\n');
+  store.updateThread(claude.id, { agentSessionId: 'hist-compacted' });
+  const acrossCompaction = (await (await forkAt(claude.id, claudeFirst.turnId!)).json()) as Record<string, any>;
+  assert.equal(acrossCompaction.agentSessionId, 'hist-compacted-fork-at-m1b');
+  assert.deepEqual((await turnsOf(acrossCompaction.id)).map((e) => e.data.text), ['first question']);
+
   const agents = (await (await api('/api/agents')).json()) as Array<{ id: string; capabilities: { forkAt: boolean } }>;
   assert.deepEqual(agents.map((a) => [a.id, a.capabilities.forkAt]).sort(), [['agy', false], ['claude', true], ['pi', true]]);
 });
@@ -1457,6 +1485,17 @@ test('new thread in a worktree: offered for a git directory, made under .worktre
   assert.equal(refused.status, 400);
   assert.match(((await refused.json()) as { error: string }).error, /not in a git repository/);
   assert.equal(existsSync(join(plain, '.worktrees')), false);
+
+  // A fresh thread beside it works in the same directory and shares the worktree, wherever `cwd` points.
+  const besideRes = await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: repo, besideThread: thread.id }) });
+  assert.equal(besideRes.status, 201);
+  const beside = (await besideRes.json()) as Record<string, any>;
+  assert.equal(beside.cwd, thread.cwd);
+  assert.deepEqual(beside.worktree, thread.worktree);
+  assert.equal(beside.agentSessionId ?? null, null, 'a new conversation, not a copy');
+  assert.equal((await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: repo, besideThread: thread.id, worktree: true }) })).status, 400);
+  assert.equal((await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: repo, besideThread: 'missing' }) })).status, 404);
+  assert.equal((await api(`/api/threads/${beside.id}`, { method: 'DELETE' })).status, 204);
 
   // Deleted with its worktree, like a fork's: the carried-over file exists nowhere else, so it takes force.
   assert.equal((await api(`/api/threads/${thread.id}?worktree=1`, { method: 'DELETE' })).status, 409);
@@ -1583,7 +1622,15 @@ test('fork into a worktree: a checkout and a branch of its own, the uncommitted 
   assert.match(((await refused.json()) as { error: string }).error, /not in a git repository/);
   assert.equal((await remove(loose.id, '?worktree=1')).status, 400, 'no worktree to remove');
   const agy = await newThread({ agent: 'agy', cwd: repo });
-  assert.deepEqual(await optionsOf(agy.id), { worktree: { available: false, reason: 'agent' } });
+  assert.deepEqual(await optionsOf(agy.id), { worktree: { available: true, branch: 'main', changes: 0 } });
+  await api(`/api/threads/${agy.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'hi' }) });
+  await finishedEvents(agy.id);
+  const agyTree = await forkInto(agy.id);
+  assert.equal(agyTree.status, 201);
+  const agyTreeCopy = (await agyTree.json()) as { id: string; worktree: { root: string } | null; agentSessionId: string };
+  assert.ok(agyTreeCopy.worktree?.root);
+  assert.notEqual(agyTreeCopy.agentSessionId, 'agy-conv-1');
+  await remove(agyTreeCopy.id, '?worktree=1');
 
   // A failure on the agent's side takes the half-made worktree away again.
   const stuck = await manager.createThread({ agent: 'claude', cwd: repo });
@@ -1594,7 +1641,7 @@ test('fork into a worktree: a checkout and a branch of its own, the uncommitted 
   assert.equal(git(repo, 'branch', '--list', 'calli/*').split('\n').filter(Boolean).length, trees - 1);
 
   const agents = (await (await api('/api/agents')).json()) as Array<{ id: string; capabilities: { forkInto: boolean } }>;
-  assert.deepEqual(agents.map((a) => [a.id, a.capabilities.forkInto]).sort(), [['agy', false], ['claude', true], ['pi', true]]);
+  assert.deepEqual(agents.map((a) => [a.id, a.capabilities.forkInto]).sort(), [['agy', true], ['claude', true], ['pi', true]]);
 });
 
 test('matchTurns pairs the two histories from the start and gives up when they disagree', () => {
@@ -1608,27 +1655,30 @@ test('matchTurns pairs the two histories from the start and gives up when they d
   assert.deepEqual(matchTurns([], ['a'], 3), { hubToAgent: [-1], agentNext: 0 });
 });
 
-test('agy: two permission levels, no approvals, no images; settings are flags of its process', async () => {
+test('agy: ACP approvals, images, compact and per-session settings', async () => {
   const agents = (await (await api('/api/agents')).json()) as Array<{ id: string; label: string; available: boolean; capabilities: any }>;
   const agy = agents.find((a) => a.id === 'agy')!;
   assert.equal(agy.label, 'Antigravity');
   assert.equal(agy.available, true);
-  assert.deepEqual(agy.capabilities.permissionModes, ['auto_edit', 'full_access']);
-  assert.deepEqual([agy.capabilities.approvals, agy.capabilities.images, agy.capabilities.effortLevels.length], [false, true, 0]);
-  const models = (await (await api('/api/agents/agy/models')).json()) as Array<{ id: string; efforts: string[] }>;
-  assert.deepEqual(models.map((m) => [m.id, m.efforts]), [['fast', ['low', 'high']], ['big-thinking', []]]);
+  assert.deepEqual(agy.capabilities.permissionModes, ['ask', 'auto_edit', 'full_access']);
+  assert.equal(agy.capabilities.compact, true);
+  assert.deepEqual([agy.capabilities.approvals, agy.capabilities.images, agy.capabilities.effortLevels], [true, true, ['low', 'medium', 'high', 'xhigh', 'max']]);
+  const models = (await (await api('/api/agents/agy/models')).json()) as Array<{ id: string; label: string; efforts: string[]; isDefault?: boolean }>;
+  assert.deepEqual(models, [
+    { id: 'fast', label: 'Fast', efforts: ['low', 'high'], isDefault: true },
+    { id: 'big-thinking', label: 'Big (Thinking)', efforts: [] },
+  ]);
 
-  // It cannot ask, so "ask" is not offered, and a new thread starts with full access: at the lower
-  // level every command is refused. The lower level can still be chosen; other agents keep theirs.
+  // ACP adds ask while preserving the existing full-access default.
   assert.equal(agy.capabilities.defaultPermissionMode, 'full_access');
   const ask = await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'agy', cwd: workdir, permissionMode: 'ask' }) });
-  assert.equal(ask.status, 400);
-  assert.equal((await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'agy', cwd: workdir, effort: 'high' }) })).status, 400);
+  assert.equal(ask.status, 201);
+  assert.equal((await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'agy', cwd: workdir, effort: 'max' }) })).status, 400);
+  assert.equal((await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'agy', cwd: workdir, model: 'big-thinking', effort: 'low' }) })).status, 400);
   assert.equal(((await newThread({ agent: 'agy' })) as { permissionMode?: string }).permissionMode, 'full_access');
   assert.equal(((await newThread({ agent: 'claude' })) as { permissionMode?: string }).permissionMode, 'auto_edit');
-  const thread = (await newThread({ agent: 'agy', model: 'fast-low', permissionMode: 'auto_edit' })) as { id: string; model?: string; effort?: string; permissionMode?: string };
+  const thread = (await newThread({ agent: 'agy', model: 'fast', effort: 'low', permissionMode: 'auto_edit' })) as { id: string; permissionMode?: string };
   assert.equal(thread.permissionMode, 'auto_edit');
-  assert.deepEqual([thread.model, thread.effort], ['fast', 'low']);
 
   const replyOf = (list: Array<{ type: string; turnId: string | null; data: any }>, turnId: string | null) =>
     list.filter((e) => e.type === 'message.delta' && e.turnId === turnId).map((e) => e.data.text).join('').trim();
@@ -1645,42 +1695,41 @@ test('agy: two permission levels, no approvals, no images; settings are flags of
 
   const first = await sendAndWait('use a tool');
   assert.equal(first.end.type, 'turn.done');
-  assert.equal(replyOf(first.list, first.turnId), 'echo:use a tool;model:fast-low;mode:accept-edits;conv:agy-conv-1');
+  assert.equal(replyOf(first.list, first.turnId), 'echo:use a tool;model:fast;effort:low;mode:accept-edits;conv:agy-conv-1');
   assert.ok(first.list.some((e) => e.type === 'tool.end' && e.data.output === 'hi\r\n'));
   const view = (await (await api(`/api/threads/${thread.id}`)).json()) as { agentSessionId: string; resumeCommand: string };
   assert.equal(view.agentSessionId, 'agy-conv-1');
-  assert.equal(view.resumeCommand, `cd ${workdir} && agy --conversation agy-conv-1`);
+  assert.equal(view.resumeCommand, `cd ${workdir} && '${process.execPath}' '${join(here, 'fixtures', 'fake-agy.mjs')}' --conversation 'agy-conv-1'`);
 
-  // A command needs a permission it cannot ask for: the turn ends with an explanation.
-  const refused = await sendAndWait('run a command');
-  assert.equal(refused.end.type, 'turn.error');
-  assert.match(refused.end.data.message, /full access/);
-  assert.deepEqual([refused.end.data.code, refused.end.data.refused], ['permission_refused', ['RunCommand']]);
+  // Native approval requests reach the ordinary approval API.
+  await post(`/api/threads/${thread.id}/turns`, { text: 'run a command' });
+  const approval = await waitFor(async () => {
+    const log = await events(thread.id);
+    return log.find(e => e.type === 'approval.request') ?? null;
+  });
+  await post(`/api/approvals/${approval.data.approvalId}`, { optionId: 'allow' });
+  await untilIdle(thread.id);
 
-  // Changing thinking effort restarts agy on the same conversation with the suffixed model flag;
-  // switching to a model without efforts drops effort back to null.
-  const effortPatch = await api(`/api/threads/${thread.id}`, { method: 'PATCH', body: JSON.stringify({ effort: 'high' }) });
-  assert.equal(effortPatch.status, 200);
-  assert.deepEqual(
-    await effortPatch.json().then((t: any) => [t.model, t.effort]),
-    ['fast', 'high'],
-  );
+  // Raising the level, changing the effort, and switching to a fixed-effort model all carry on in the same conversation.
+  assert.equal((await api(`/api/threads/${thread.id}`, { method: 'PATCH', body: JSON.stringify({ effort: 'high' }) })).status, 200);
   const higher = await sendAndWait('think harder');
   assert.equal(higher.end.type, 'turn.done');
-  assert.equal(replyOf(higher.list, higher.turnId), 'echo:think harder;model:fast-high;mode:accept-edits;conv:agy-conv-1');
+  assert.equal(replyOf(higher.list, higher.turnId), 'echo:think harder;model:fast;effort:high;mode:accept-edits;conv:agy-conv-1');
 
-  // Raising the level and changing the model both carry on in the same conversation.
-  const modelPatch = await api(`/api/threads/${thread.id}`, { method: 'PATCH', body: JSON.stringify({ permissionMode: 'full_access', model: 'big-thinking' }) });
-  assert.equal(modelPatch.status, 200);
-  assert.deepEqual(
-    await modelPatch.json().then((t: any) => [t.model, t.effort]),
-    ['big-thinking', null],
-  );
+  assert.equal((await api(`/api/threads/${thread.id}`, { method: 'PATCH', body: JSON.stringify({ permissionMode: 'full_access', model: 'big-thinking' }) })).status, 200);
   const allowed = await sendAndWait('run a command');
   assert.equal(allowed.end.type, 'turn.done');
-  assert.equal(replyOf(allowed.list, allowed.turnId), 'echo:run a command;model:big-thinking;mode:always-proceed;conv:agy-conv-1');
+  assert.equal(replyOf(allowed.list, allowed.turnId), 'echo:run a command;model:big-thinking;mode:auto;conv:agy-conv-1');
 
-  // Pictures go in as paths to the stored files; agy opens them itself.
+  // The picker sends null effort alongside a model even when effort is already unset.
+  // It must not discard the ACP session that just accepted the model.
+  const closes = (await events(thread.id)).filter(e => e.type === 'session.lifecycle' && e.data.action === 'close').length;
+  await post(`/api/threads/${thread.id}/turns`, { text: 'before model picker' });
+  await untilIdle(thread.id);
+  assert.equal((await api(`/api/threads/${thread.id}`, { method: 'PATCH', body: JSON.stringify({ model: 'fast', effort: null }) })).status, 200);
+  assert.equal((await events(thread.id)).filter(e => e.type === 'session.lifecycle' && e.data.action === 'close').length, closes);
+
+  // Pictures are native ACP image blocks.
   const image = await sendAndWait('look at this');
   assert.equal(image.end.type, 'turn.done');
   const pictured = await api(`/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'look', images: [{ data: PNG, mimeType: 'image/png' }] }) });
@@ -1690,12 +1739,11 @@ test('agy: two permission levels, no approvals, no images; settings are flags of
     const all = await events(thread.id);
     return all.some((e) => e.turnId === picturedTurn && e.type === 'turn.done') ? all : null;
   });
-  const stored = withPicture.find((e) => e.turnId === picturedTurn && e.type === 'turn.started')!.data.images[0];
   const said = withPicture.filter((e) => e.turnId === picturedTurn && e.type === 'message.delta').map((e) => e.data.text).join('');
-  assert.ok(said.includes(join(dataDir, 'attachments', thread.id, `${stored.id}.png`)), said);
+  assert.ok(said.includes(';image:embedded;'), said);
 
-  // What it cannot do is refused up front.
-  assert.equal((await api(`/api/threads/${thread.id}/fork`, { method: 'POST' })).status, 400);
+  // What it cannot do is refused up front (per-turn fork and native session listing).
+  assert.equal((await api(`/api/threads/${thread.id}/fork`, { method: 'POST', body: JSON.stringify({ turnId: first.turnId }) })).status, 400);
   assert.equal((await api('/api/agents/agy/sessions')).status, 400);
 });
 
@@ -1725,7 +1773,8 @@ const untilIdle = (id: string) =>
     const t = await viewOf(id);
     return t.status !== 'running' && t.queued.length === 0 ? t : null;
   });
-const turnTexts = async (id: string) => (await events(id)).filter((e) => e.type === 'turn.started').map((e) => e.data.text);
+const turnTexts = async (id: string) => (await events(id)).filter((e) => e.type === 'turn.started').map((e) => e.data.displayText ?? e.data.text);
+const rawTurnTexts = async (id: string) => (await events(id)).filter((e) => e.type === 'turn.started').map((e) => e.data.text);
 
 test('unread: a finished turn marks the thread, reading clears it, and a stopped turn does not mark it', async () => {
   const thread = await newThread({ agent: 'claude' });
@@ -1915,6 +1964,7 @@ test('queue: a waiting message can be taken back, the queue has a limit, and sto
 });
 
 test('queue: "send now" interrupts the running turn and puts that message first', async () => {
+  // An urgent queued message carries the interrupted ask, without exposing its prompt envelope.
   const thread = await newThread({ agent: 'pi' });
   await post(`/api/threads/${thread.id}/turns`, { text: 'slow start' });
   await waitFor(async () => (await events(thread.id)).find((e) => e.type === 'message.delta'));
@@ -1925,8 +1975,129 @@ test('queue: "send now" interrupts the running turn and puts that message first'
   assert.equal((await post(`/api/threads/${thread.id}/queue/${urgent.id}/now`)).status, 204);
   await untilIdle(thread.id);
   assert.deepEqual(await turnTexts(thread.id), ['slow start', 'urgent', 'later']);
+  const raw = await rawTurnTexts(thread.id);
+  assert.equal(raw[1].includes('Interrupted user request:\nslow start'), true);
+  assert.equal(raw[1].includes('Current user message:\nurgent'), true);
   const ends = (await events(thread.id)).filter((e) => e.type === 'turn.done').map((e) => e.data.stopReason);
   assert.deepEqual(ends, ['cancelled', 'end_turn', 'end_turn']);
+});
+
+test('queue: a manual stop carries the interrupted request into the next follow-up without changing visible text', async () => {
+  // The next request keeps its visible text, and a completed follow-up stops carrying old context.
+  const thread = await newThread({ agent: 'pi' });
+  await post(`/api/threads/${thread.id}/turns`, { text: 'slow original question' });
+  await waitFor(async () => (await events(thread.id)).find((e) => e.type === 'message.delta'));
+  await post(`/api/threads/${thread.id}/cancel`);
+  await untilIdle(thread.id);
+
+  await post(`/api/threads/${thread.id}/turns`, { text: 'what is it for' });
+  await untilIdle(thread.id);
+
+  assert.deepEqual(await turnTexts(thread.id), ['slow original question', 'what is it for']);
+  const raw = await rawTurnTexts(thread.id);
+  assert.equal(raw[1].includes('Interrupted user request:\nslow original question'), true);
+  assert.equal(raw[1].includes('Current user message:\nwhat is it for'), true);
+  assert.equal((await events(thread.id)).find((e) => e.type === 'turn.started' && e.data.displayText === 'what is it for')?.data.interruptedFollowup, true);
+
+  await post(`/api/threads/${thread.id}/turns`, { text: 'another topic' });
+  await untilIdle(thread.id);
+  const next = store.listEventsOfType(thread.id, 'turn.started').at(-1)!;
+  assert.equal(next.data.interruptedFollowup, undefined);
+  assert.equal(String(next.data.text).includes('[Calli interrupted-turn context]'), false);
+});
+
+test('follow-up context: carried requests remain bounded across interrupted turns', async () => {
+  // Persisted carry-over takes precedence over visible/protocol text and is capped before reuse.
+  const thread = await newThread({ agent: 'pi' });
+  const carried = 'discarded-prefix ' + 'context '.repeat(1800) + ' previous ask';
+  store.appendEvent(thread.id, 'cut', 'turn.started', { text: 'protocol-only', displayText: 'visible-only', followupContextText: carried });
+  store.appendEvent(thread.id, 'cut', 'turn.error', { code: 'interrupted' });
+
+  await post(`/api/threads/${thread.id}/turns`, { text: 'next request' });
+  await untilIdle(thread.id);
+  const first = store.listEventsOfType(thread.id, 'turn.started').at(-1)!;
+  assert.ok(String(first.data.text).includes('Interrupted user request:\n' + carried.slice(-12_000)));
+  assert.equal(String(first.data.text).includes('discarded-prefix'), false);
+  assert.equal(first.data.followupContextText, (carried.slice(-12_000) + '\n\nnext request').slice(-12_000));
+
+  store.appendEvent(thread.id, 'cut-again', 'turn.started', { text: 'another envelope', displayText: 'next request', followupContextText: first.data.followupContextText });
+  store.appendEvent(thread.id, 'cut-again', 'turn.done', { stopReason: 'cancelled' });
+  await post(`/api/threads/${thread.id}/turns`, { text: 'final request' });
+  await untilIdle(thread.id);
+  const last = store.listEventsOfType(thread.id, 'turn.started').at(-1)!;
+  assert.equal(last.data.followupContextText, (String(first.data.followupContextText) + '\n\nfinal request').slice(-12_000));
+  assert.equal(String(last.data.followupContextText).length, 12_000);
+  assert.ok(String(last.data.followupContextText).endsWith('next request\n\nfinal request'));
+});
+
+test('follow-up context: unrelated failures and internal previous turns are not carried', async () => {
+  // Only interrupted user turns are eligible; internal envelopes and ordinary errors stay out.
+  const cases: Array<{ data: Record<string, unknown>; ending: 'turn.done' | 'turn.error'; end: Record<string, unknown> }> = [
+    { data: {}, ending: 'turn.done', end: { stopReason: 'end_turn' } },
+    { data: {}, ending: 'turn.error', end: { code: 'provider_error' } },
+    ...['handover', 'coordination', 'control', 'imported', 'fromTerminal', 'voiceSummary', 'background', 'hiddenPrompt', 'proactive', 'scheduled', 'review'].map(flag => ({ data: { [flag]: true }, ending: 'turn.done' as const, end: { stopReason: 'cancelled' } })),
+    { data: { source: 'background' }, ending: 'turn.done', end: { stopReason: 'cancelled' } },
+  ];
+  for (const { data, ending, end } of cases) {
+    const thread = await newThread({ agent: 'pi' });
+    store.appendEvent(thread.id, 'cut', 'turn.started', { text: 'old request', ...data });
+    store.appendEvent(thread.id, 'cut', ending, end);
+    await post(`/api/threads/${thread.id}/turns`, { text: 'new request' });
+    await untilIdle(thread.id);
+    const start = store.listEventsOfType(thread.id, 'turn.started').at(-1)!;
+    assert.equal(start.data.interruptedFollowup, undefined, JSON.stringify({ data, end }));
+    assert.equal(String(start.data.text).includes('[Calli interrupted-turn context]'), false);
+  }
+});
+
+test('follow-up context: commands and internal current requests keep their original prompts', async () => {
+  // The latest mainline's hidden/proactive callers must not acquire an unrelated interrupted ask.
+  const cases = [
+    { text: '/fixture-command' },
+    { text: 'new request', autoContinuation: true },
+    { text: 'new request', proactive: true },
+    { text: 'new request', scheduled: true },
+    { text: 'new request', review: true },
+    { text: 'protocol request', displayText: 'channel summary' },
+  ];
+  for (const input of cases) {
+    const thread = await newThread({ agent: 'pi' });
+    store.appendEvent(thread.id, 'cut', 'turn.started', { text: 'old request' });
+    store.appendEvent(thread.id, 'cut', 'turn.done', { stopReason: 'cancelled' });
+    await manager.startTurn(thread.id, input);
+    await untilIdle(thread.id);
+    const start = store.listEventsOfType(thread.id, 'turn.started').at(-1)!;
+    assert.equal(start.data.interruptedFollowup, undefined, JSON.stringify(input));
+    assert.equal(String(start.data.text).includes('[Calli interrupted-turn context]'), false);
+    assert.equal(start.data.displayText ?? start.data.text, input.displayText ?? input.text);
+  }
+});
+
+test('follow-up context: shared prompt headers do not confuse native history matching', async () => {
+  // Native history may omit a cancelled follow-up; its common header must not match a later ask.
+  const messagesFile = join(dataDir, 'pi-followup-messages.json');
+  process.env.FAKE_PI_MESSAGES_FILE = messagesFile;
+  try {
+    const thread = await newThread({ agent: 'pi' });
+    const sessionId = 'followup-history';
+    store.updateThread(thread.id, { agentSessionId: sessionId });
+    const prefix = '[Calli interrupted-turn context]\n' + 'shared prior request '.repeat(20) + '\nCurrent user message:\n';
+    const cancelled = prefix + 'cancelled follow-up';
+    const completed = prefix + 'completed follow-up';
+    assert.equal(cancelled.slice(0, 200), completed.slice(0, 200));
+    store.appendEvent(thread.id, 'cancelled-followup', 'turn.started', { text: cancelled, displayText: 'cancelled follow-up' });
+    store.appendEvent(thread.id, 'cancelled-followup', 'turn.done', { stopReason: 'cancelled' });
+    store.appendEvent(thread.id, 'completed-followup', 'turn.started', { text: completed, displayText: 'completed follow-up' });
+    store.appendEvent(thread.id, 'completed-followup', 'turn.done', { stopReason: 'end_turn' });
+    writeFileSync(messagesFile, JSON.stringify({ [sessionId]: [
+      { role: 'user', content: completed },
+      { role: 'assistant', content: [{ type: 'text', text: 'answer' }] },
+    ] }));
+    const response = await post(`/api/threads/${thread.id}/fork`, { turnId: 'completed-followup' });
+    assert.equal(response.status, 201, await response.text());
+  } finally {
+    delete process.env.FAKE_PI_MESSAGES_FILE;
+  }
 });
 
 test('claude: work the agent starts between prompts is a turn of its own, and messages wait behind it', async () => {
@@ -2429,7 +2600,7 @@ test('download serves any readable file whole or by range, with the name it has'
 test('commands: agy lists and answers its own commands; the answer is a normal turn in the thread', async () => {
   const list = (await (await api(`/api/agents/agy/commands?cwd=${encodeURIComponent(workdir)}`)).json()) as Array<{ name: string; kind: string }>;
   assert.ok(list.some((c) => c.name === 'usage' && c.kind === 'command'));
-  assert.ok(list.some((c) => c.name === 'make-video' && c.kind === 'skill'));
+  assert.ok(list.some((c) => c.name === 'make-video'));
   assert.ok(!list.some((c) => c.name === 'model'));
 
   const thread = await newThread({ agent: 'agy' });
@@ -3030,49 +3201,28 @@ test('a page of history collapses a tool call\'s update burst, and the payload t
   assert.equal(unzipped.filter((e) => e.type === 'tool.update').length, 0);
 });
 
-test('handover: the agent writes the summary; the log stands in when it cannot', async () => {
+test('handover GET builds a 0-token brief from the log without running an agent turn', async () => {
   const thread = (await (await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: workdir }) })).json()) as { id: string };
   await api(`/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: 'hello' }) });
   await untilIdle(thread.id);
 
-  // A successor must exist and cannot be the thread's own agent.
-  assert.equal((await api(`/api/threads/${thread.id}/handover`, { method: 'POST', body: JSON.stringify({ target: 'pi' }) })).status, 400);
-  assert.equal((await api(`/api/threads/${thread.id}/handover`, { method: 'POST', body: JSON.stringify({ target: 'nobody' }) })).status, 404);
+  // Legacy POST /handover summary turn endpoint is removed.
+  assert.equal((await api(`/api/threads/${thread.id}/handover`, { method: 'POST', body: JSON.stringify({ target: 'agy' }) })).status, 404);
 
-  // The handover turn runs like any other; the fake pi echoes the prompt back.
-  const started = (await (await api(`/api/threads/${thread.id}/handover`, { method: 'POST', body: JSON.stringify({ target: 'agy' }) })).json()) as { turnId: string };
-  const written = await waitFor(async () => {
-    const r = (await (await api(`/api/threads/${thread.id}/handover?turn=${started.turnId}&target=agy`)).json()) as
-      | { pending: true }
-      | { summary: string; source: string };
-    return 'summary' in r ? r : null;
-  }, 15_000);
-  assert.equal(written.source, 'agent');
-  assert.match(written.summary, /hi there/);
-  assert.match(written.summary, /Antigravity/, 'the prompt names the successor by its label');
-
-  // Without the turn: the hub synthesizes from the log, the brief carrying the last real ask.
-  const synthesized = (await (await api(`/api/threads/${thread.id}/handover?turn=&target=agy`)).json()) as { summary: string; source: string };
+  const synthesized = (await (await api(`/api/threads/${thread.id}/handover`)).json()) as { summary: string; source: string };
   assert.equal(synthesized.source, 'log');
   assert.match(synthesized.summary, /最近的要求：hello/);
-  // The hub-injected handover turn is not one of the asks.
-  assert.doesNotMatch(synthesized.summary, /请写一份交接摘要/);
+  assert.ok(synthesized.summary.includes(`calli history ${thread.id}`));
 });
 
-test('the sidebar preview line: the newest ask, not a hub-injected handover turn', async () => {
+test('the sidebar preview line shows the newest user ask', async () => {
   const thread = (await (await api('/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: workdir }) })).json()) as { id: string; preview: string | null };
   assert.equal(thread.preview, null);
   await api(`/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: '第一个问题' }) });
   await untilIdle(thread.id);
   await api(`/api/threads/${thread.id}/turns`, { method: 'POST', body: JSON.stringify({ text: '第二个问题' }) });
   await untilIdle(thread.id);
-  let listed = (await (await api('/api/threads')).json()) as Array<{ id: string; preview: string | null }>;
-  assert.equal(listed.find((t) => t.id === thread.id)?.preview, '第二个问题');
-
-  // The handover prompt is the hub asking, not the user: the preview stays on the last real ask.
-  await api(`/api/threads/${thread.id}/handover`, { method: 'POST', body: JSON.stringify({ target: 'agy' }) });
-  await untilIdle(thread.id);
-  listed = (await (await api('/api/threads')).json()) as Array<{ id: string; preview: string | null }>;
+  const listed = (await (await api('/api/threads')).json()) as Array<{ id: string; preview: string | null }>;
   assert.equal(listed.find((t) => t.id === thread.id)?.preview, '第二个问题');
 });
 

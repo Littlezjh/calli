@@ -320,3 +320,43 @@ test('the thread view carries the watch; overrides and the global switch retire 
     assert.equal(h.manager.autoAdvance.view(h.thread.id), null);
   } finally { await h.close(); }
 });
+
+test('global auto follow-up (superagent) arms dispatch and direct sessions, reports exhaustion to the main chat, and clears watches when turned off', async () => {
+  const h = await setup();
+  try {
+    h.manager.personal.putSettings({ directory: h.dir, agent: 'agy' });
+    // Enable unified auto follow-up (without touching standalone /api/advance/settings).
+    assert.equal((await h.api('/api/personal/superagent/settings', 'PUT', { enabled: true })).status, 200);
+    assert.deepEqual(h.manager.threadView(h.thread.id).followUp, { enabled: true, source: 'global', override: null });
+
+    // A thread dispatched by the main assistant is eligible for auto-advance (only internal prepare/sandbox/investigate are excluded).
+    const dispatched = await h.manager.createThread({ agent: 'agy', cwd: h.dir, title: '派发任务' });
+    h.store.saveHubSetting('personalProactiveRuns', [{
+      id: 'disp-1', matterId: '', kind: 'dispatch', threadId: dispatched.id, startedAt: new Date().toISOString(), status: 'answered',
+    }]);
+    h.lines(['doing:还在跑测试', 'doing:还在跑测试', 'doing:还在跑测试', 'doing:还在跑测试']);
+    await h.turn('开始跑测试', dispatched.id);
+    await h.armed(dispatched.id);
+    for (let i = 0; i < 3; i++) await h.due(dispatched.id);
+    await wait(() => h.manager.autoAdvance.view(dispatched.id)?.nextAt === null);
+
+    // Exhausting auto-advance reports back to the main assistant conversation.
+    await wait(() => {
+      const routerId = h.manager.personal.router.status().threadId;
+      if (!routerId) return false;
+      return h.store.listEventsOfType(routerId, 'turn.started').some(ev => (ev.data.channel as { kind?: string } | undefined)?.kind === 'worker');
+    });
+    const routerId = h.manager.personal.router.status().threadId!;
+    const workerTurn = h.store.listEventsOfType(routerId, 'turn.started').find(ev => (ev.data.channel as { kind?: string } | undefined)?.kind === 'worker')!;
+    assert.match(String(workerTurn.data.text), /自动继续已推进 3 次仍未完成/);
+    assert.match(String(workerTurn.data.text), new RegExp(dispatched.id));
+
+    // Arm a watch on another thread, then disable global auto follow-up -> watch clears immediately.
+    h.lines(['wait:等构建:10']);
+    await h.turn('等构建');
+    await h.armed();
+    assert.equal((await h.api('/api/personal/superagent/settings', 'PUT', { enabled: false })).status, 200);
+    assert.equal(h.manager.autoAdvance.view(h.thread.id), null);
+    assert.deepEqual(h.manager.threadView(h.thread.id).followUp, { enabled: false, source: 'global', override: null });
+  } finally { await h.close(); }
+});

@@ -3,7 +3,7 @@ import type { Thread } from '../api';
 import { copyText } from '../clipboard';
 import { t } from '../i18n';
 import { folderName } from '../paths';
-import { IconCheck, IconCopy, IconFolder } from './icons';
+import { IconCheck, IconCopy } from './icons';
 import { Popover } from './Popover';
 
 interface Props {
@@ -34,11 +34,16 @@ export function ThreadPlace({ thread, agent, host, title }: Props) {
       label={t('place.details')}
       placement="below"
       align="start"
-      triggerClassName={title ? 'topbar-title topbar-title-btn' : 'icon-btn place-icon'}
+      triggerClassName={title ? 'topbar-title topbar-title-btn' : 'icon-btn place-icon place-breadcrumb'}
       triggerTitle={title ? undefined : [project, thread.worktree?.branch, host].filter(Boolean).join(' · ')}
       triggerLabel={title ? undefined : t('place.details')}
       panelClassName="place-panel"
-      trigger={title ?? <IconFolder size={16} />}
+      trigger={title ?? (
+        <>
+          <span className="place-crumb">{project}</span>
+          <span className="place-sep" aria-hidden="true">/</span>
+        </>
+      )}
     >
       {() => rows.map(row => <PlaceRow key={row.id} {...row} />)}
     </Popover>

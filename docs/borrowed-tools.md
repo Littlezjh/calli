@@ -25,7 +25,7 @@ flowchart LR
 
 ## 渐进发现
 
-每次 daemon 启动后，普通线程第一次发送非斜杠请求时只附带一句入口提示：`calli tools search 关键词`；不注入全部工具 schema、Skill 正文或账号信息。后续请求不重复提示，斜杠命令不附加参数。生图任务本身不获得借用入口或凭证，避免递归调用。
+Calli 不再向普通线程的提示词自动注入 `<calli-tools>` 发现提示，也不注入全部工具 schema、Skill 正文或账号信息；需要借用能力时由用户、Skill 或 Agent 直接通过 `calli tools` CLI 按需发现。生图等提供方任务本身不获得借用凭证，避免递归调用。
 
 - `calli tools search "生图"`：只返回匹配能力的名称、说明、执行方式和可用性。
 - `calli tools describe agy/image.generate`：才加载该能力的输入 schema。
@@ -35,7 +35,7 @@ flowchart LR
 
 ## 调用例子
 
-在启用此实现的 Calli 会话中，可以直接说：“借用反重力生成一张纸雕狐狸图片，并把图片展示出来。”普通 Agent 通过首次消息中的发现提示找到 CLI，自行读取 `calli tools skill`、选择能力并提交。这里的 Skill 是 CLI 按需返回的使用说明，不是自动安装到各家全局 Skill 目录；只有选中的提供方任务才收到完整任务参数。已运行的旧 Agent 进程需要新会话才能获得启动环境中的受限凭证。
+在启用此实现的 Calli 会话中，可以直接通过 `calli tools`（或已安装的 `skills/calli-tools`）查询能力、读取 `calli tools skill` 并提交任务。这里的 Skill 是 CLI 按需返回的使用说明，不是自动安装到各家全局 Skill 目录；只有选中的提供方任务才收到完整任务参数。已运行的旧 Agent 进程需要新会话才能获得启动环境中的受限凭证。
 
 在 Calli 新启动的 Agent 会话里：
 

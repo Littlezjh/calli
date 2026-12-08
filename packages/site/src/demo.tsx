@@ -12,6 +12,7 @@ import { zh as copy } from '../../web/src/i18n/locales/site/zh';
 import { HandoverDemo } from './HandoverDemo';
 import { MEMBER_IDS } from './exampleData';
 import '../../web/src/styles.css';
+import '../../web/src/components/html-preview.css';
 import './showcase.css';
 
 const parentMessage = (message: object) => {

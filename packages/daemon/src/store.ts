@@ -1,5 +1,4 @@
 import { HttpError } from './errors.js';
-import { effectiveHandoverMode, handoverSourceMoved, type HandoverLink } from './handover-mode.js';
 import { mkdirSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
@@ -17,6 +16,7 @@ import { HistoryStore } from './history.js';
 import type { Answer, DiffEvent } from './outputs.js';
 import { ToolJobs } from './tool-jobs.js';
 import { MessageEdits } from './message-edits.js';
+import { ToolHistory } from './tool-history.js';
 import type { MeetingReference, SignalMaterial, SignalMaterialRead } from './channels/lark-material.js';
 
 /** Storage cap for one tool snapshot's output; see docs/tool-output-storage-design.md. */
@@ -46,6 +46,8 @@ type SignalRow = { key: string; at: string; payload: string; disposition: string
 const toSignal = (row: SignalRow): SignalRecord => ({ key: row.key, at: row.at, payload: JSON.parse(row.payload), disposition: JSON.parse(row.disposition), updatedAt: row.updated_at,
   ...(row.material ? { material: JSON.parse(row.material) as SignalMaterial } : {}) });
 
+export type ForkKind = 'fork' | 'handoff' | 'ask';
+
 export interface ThreadRecord {
   id: string;
   agent: string;
@@ -65,11 +67,20 @@ export interface ThreadRecord {
   sectionId: string | null;
   /** The thread this one was forked from. Kept even if that thread is later deleted. */
   forkedFrom: string | null;
-  handover?: HandoverLink | null;
+  /** Root thread id of a grouped fork family (same-workspace sub-conversations that can read each other on demand). */
+  forkGroup?: string | null;
+  /** Kind of derived thread nested under a topic: native fork, new-session handoff, or side-chat ask. */
+  forkKind?: ForkKind | null;
+  /** Short purpose label for a forked sub-conversation (e.g. "analyze one-pager", "write code"). */
+  forkTag?: string | null;
+  /** Read-only legacy handover metadata kept for older DB rows before migration. */
+  handover?: { sourceId: string; title?: string; agent?: string; detached?: boolean } | null;
   /** Set when the thread runs in a git worktree the hub made for it, or shares one with the thread it was forked from. */
   worktree: ThreadWorktree | null;
   /** A turn finished and nobody has looked at the result yet. */
   unread: boolean;
+  /** The person asked not to be bothered about this thread until this time; null when off. */
+  snoozedUntil: string | null;
   /** When the hub last started a turn here. Compared with `externalAt` for the terminal warning. */
   hubTurnAt: string | null;
   /** When syncing last found turns the terminal added to this session. */
@@ -200,10 +211,37 @@ export function urgencyOf(todo: Pick<TodoRecord, 'done' | 'state' | 'dueAt' | 'u
   return { urgent: false, reason: null };
 }
 
+/** A verifiable reference to a thread turn/event, never fabricated from prose. */
+export interface EvidenceRef { threadId: string; turnId: string; seq: number }
+export interface TaskAcceptance { text: string; source: EvidenceRef | null; inferred: boolean }
+export interface TaskCapture {
+  kind: 'direct' | 'dispatch' | 'manual';
+  primaryThreadId: string | null;
+  repoKey: string | null;
+  indexedThrough: EvidenceRef | null;
+}
+export interface TaskValidation {
+  state: 'pending' | 'passed' | 'missing' | 'failed';
+  scopeHash: string;
+  sourceTurnId: string;
+  checkedAt: string | null;
+  refs: string[];
+  gaps: string[];
+  reason?: string;
+}
+export type ThreadOpenSource = 'sidebar' | 'search' | 'direct-link' | 'assistant-link' | 'notification' | 'handover' | 'restore';
+export interface ThreadOpenRecord {
+  id: string;
+  at: string;
+  logicalThreadId: string;
+  source: ThreadOpenSource;
+  userInitiated: boolean;
+}
+
 /** One entry on the plan page. `parentId` is only ever a top-level todo: one level of nesting. */
 export interface TodoNote { text: string; updatedAt: string | null; threadId: string | null }
 export interface TodoProposal { id: string; todoId: string; kind: 'add' | 'done'; evidence: string; threadId: string; createdAt: string; state: 'open' | 'accepted' | 'dismissed' }
-export type TodoPatch = Partial<Pick<TodoRecord, 'text' | 'done' | 'owner' | 'state' | 'lane' | 'importance' | 'horizon' | 'urgentUntil' | 'source' | 'subscriptions' | 'waitingOn' | 'dueAt' | 'followUpAt' | 'followUpNoProgress' | 'followUpPaused' | 'proposed'>>;
+export type TodoPatch = Partial<Pick<TodoRecord, 'text' | 'done' | 'owner' | 'state' | 'lane' | 'importance' | 'horizon' | 'urgentUntil' | 'source' | 'subscriptions' | 'waitingOn' | 'dueAt' | 'followUpAt' | 'followUpNoProgress' | 'followUpPaused' | 'proposed' | 'acceptance' | 'capture' | 'validation'>>;
 export interface TodoRecord {
   horizon: 'week' | 'month' | null;
   owner: 'me' | 'agent';
@@ -227,6 +265,12 @@ export interface TodoRecord {
   hasNote: boolean;
   notePreview: string | null;
   noteUpdatedAt: string | null;
+  /** Deliverable acceptance criteria; null for legacy or unspecified matters. */
+  acceptance: TaskAcceptance | null;
+  /** Automatic ledger capture metadata; null for manually created legacy todos. */
+  capture: TaskCapture | null;
+  /** Latest evidence validation record for this task; null until checked. */
+  validation: TaskValidation | null;
   id: string;
   text: string;
   done: boolean;
@@ -244,6 +288,7 @@ interface TodoRow {
   horizon: 'week' | 'month' | null; due_at: string | null; follow_up_at: string | null; rev: number; proposed: number;
   follow_up_no_progress: number; follow_up_paused: number;
   has_note: number; note_preview: string | null; note_updated_at: string | null;
+  acceptance: string | null; capture: string | null; validation: string | null;
   id: string;
   text: string;
   done: number;
@@ -336,6 +381,56 @@ const toTodoSource = (raw: string | null): TodoSource | null => {
   } catch { return null; }
 };
 
+const toEvidenceRef = (value: unknown): EvidenceRef | null => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const v = value as Record<string, unknown>;
+  return typeof v.threadId === 'string' && typeof v.turnId === 'string' && typeof v.seq === 'number' && Number.isSafeInteger(v.seq)
+    ? { threadId: v.threadId, turnId: v.turnId, seq: v.seq } : null;
+};
+
+const toTaskAcceptance = (raw: string | null): TaskAcceptance | null => {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as Record<string, unknown>;
+    if (!v || typeof v !== 'object' || Array.isArray(v) || typeof v.text !== 'string' || !v.text.trim()) return null;
+    return { text: v.text, source: toEvidenceRef(v.source), inferred: v.inferred === true };
+  } catch { return null; }
+};
+
+const toTaskCapture = (raw: string | null): TaskCapture | null => {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as Record<string, unknown>;
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+    if (v.kind !== 'direct' && v.kind !== 'dispatch' && v.kind !== 'manual') return null;
+    return {
+      kind: v.kind,
+      primaryThreadId: typeof v.primaryThreadId === 'string' ? v.primaryThreadId : null,
+      repoKey: typeof v.repoKey === 'string' ? v.repoKey : null,
+      indexedThrough: toEvidenceRef(v.indexedThrough),
+    };
+  } catch { return null; }
+};
+
+const toTaskValidation = (raw: string | null): TaskValidation | null => {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as Record<string, unknown>;
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+    if (!['pending', 'passed', 'missing', 'failed'].includes(String(v.state))) return null;
+    if (typeof v.scopeHash !== 'string' || typeof v.sourceTurnId !== 'string') return null;
+    return {
+      state: v.state as TaskValidation['state'],
+      scopeHash: v.scopeHash,
+      sourceTurnId: v.sourceTurnId,
+      checkedAt: typeof v.checkedAt === 'string' ? v.checkedAt : null,
+      refs: Array.isArray(v.refs) ? v.refs.filter((x): x is string => typeof x === 'string') : [],
+      gaps: Array.isArray(v.gaps) ? v.gaps.filter((x): x is string => typeof x === 'string') : [],
+      ...(typeof v.reason === 'string' ? { reason: v.reason } : {}),
+    };
+  } catch { return null; }
+};
+
 const toTodo = (r: TodoRow): TodoRecord => ({
   owner: r.owner, state: r.state,
   lane: (TODO_LANES as string[]).includes(r.lane ?? '') ? r.lane as TodoLane : null,
@@ -346,6 +441,9 @@ const toTodo = (r: TodoRow): TodoRecord => ({
   horizon: r.horizon ?? null, waitingOn: r.waiting_on, dueAt: r.due_at, followUpAt: r.follow_up_at,
   followUpNoProgress: r.follow_up_no_progress, followUpPaused: r.follow_up_paused === 1,
   rev: r.rev, proposed: r.proposed === 1, hasNote: r.has_note === 1, notePreview: r.note_preview, noteUpdatedAt: r.note_updated_at,
+  acceptance: toTaskAcceptance(r.acceptance ?? null),
+  capture: toTaskCapture(r.capture ?? null),
+  validation: toTaskValidation(r.validation ?? null),
   id: r.id,
   text: r.text,
   done: r.done === 1,
@@ -372,9 +470,14 @@ interface ThreadRow {
   archived_at: string | null;
   section_id: string | null;
   forked_from: string | null;
+  fork_group: string | null;
+  fork_kind: string | null;
+  fork_tag: string | null;
   handover: string | null;
+  handback: string | null;
   worktree: string | null;
   unread: number;
+  snoozed_until: string | null;
   hub_turn_at: string | null;
   external_at: string | null;
   preview: string | null;
@@ -411,9 +514,13 @@ const toThread = (r: ThreadRow): ThreadRecord => ({
   archivedAt: r.archived_at,
   sectionId: r.section_id,
   forkedFrom: r.forked_from,
+  forkGroup: r.fork_group ?? null,
+  forkKind: (r.fork_kind === 'fork' || r.fork_kind === 'handoff' || r.fork_kind === 'ask') ? r.fork_kind : null,
+  forkTag: r.fork_tag ?? null,
   handover: r.handover ? JSON.parse(r.handover) : null,
   worktree: r.worktree ? (JSON.parse(r.worktree) as ThreadWorktree) : null,
   unread: r.unread === 1,
+  snoozedUntil: r.snoozed_until ?? null,
   hubTurnAt: r.hub_turn_at,
   externalAt: r.external_at,
   preview: r.preview,
@@ -464,6 +571,7 @@ export class Store {
   readonly telemetry: Telemetry;
   readonly activity: Activity;
   readonly history: HistoryStore;
+  readonly toolHistory: ToolHistory;
   readonly toolJobs: ToolJobs;
   /** The event that records an edit and hides what came before it in the current conversation. */
   readonly messageEdits: MessageEdits;
@@ -546,11 +654,18 @@ export class Store {
     if (!cols.some((c) => c.name === 'writing')) this.db.exec('ALTER TABLE threads ADD COLUMN writing TEXT');
     // Migration: forks.
     if (!cols.some((c) => c.name === 'handover')) this.db.exec('ALTER TABLE threads ADD COLUMN handover TEXT');
+    // Migration: the chain came back to this thread (a handover to an older conversation), as JSON.
+    if (!cols.some((c) => c.name === 'handback')) this.db.exec('ALTER TABLE threads ADD COLUMN handback TEXT');
     if (!cols.some((c) => c.name === 'forked_from')) this.db.exec('ALTER TABLE threads ADD COLUMN forked_from TEXT');
+    if (!cols.some((c) => c.name === 'fork_group')) this.db.exec('ALTER TABLE threads ADD COLUMN fork_group TEXT');
+    if (!cols.some((c) => c.name === 'fork_kind')) this.db.exec('ALTER TABLE threads ADD COLUMN fork_kind TEXT');
+    if (!cols.some((c) => c.name === 'fork_tag')) this.db.exec('ALTER TABLE threads ADD COLUMN fork_tag TEXT');
     // Migration: the git worktree a forked thread stands in, as JSON.
     if (!cols.some((c) => c.name === 'worktree')) this.db.exec('ALTER TABLE threads ADD COLUMN worktree TEXT');
     // Migration: unread marker.
     if (!cols.some((c) => c.name === 'unread')) this.db.exec('ALTER TABLE threads ADD COLUMN unread INTEGER NOT NULL DEFAULT 0');
+    // Migration: snooze — the thread leaves the person's attention until this time.
+    if (!cols.some((c) => c.name === 'snoozed_until')) this.db.exec('ALTER TABLE threads ADD COLUMN snoozed_until TEXT');
     if (!cols.some(c => c.name === 'work_mode')) this.db.exec("ALTER TABLE threads ADD COLUMN work_mode TEXT NOT NULL DEFAULT 'execute'");
     if (!cols.some(c => c.name === 'speed')) this.db.exec('ALTER TABLE threads ADD COLUMN speed TEXT');
     // Migration: the schedule a thread was started by, if any, as JSON { id, name }.
@@ -632,7 +747,7 @@ export class Store {
     `));
     if (!runColumns.some(c => c.name === 'note_before_hash')) this.db.exec('ALTER TABLE schedule_runs ADD COLUMN note_before_hash TEXT');
     const todoColumns = new Set((this.db.prepare('PRAGMA table_info(todos)').all() as Array<{ name: string }>).map(c => c.name));
-    for (const [column, definition] of Object.entries({ owner: "TEXT NOT NULL DEFAULT 'me'", state: "TEXT NOT NULL DEFAULT 'open'", lane: 'TEXT', importance: 'TEXT', urgent_until: 'TEXT', source: 'TEXT', subscriptions: "TEXT NOT NULL DEFAULT '[]'", waiting_on: 'TEXT', horizon: 'TEXT', due_at: 'TEXT', follow_up_at: 'TEXT', follow_up_no_progress: 'INTEGER NOT NULL DEFAULT 0', follow_up_paused: 'INTEGER NOT NULL DEFAULT 0', rev: 'INTEGER NOT NULL DEFAULT 1', proposed: 'INTEGER NOT NULL DEFAULT 0', has_note: 'INTEGER NOT NULL DEFAULT 0', note_preview: 'TEXT', note_updated_at: 'TEXT', updated_at: 'TEXT' })) {
+    for (const [column, definition] of Object.entries({ owner: "TEXT NOT NULL DEFAULT 'me'", state: "TEXT NOT NULL DEFAULT 'open'", lane: 'TEXT', importance: 'TEXT', urgent_until: 'TEXT', source: 'TEXT', subscriptions: "TEXT NOT NULL DEFAULT '[]'", waiting_on: 'TEXT', horizon: 'TEXT', due_at: 'TEXT', follow_up_at: 'TEXT', follow_up_no_progress: 'INTEGER NOT NULL DEFAULT 0', follow_up_paused: 'INTEGER NOT NULL DEFAULT 0', rev: 'INTEGER NOT NULL DEFAULT 1', proposed: 'INTEGER NOT NULL DEFAULT 0', has_note: 'INTEGER NOT NULL DEFAULT 0', note_preview: 'TEXT', note_updated_at: 'TEXT', updated_at: 'TEXT', acceptance: 'TEXT', capture: 'TEXT', validation: 'TEXT' })) {
       if (!todoColumns.has(column)) this.db.exec(`ALTER TABLE todos ADD COLUMN ${column} ${definition}`);
     }
     // Old items were last touched when they were created; every writer stamps from now on.
@@ -643,6 +758,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS todo_proposals (id TEXT PRIMARY KEY, todo_id TEXT NOT NULL REFERENCES todos(id) ON DELETE CASCADE, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS wishes (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, text TEXT NOT NULL, created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS todo_summaries (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, days INTEGER NOT NULL, started_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS thread_opens (id TEXT PRIMARY KEY, at TEXT NOT NULL, logical_thread_id TEXT NOT NULL, source TEXT NOT NULL, user_initiated INTEGER NOT NULL DEFAULT 1);
+      CREATE INDEX IF NOT EXISTS idx_thread_opens_at ON thread_opens(at DESC);
     `);
     if (!todoColumns.has('has_note')) this.transaction(() => {
       const update = this.db.prepare('UPDATE todos SET has_note = ? WHERE id = ?');
@@ -668,7 +785,7 @@ export class Store {
     if (!schedCols.some((c) => c.name === 'catch_up')) {
       this.db.exec('ALTER TABLE schedules ADD COLUMN catch_up INTEGER NOT NULL DEFAULT 0');
     }
-    if (!cols.some((c) => c.name === 'handover')) this.recoverHandovers();
+    this.migrateLegacyHandovers();
     // What was said in each turn, whole: the user's words and the agent's. An answer is stored as
     // it streamed, a few characters an event, so nothing can be found in the log itself.
     const indexed = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turn_text'").get();
@@ -689,8 +806,9 @@ export class Store {
     this.mcpEntries = new McpRegistry(this.db);
     this.extensions = new ExtensionStore(this.db);
     this.history = new HistoryStore(this.db);
+    this.toolHistory = new ToolHistory(this.db);
     this.toolJobs = new ToolJobs(this.db);
-    this.messageEdits = new MessageEdits(this.db);
+    this.messageEdits = new MessageEdits(this.db, this.toolHistory);
   }
 
   /** The MCP registry: business line and purpose notes, plus manually registered servers. */
@@ -812,24 +930,45 @@ export class Store {
     return hits;
   }
 
-  /** Recover only the hub's explicit local handover envelope, never title similarity. */
-  private recoverHandovers(): void {
-    const candidates = this.db.prepare(`SELECT t.id, t.cwd, t.created_at,
-      (SELECT e.data FROM events e WHERE e.thread_id = t.id AND e.type = 'turn.started' ORDER BY e.seq LIMIT 1) AS first_turn
-      FROM threads t WHERE t.handover IS NULL AND t.forked_from IS NULL`).all() as Array<{ id: string; cwd: string; created_at: string; first_turn: string | null }>;
-    for (const candidate of candidates) {
-      if (!candidate.first_turn) continue;
-      let text: unknown;
-      try { text = (JSON.parse(candidate.first_turn) as { text?: unknown }).text; } catch { continue; }
-      if (typeof text !== 'string') continue;
-      const envelope = text.match(/^(?:来源机器：本机（当前 hub）\s+)?# 交接信息\r?\n([\s\S]*?)\r?\n## 接手要求(?:\r?\n|$)/);
-      if (!envelope) continue;
-      const ids = [...envelope[1].matchAll(/^- Hub 线程 ID：([^\r\n]+)$/gm)];
-      if (ids.length !== 1) continue;
-      const source = this.getThread(ids[0][1].trim());
-      if (!source || source.id === candidate.id || source.cwd !== candidate.cwd || source.createdAt >= candidate.created_at) continue;
-      this.db.prepare('UPDATE threads SET handover = ? WHERE id = ?').run(JSON.stringify({ sourceId: source.id, title: source.title, agent: source.agent }), candidate.id);
+  /** One-time migration: fold legacy non-detached handover chains into the unified forkGroup drawer. */
+  private migrateLegacyHandovers(): void {
+    if (this.hubSetting('migration.legacyHandoversToForkGroup', false)) return;
+    const rows = this.db.prepare('SELECT id, title, forked_from, fork_group, handover FROM threads WHERE handover IS NOT NULL').all() as Array<{
+      id: string; title: string; forked_from: string | null; fork_group: string | null; handover: string | null;
+    }>;
+    if (rows.length) {
+      const existing = new Set((this.db.prepare('SELECT id FROM threads').all() as Array<{ id: string }>).map((r) => r.id));
+      const byId = new Map(rows.map((r) => [r.id, r]));
+      const parsed = new Map<string, { sourceId?: string; detached?: boolean }>();
+      for (const row of rows) {
+        try { parsed.set(row.id, JSON.parse(row.handover!) as { sourceId?: string; detached?: boolean }); } catch { /* ignore */ }
+      }
+      const updateFork = this.db.prepare('UPDATE threads SET forked_from = ?, fork_group = ?, fork_kind = ? WHERE id = ?');
+      const updateSource = this.db.prepare('UPDATE threads SET forked_from = ? WHERE id = ?');
+      this.transaction(() => {
+        for (const row of rows) {
+          if (row.fork_group || row.forked_from) continue;
+          const link = parsed.get(row.id);
+          if (!link?.sourceId || link.detached || link.sourceId === row.id || !existing.has(link.sourceId)) continue;
+          // Assistant threads only keep the parent pointer for "earlier talk", never a topic drawer.
+          if (/^助手(?:（接手）)*$/.test(row.title)) {
+            updateSource.run(link.sourceId, row.id);
+            continue;
+          }
+          // Walk up to the chain root, guarding against cycles.
+          let root = link.sourceId;
+          const seen = new Set<string>([row.id, root]);
+          while (byId.has(root)) {
+            const parent = parsed.get(root);
+            if (!parent?.sourceId || parent.detached || seen.has(parent.sourceId) || !existing.has(parent.sourceId)) break;
+            seen.add(parent.sourceId);
+            root = parent.sourceId;
+          }
+          updateFork.run(link.sourceId, root, 'handoff', row.id);
+        }
+      });
     }
+    this.saveHubSetting('migration.legacyHandoversToForkGroup', true);
   }
 
   teamRecords(): Array<{ id: string; data: string }> {
@@ -935,12 +1074,16 @@ export class Store {
       | 'forkedFrom'
       | 'worktree'
       | 'unread'
+      | 'snoozedUntil'
       | 'hubTurnAt'
       | 'externalAt'
       | 'preview'
       | 'schedule'
     > & {
       forkedFrom?: string | null;
+      forkGroup?: string | null;
+      forkKind?: ForkKind | null;
+      forkTag?: string | null;
       worktree?: ThreadWorktree | null;
       sectionId?: string | null;
       schedule?: { id: string; name: string } | null;
@@ -949,7 +1092,7 @@ export class Store {
     const now = new Date().toISOString();
     this.db
       .prepare(
-        'INSERT INTO threads (id, agent, cwd, title, status, pinned, permission_mode, model, effort, forked_from, worktree, section_id, created_at, updated_at, handover, schedule, work_mode, speed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'INSERT INTO threads (id, agent, cwd, title, status, pinned, permission_mode, model, effort, forked_from, fork_group, fork_kind, fork_tag, worktree, section_id, created_at, updated_at, handover, schedule, work_mode, speed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       )
       .run(
         t.id,
@@ -962,6 +1105,9 @@ export class Store {
         t.model,
         t.effort,
         t.forkedFrom ?? null,
+        t.forkGroup ?? null,
+        t.forkKind ?? null,
+        t.forkTag ?? null,
         t.worktree ? JSON.stringify(t.worktree) : null,
         t.sectionId ?? null,
         now,
@@ -974,24 +1120,21 @@ export class Store {
     return this.getThread(t.id)!;
   }
 
-  handoverMode(thread: ThreadRecord) {
-    return thread.handover ? effectiveHandoverMode(this.db, thread.handover, thread.createdAt) : null;
-  }
-
-  /** Whether the source of this thread's handover has had a turn since; null without a handover. */
-  handoverSourceMoved(thread: ThreadRecord): boolean | null {
-    return thread.handover ? handoverSourceMoved(this.db, thread.handover, thread.createdAt) : null;
-  }
-
-  detachHandover(id: string): void {
-    const thread = this.getThread(id);
-    if (!thread?.handover) return;
-    this.db.prepare('UPDATE threads SET handover = ? WHERE id = ?').run(JSON.stringify({ ...thread.handover, detached: true }), id);
+  /** Re-parents grouped forks when a collaboration lead auto-forks to a new lead thread. */
+  reparentForkGroup(fromId: string, toId: string): void {
+    this.db.prepare('UPDATE threads SET fork_group = ? WHERE fork_group = ? AND id != ?').run(toId, fromId, toId);
   }
 
   getThread(id: string): ThreadRecord | null {
     const row = this.db.prepare('SELECT * FROM threads WHERE id = ?').get(id) as ThreadRow | undefined;
     return row ? toThread(row) : null;
+  }
+
+  /** Threads whose snooze has run out, not archived, earliest wake first. */
+  listSnoozeDue(nowIso: string): ThreadRecord[] {
+    return (this.db
+      .prepare('SELECT * FROM threads WHERE snoozed_until IS NOT NULL AND snoozed_until <= ? AND archived_at IS NULL ORDER BY snoozed_until')
+      .all(nowIso) as unknown as ThreadRow[]).map(toThread);
   }
 
   /** The thread tied to an agent-side session, archived or not. Used to avoid importing one twice. */
@@ -1018,6 +1161,7 @@ export class Store {
         'INSERT INTO events (thread_id, seq, turn_id, type, ts, data) SELECT ?, seq, turn_id, type, ts, data FROM events WHERE thread_id = ? AND seq <= ?',
       )
       .run(toThreadId, fromThreadId, upToSeq);
+    this.toolHistory.copy(fromThreadId, toThreadId, upToSeq);
     this.indexText(toThreadId);
   }
 
@@ -1065,9 +1209,13 @@ export class Store {
         | 'archivedAt'
         | 'sectionId'
         | 'unread'
+        | 'snoozedUntil'
         | 'preview'
         | 'hubTurnAt'
         | 'externalAt'
+        | 'forkGroup'
+        | 'forkKind'
+        | 'forkTag'
       >
     >,
     /**
@@ -1081,7 +1229,7 @@ export class Store {
     const next = { ...current, ...patch, updatedAt: opts.touch ? new Date().toISOString() : current.updatedAt };
     this.db
       .prepare(
-        'UPDATE threads SET title = ?, status = ?, agent_session_id = ?, pinned = ?, permission_mode = ?, model = ?, effort = ?, archived_at = ?, section_id = ?, unread = ?, preview = ?, hub_turn_at = ?, external_at = ?, updated_at = ?, work_mode = ?, speed = ? WHERE id = ?',
+        'UPDATE threads SET title = ?, status = ?, agent_session_id = ?, pinned = ?, permission_mode = ?, model = ?, effort = ?, archived_at = ?, section_id = ?, unread = ?, snoozed_until = ?, preview = ?, hub_turn_at = ?, external_at = ?, updated_at = ?, work_mode = ?, speed = ?, fork_group = ?, fork_kind = ?, fork_tag = ? WHERE id = ?',
       )
       .run(
         next.title,
@@ -1094,12 +1242,16 @@ export class Store {
         next.archivedAt,
         next.sectionId,
         next.unread ? 1 : 0,
+        next.snoozedUntil ?? null,
         next.preview,
         next.hubTurnAt,
         next.externalAt,
         next.updatedAt,
         next.workMode ?? 'execute',
         next.speed ?? null,
+        next.forkGroup ?? null,
+        next.forkKind ?? null,
+        next.forkTag ?? null,
         id,
       );
   }
@@ -1283,8 +1435,22 @@ export class Store {
       .prepare('INSERT INTO todos (id, text, done, parent_id, position, created_at, updated_at) VALUES (?, ?, 0, ?, ?, ?, ?)')
       .run(id, text, parentId, row.next, now, now);
     if (Object.keys(fields).length) {
-      this.db.prepare('UPDATE todos SET horizon = ?, owner = ?, due_at = ?, proposed = ?, lane = ?, importance = ?, urgent_until = ?, source = ?, subscriptions = ? WHERE id = ?')
-        .run(fields.horizon ?? null, fields.owner ?? 'me', fields.dueAt ?? null, fields.proposed ? 1 : 0, fields.lane ?? null, fields.importance ?? null, fields.urgentUntil ?? null, fields.source === undefined ? null : JSON.stringify(fields.source), JSON.stringify(subscriptions), id);
+      this.db.prepare('UPDATE todos SET horizon = ?, owner = ?, due_at = ?, proposed = ?, lane = ?, importance = ?, urgent_until = ?, source = ?, subscriptions = ?, acceptance = ?, capture = ?, validation = ? WHERE id = ?')
+        .run(
+          fields.horizon ?? null,
+          fields.owner ?? 'me',
+          fields.dueAt ?? null,
+          fields.proposed ? 1 : 0,
+          fields.lane ?? null,
+          fields.importance ?? null,
+          fields.urgentUntil ?? null,
+          fields.source === undefined ? null : JSON.stringify(fields.source),
+          JSON.stringify(subscriptions),
+          fields.acceptance === undefined || fields.acceptance === null ? null : JSON.stringify(fields.acceptance),
+          fields.capture === undefined || fields.capture === null ? null : JSON.stringify(fields.capture),
+          fields.validation === undefined || fields.validation === null ? null : JSON.stringify(fields.validation),
+          id,
+        );
     }
     return this.getTodo(id)!;
   }
@@ -1309,8 +1475,8 @@ export class Store {
     next.doneAt = next.done ? (current.doneAt ?? new Date().toISOString()) : null;
     if (next.state !== 'waiting') next.waitingOn = null;
     next.updatedAt = new Date().toISOString();
-    this.db.prepare('UPDATE todos SET horizon = ?, text = ?, done = ?, done_at = ?, owner = ?, state = ?, lane = ?, importance = ?, urgent_until = ?, source = ?, subscriptions = ?, waiting_on = ?, due_at = ?, follow_up_at = ?, follow_up_no_progress = ?, follow_up_paused = ?, proposed = ?, updated_at = ?, rev = rev + 1 WHERE id = ?')
-      .run(next.horizon, next.text, next.done ? 1 : 0, next.doneAt, next.owner, next.state, next.lane, next.importance, next.urgentUntil, next.source === null ? null : JSON.stringify(next.source), JSON.stringify(next.subscriptions), next.waitingOn, next.dueAt, next.followUpAt, next.followUpNoProgress, next.followUpPaused ? 1 : 0, next.proposed ? 1 : 0, next.updatedAt, id);
+    this.db.prepare('UPDATE todos SET horizon = ?, text = ?, done = ?, done_at = ?, owner = ?, state = ?, lane = ?, importance = ?, urgent_until = ?, source = ?, subscriptions = ?, waiting_on = ?, due_at = ?, follow_up_at = ?, follow_up_no_progress = ?, follow_up_paused = ?, proposed = ?, acceptance = ?, capture = ?, validation = ?, updated_at = ?, rev = rev + 1 WHERE id = ?')
+      .run(next.horizon, next.text, next.done ? 1 : 0, next.doneAt, next.owner, next.state, next.lane, next.importance, next.urgentUntil, next.source === null ? null : JSON.stringify(next.source), JSON.stringify(next.subscriptions), next.waitingOn, next.dueAt, next.followUpAt, next.followUpNoProgress, next.followUpPaused ? 1 : 0, next.proposed ? 1 : 0, next.acceptance === null ? null : JSON.stringify(next.acceptance), next.capture === null ? null : JSON.stringify(next.capture), next.validation === null ? null : JSON.stringify(next.validation), next.updatedAt, id);
     return this.getTodo(id)!;
   }
 
@@ -1414,6 +1580,56 @@ export class Store {
       .get(threadId, role, since) as { text: string } | undefined)?.text ?? null;
     return { firstAsk: one('user', 'ASC', 'substr(text, 1, 200)'), lastAsk: one('user', 'DESC', 'substr(text, 1, 200)'),
       lastAnswer: one('assistant', 'DESC', 'substr(text, max(1, length(text) - 299))') };
+  }
+
+  /** Bounded first/last ask and last answer across a thread's entire history, without date cutoff. */
+  threadTextSummary(threadId: string): { firstAsk: string | null; lastAsk: string | null; lastAnswer: string | null; lastAt: string | null } {
+    const one = (role: string, order: string, part: string) => (this.db.prepare(`SELECT ${part} AS text, ts FROM turn_text WHERE thread_id = ? AND role = ? ORDER BY ts ${order}, rowid ${order} LIMIT 1`)
+      .get(threadId, role) as { text: string; ts: string } | undefined);
+    const first = one('user', 'ASC', 'substr(text, 1, 240)');
+    const last = one('user', 'DESC', 'substr(text, 1, 240)');
+    const answer = one('assistant', 'DESC', 'substr(text, max(1, length(text) - 359))');
+    const lastAt = [last?.ts, answer?.ts].filter((v): v is string => Boolean(v)).sort().at(-1) ?? null;
+    return { firstAsk: first?.text ?? null, lastAsk: last?.text ?? null, lastAnswer: answer?.text ?? null, lastAt };
+  }
+
+  /** Recent chronological user/assistant turn snippets across a chain of threads, for instant handover digests. */
+  recentTurnTexts(threadIds: string[], limit = 8): Array<{ threadId: string; role: 'user' | 'assistant'; text: string; ts: string }> {
+    const ids = [...new Set(threadIds.filter(Boolean))];
+    if (!ids.length) return [];
+    const placeholders = ids.map(() => '?').join(', ');
+    const rows = this.db.prepare(
+      `SELECT thread_id, role, substr(text, 1, 280) AS text, ts FROM turn_text WHERE thread_id IN (${placeholders}) AND role IN ('user', 'assistant') ORDER BY ts DESC, rowid DESC LIMIT ?`,
+    ).all(...ids, limit) as Array<{ thread_id: string; role: 'user' | 'assistant'; text: string; ts: string }>;
+    return rows.reverse().map(r => ({ threadId: r.thread_id, role: r.role, text: r.text, ts: r.ts }));
+  }
+
+  /** Lightweight full-corpus text search across turn_text, returning matching thread IDs with hit counts. */
+  matchingTurnTextThreads(terms: string[]): Map<string, number> {
+    const counts = new Map<string, number>();
+    const clean = terms.map(t => t.trim().toLowerCase()).filter(Boolean).slice(0, 8);
+    if (!clean.length) return counts;
+    for (const term of clean) {
+      const escaped = term.replace(/[\\%_]/g, '\\$&');
+      const rows = this.db.prepare("SELECT DISTINCT thread_id FROM turn_text WHERE lower(text) LIKE ? ESCAPE '\\'")
+        .all(`%${escaped}%`) as Array<{ thread_id: string }>;
+      for (const row of rows) counts.set(row.thread_id, (counts.get(row.thread_id) ?? 0) + 1);
+    }
+    return counts;
+  }
+
+  /** Records a browser thread-open navigation event for SuperAgent baseline/trial tracking (no message content). */
+  saveThreadOpen(record: ThreadOpenRecord): void {
+    this.db.prepare('INSERT INTO thread_opens (id, at, logical_thread_id, source, user_initiated) VALUES (?, ?, ?, ?, ?)')
+      .run(record.id, record.at, record.logicalThreadId, record.source, record.userInitiated ? 1 : 0);
+  }
+
+  listThreadOpens(since?: string, limit = 5000): ThreadOpenRecord[] {
+    const rows = (since
+      ? this.db.prepare('SELECT id, at, logical_thread_id, source, user_initiated FROM thread_opens WHERE at >= ? ORDER BY at DESC LIMIT ?').all(since, limit)
+      : this.db.prepare('SELECT id, at, logical_thread_id, source, user_initiated FROM thread_opens ORDER BY at DESC LIMIT ?').all(limit)
+    ) as Array<{ id: string; at: string; logical_thread_id: string; source: ThreadOpenSource; user_initiated: number }>;
+    return rows.map(r => ({ id: r.id, at: r.at, logicalThreadId: r.logical_thread_id, source: r.source, userInitiated: r.user_initiated === 1 }));
   }
 
   /**
@@ -1543,11 +1759,13 @@ export class Store {
     this.db.exec('SAVEPOINT history_event');
     try {
       const ts = new Date().toISOString();
+      const fullData = data;
       data = this.collapseToolSnapshot(threadId, turnId, type, data);
       const row = this.db
         .prepare('SELECT MAX(COALESCE((SELECT MAX(seq) FROM events WHERE thread_id=?),0), COALESCE((SELECT last_seq FROM event_sequences WHERE thread_id=?),0)) + 1 AS next')
         .get(threadId, threadId) as { next: number };
       const seq = row.next;
+      this.toolHistory.record(threadId, turnId, seq, type, fullData);
       this.db
         .prepare('INSERT INTO events (thread_id, seq, turn_id, type, ts, data) VALUES (?, ?, ?, ?, ?, ?)')
         .run(threadId, seq, turnId, type, ts, JSON.stringify(data));
@@ -1665,6 +1883,21 @@ export class Store {
     return rows.map(toEvent);
   }
 
+  /** Number of started turns for each requested thread, indexed by thread id. */
+  turnCounts(threadIds: string[]): Map<string, number> {
+    const counts = new Map<string, number>();
+    const unique = [...new Set(threadIds)];
+    for (let i = 0; i < unique.length; i += 500) {
+      const batch = unique.slice(i, i + 500);
+      const placeholders = batch.map(() => '?').join(', ');
+      const rows = this.db
+        .prepare(`SELECT thread_id, COUNT(*) AS n FROM events WHERE type = 'turn.started' AND thread_id IN (${placeholders}) GROUP BY thread_id`)
+        .all(...batch) as Array<{ thread_id: string; n: number }>;
+      for (const row of rows) counts.set(row.thread_id, row.n);
+    }
+    return counts;
+  }
+
   /**
    * One page of a thread's history: the events just before `beforeSeq`, or the end of the log
    * when that is left out. A page begins where a turn begins, so the reader never gets an answer
@@ -1704,6 +1937,15 @@ export class Store {
       .prepare("SELECT json_extract(data, '$.used') AS used FROM events WHERE thread_id = ? AND type = 'usage.updated' ORDER BY seq DESC LIMIT 1")
       .get(threadId) as { used: number | null } | undefined;
     return typeof row?.used === 'number' ? row.used : null;
+  }
+
+  /** Latest reported context usage including window size and timestamp; null when never reported. */
+  lastContextUsage(threadId: string): { used: number | null; size: number | null; at: string } | null {
+    const row = this.db
+      .prepare("SELECT ts, json_extract(data, '$.used') AS used, json_extract(data, '$.size') AS size FROM events WHERE thread_id = ? AND type = 'usage.updated' ORDER BY seq DESC LIMIT 1")
+      .get(threadId) as { ts: string; used: number | null; size: number | null } | undefined;
+    if (!row) return null;
+    return { used: typeof row.used === 'number' ? row.used : null, size: typeof row.size === 'number' ? row.size : null, at: row.ts };
   }
 
   /**

@@ -104,6 +104,11 @@ export class DemoApi extends Api {
     return picture ? Promise.resolve(new Blob([picture], { type: 'image/svg+xml' })) : Promise.reject(new DemoError(false));
   }
 
+  override threadDownload(_threadId: string, path: string): Promise<Blob> {
+    const picture = demoPicture(path);
+    return picture ? Promise.resolve(new Blob([picture], { type: 'image/svg+xml' })) : Promise.reject(new DemoError(false));
+  }
+
   /** A page the demo wrote: a small stand-in with its name, served the way a signed link would be. */
   override previewLink(_threadId: string, path: string): Promise<{ url: string }> {
     const picture = demoPicture(path);
@@ -166,6 +171,8 @@ export function route(data: DemoData, method: string, url: string, body?: unknow
       return { days: data.activity };
     case 'machine-usage':
       return demoMachineUsage(q);
+    case 'personal/superagent/triage':
+      return { items: [], total: 0, overflowCount: 0 };
   }
 
   if (parts[0] === 'agents' && parts.length === 3) {

@@ -166,7 +166,7 @@ test('large work blocks and text details paginate with a stable version; file re
     f.store.transaction(() => {
       for (let i = 0; i < 205; i++) {
         f.add('a', 'tool.start', { id: String(i), title: `tool ${i}` });
-        f.add('a', 'tool.end', { id: String(i), status: 'completed', output: i === 0 ? 'abc'.repeat(40000) : 'small', content: i === 0 ? [{ type: 'diff', path: 'file.ts', oldText: null, newText: 'new' }] : undefined });
+        f.add('a', 'tool.end', { id: String(i), status: 'completed', ...(i === 0 ? { content: [{ type: 'text', text: 'abc'.repeat(40000) }, { type: 'diff', path: 'file.ts', oldText: null, newText: 'new' }] } : { output: 'small' }) });
       }
     });
     const page = await f.store.history.page('thread');
@@ -354,49 +354,6 @@ test('the cold path also says how long each stretch ran, without waiting for pro
   } finally { f.close(); }
 });
 
-test('merged history defers only the recipient opening prompt across cold/warm pages, work and reconnect', async () => {
-  const f = fixture();
-  try {
-    const recipient = f.store.createThread({ id: 'recipient', agent: 'pi', cwd: '/project', title: 'recipient', agentSessionId: null, permissionMode: 'default', model: null, effort: null,
-      handover: { sourceId: 'thread', agent: 'pi', title: 'source', mode: 'continue', sourceSeq: 2 } });
-    f.add('failed', 'turn.started', { text: 'first attempt' });
-    f.add('failed', 'turn.error', { code: 'plan_exhausted', message: 'limit' });
-    const prompt = 'LONG_HANDOVER_BODY'.repeat(5000);
-    const start = f.store.appendEvent(recipient.id, 'first', 'turn.started', { text: prompt });
-    f.store.appendEvent(recipient.id, 'first', 'tool.start', { id: 'tool', title: 'Read file', kind: 'read' });
-    f.store.appendEvent(recipient.id, 'first', 'tool.end', { id: 'tool', status: 'completed' });
-    f.store.appendEvent(recipient.id, 'first', 'message.delta', { text: 'recipient answer' });
-    f.store.appendEvent(recipient.id, 'first', 'turn.done', {});
-    f.store.appendEvent(recipient.id, 'second', 'turn.started', { text: 'ordinary follow-up' });
-    f.store.appendEvent(recipient.id, 'second', 'turn.done', {});
-    for (const warm of [false, true]) {
-      if (!warm) f.store.db.exec('DELETE FROM history_coverage');
-      const page = await f.store.history.page(recipient.id, undefined, 0, true);
-      assert.ok(!JSON.stringify(page).includes('LONG_HANDOVER_BODY'));
-      assert.deepEqual(page.events.find(e => e.type === 'turn.started')?.data, { text: '', handoverCollapsed: true });
-      assert.ok(JSON.stringify(page).includes('ordinary follow-up'));
-      assert.ok(JSON.stringify(page).includes('recipient answer'));
-      const work = page.events.find(e => e.type === 'history.work')!;
-      const details = await f.store.history.work(recipient.id, work.turnId!, work.seq, 0, undefined, true);
-      assert.ok(!JSON.stringify(details).includes('LONG_HANDOVER_BODY'));
-      assert.ok(!JSON.stringify(await f.store.history.since(recipient.id, 0, true)).includes('LONG_HANDOVER_BODY'));
-    }
-    assert.ok(JSON.stringify(await f.store.history.page(recipient.id)).includes(prompt));
-    assert.deepEqual(f.store.history.handoverEvent(start).data, { text: '', handoverCollapsed: true });
-    assert.equal(f.store.history.handoverInfo(recipient.id).reason, 'plan_exhausted');
-    assert.equal('text' in f.store.history.handoverInfo(recipient.id), false);
-    assert.equal(f.store.history.handoverInfo(recipient.id, true).text, prompt);
-    f.add('recovered', 'turn.started', { text: 'recovered' });
-    f.add('recovered', 'turn.done', {});
-    assert.equal(f.store.history.handoverInfo(recipient.id).reason, null, 'only the final source turn provides the reason');
-    assert.throws(() => f.store.history.handoverInfo('thread'), /no handover source/);
-    f.store.deleteThread('thread');
-    assert.equal(f.store.history.handoverInfo(recipient.id).source.sourceId, 'thread');
-    assert.equal(f.store.history.handoverInfo(recipient.id, true).text, prompt, 'deleted source keeps the received text');
-  } finally { f.close(); }
-});
-
-
 test('handover summary turns defer prompt and answer in snapshots and live events', async () => {
   const f = fixture();
   try {
@@ -409,14 +366,12 @@ test('handover summary turns defer prompt and answer in snapshots and live event
     assert.deepEqual(f.store.history.summaryEvent(approval), approval);
     const end = f.add('summary', 'turn.done', {});
     assert.equal(f.store.history.summaryEvent(end).data.done, true);
-    for (const chain of [false, true]) {
-      const page = await f.store.history.page('thread', undefined, 0, chain);
-      assert.equal(page.events[0].type, 'history.handover');
-      assert.equal(page.events[0].data.target, 'Agent 2');
-      assert.ok(page.events.some(e => e.type === 'approval.request'));
-      assert.ok(!JSON.stringify(page).includes('SECRET'));
-      assert.ok(!JSON.stringify(await f.store.history.since('thread', start.seq, chain)).includes('SECRET'));
-    }
+    const page = await f.store.history.page('thread', undefined, 0);
+    assert.equal(page.events[0].type, 'history.handover');
+    assert.equal(page.events[0].data.target, 'Agent 2');
+    assert.ok(page.events.some(e => e.type === 'approval.request'));
+    assert.ok(!JSON.stringify(page).includes('SECRET'));
+    assert.ok(!JSON.stringify(await f.store.history.since('thread', start.seq)).includes('SECRET'));
     const text = f.store.history.summaryText('thread', 'summary');
     assert.equal(text.prompt, 'PROMPT_SECRET'); assert.equal(text.text.length, 16000);
     assert.equal(text.nextOffset, 16000);
@@ -436,14 +391,14 @@ test('a forward read pages a conversation from its beginning, eight turns at a t
       f.add(`t${i}`, 'turn.done', {});
     }
     const turnsOf = (page: Awaited<ReturnType<typeof f.store.history.page>>) => page.events.filter(e => e.type === 'turn.started').map(e => e.turnId);
-    const first = await f.store.history.page('thread', undefined, 0, false, true);
+    const first = await f.store.history.page('thread', undefined, 0, true);
     assert.deepEqual(turnsOf(first), Array.from({ length: 8 }, (_, i) => `t${i}`));
     assert.equal(first.hasNewer, true);
     assert.equal(first.hasOlder, false);
-    const second = await f.store.history.page('thread', undefined, first.nextCursor!, false, true);
+    const second = await f.store.history.page('thread', undefined, first.nextCursor!, true);
     assert.deepEqual(turnsOf(second), Array.from({ length: 8 }, (_, i) => `t${i + 8}`));
     assert.equal(second.hasNewer, true);
-    const last = await f.store.history.page('thread', undefined, second.nextCursor!, false, true);
+    const last = await f.store.history.page('thread', undefined, second.nextCursor!, true);
     assert.deepEqual(turnsOf(last), ['t16', 't17', 't18', 't19']);
     assert.equal(last.hasNewer, false);
     assert.equal(last.nextCursor, null);
@@ -454,50 +409,6 @@ test('a forward read pages a conversation from its beginning, eight turns at a t
     assert.equal(newest.hasNewer, undefined);
     const older = await f.store.history.page('thread', newest.nextCursor!);
     assert.deepEqual(turnsOf(older), Array.from({ length: 8 }, (_, i) => `t${i + 10}`));
-  } finally { f.close(); }
-});
-
-test('the handover of a successor says how the work was carried over, and previews it without reading all of it', () => {
-  const f = fixture();
-  try {
-    f.make('next');
-    f.store.updateThread('next', {});
-    // The link is what the hub writes when it creates the successor.
-    (f.store as any).db.prepare('UPDATE threads SET handover = ? WHERE id = ?').run(JSON.stringify({ sourceId: 'thread', title: 'thread', agent: 'pi', mode: 'continue', method: 'summary' }), 'next');
-    const brief = `# 接手\n\n你接手 pi 在 hub 线程 thread 里的任务。\n\n工作目录 /work。\n\n## 任务\n${'写文章。'.repeat(400)}`;
-    f.store.appendEvent('next', 'turn-1', 'turn.started', { text: brief, displayText: brief });
-    const folded = f.store.history.handoverInfo('next');
-    assert.equal(folded.method, 'summary');
-    assert.equal(folded.size, brief.length);
-    assert.ok(folded.preview.startsWith('写文章。写文章。'));
-    assert.ok(folded.preview.length <= 161);
-    assert.equal('text' in folded, false);
-    assert.equal(f.store.history.handoverInfo('next', true).text, brief);
-  } finally { f.close(); }
-});
-
-test('a manual handover knows whether its source went on, and read as a chain hides its first turn like an automatic one', async () => {
-  const f = fixture();
-  try {
-    f.make('next');
-    f.add('t1', 'turn.started', { text: 'work on the source' });
-    f.add('t1', 'turn.done', {});
-    const sourceSeq = f.store.history.latest('thread');
-    const db = (f.store as any).db;
-    db.prepare('UPDATE threads SET handover = ? WHERE id = ?').run(JSON.stringify({ sourceId: 'thread', title: 'thread', agent: 'pi', mode: 'branch', sourceSeq }), 'next');
-    f.store.appendEvent('next', 'n1', 'turn.started', { text: 'BRIEF given to the new conversation' });
-    f.store.appendEvent('next', 'n1', 'message.delta', { text: 'working on it' });
-    f.store.appendEvent('next', 'n1', 'turn.done', {});
-    assert.equal(f.store.handoverSourceMoved(f.store.getThread('next')!), false, 'the source has not started anything since');
-    const turns = async (chain: boolean) => (await f.store.history.page('next', undefined, 0, chain)).events.filter(e => e.type === 'turn.started').map(e => e.data.text);
-    assert.deepEqual(await turns(false), ['BRIEF given to the new conversation'], 'read on its own, nothing is hidden');
-    assert.deepEqual(await turns(true), [''], 'read as part of a chain, the brief is the folded card');
-    f.add('t2', 'turn.started', { text: 'the source goes on' });
-    assert.equal(f.store.handoverSourceMoved(f.store.getThread('next')!), true);
-    // A detached relay is independent, chain or not.
-    db.prepare("UPDATE threads SET handover = json_set(handover, '$.detached', json('true')) WHERE id = ?").run('next');
-    assert.deepEqual(await turns(true), ['BRIEF given to the new conversation']);
-    assert.equal(f.store.handoverSourceMoved({ ...f.store.getThread('next')!, handover: null }), null);
   } finally { f.close(); }
 });
 
@@ -544,5 +455,51 @@ test('a page carries only the latest usage reading of each kind', async () => {
     assert.equal(used[0].data.used, 1049);
     assert.equal(page.events.filter(e => e.type === 'usage.sample').length, 1);
     assert.equal(page.events.filter(e => e.type === 'turn.started').length, 2);
+  } finally { f.close(); }
+});
+
+test('partitionHistory matches cancelled timeline: trailing text stays in summary while earlier notes stay in work', async () => {
+  const { partitionHistory } = await import('../src/history.js');
+  const ev = (seq: number, type: string, data: Record<string, unknown>, turnId: string) =>
+    ({ threadId: 'thread', seq, turnId, type, ts: `2026-11-30T07:00:${String(seq).padStart(2, '0')}.000Z`, data });
+
+  // Turn A: intermediate note before a tool, then cancelled with no trailing text -> note stays inside work block.
+  const noTrailing = partitionHistory([
+    ev(1, 'turn.started', { text: 'a' }, 'A'),
+    ev(2, 'message.delta', { text: 'earlier note' }, 'A'),
+    ev(3, 'history.tool.start', { id: 'c1', kind: 'execute' }, 'A'),
+    ev(4, 'turn.done', { stopReason: 'cancelled' }, 'A'),
+  ]);
+  assert.ok(!noTrailing.summary.some(e => e.type === 'message.delta'), 'earlier note must not be promoted out of a cancelled work block');
+  assert.ok(noTrailing.blocks.get(3)!.some(e => e.type === 'message.delta' && e.data.text === 'earlier note'));
+
+  // Turn B: trailing text emitted after a tool, then cancelled -> trailing text stays in summary, not work block.
+  const withTrailing = partitionHistory([
+    ev(10, 'turn.started', { text: 'b' }, 'B'),
+    ev(11, 'history.tool.start', { id: 'c2', kind: 'other' }, 'B'),
+    ev(12, 'message.delta', { text: 'trailing report' }, 'B'),
+    ev(13, 'history.tool.end', { id: 'c2', status: 'completed' }, 'B'),
+    ev(14, 'turn.done', { stopReason: 'cancelled' }, 'B'),
+  ]);
+  assert.ok(withTrailing.summary.some(e => e.type === 'message.delta' && e.data.text === 'trailing report'));
+  assert.ok(!withTrailing.blocks.get(11)!.some(e => e.type === 'message.delta'));
+});
+
+test('HistoryStore projects local tool image paths onto history.work.data.images', async () => {
+  const f = fixture();
+  try {
+    f.add('t1', 'turn.started', { text: 'capture screenshots' });
+    f.add('t1', 'tool.start', { id: 'c1', kind: 'execute', title: 'shot /tmp/a.png' });
+    f.add('t1', 'tool.end', {
+      id: 'c1',
+      status: 'completed',
+      output: 'saved /tmp/a.png and /tmp/b.webp and https://example.com/skip.png',
+    });
+    f.add('t1', 'message.delta', { text: 'done' });
+    f.add('t1', 'turn.done', {});
+    const page = await f.store.history.page('thread');
+    const work = page.events.find(e => e.type === 'history.work');
+    assert.ok(work);
+    assert.deepEqual(work.data.images, ['/tmp/a.png', '/tmp/b.webp']);
   } finally { f.close(); }
 });

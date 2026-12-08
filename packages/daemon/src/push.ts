@@ -16,7 +16,7 @@ export interface PushSettings {
   notice: boolean;
   scheduled: boolean;
 }
-export type PushKind = 'approval' | 'question' | 'plan' | 'failure' | 'notice' | 'scheduled' | 'confirmation' | 'test' | BriefKind;
+export type PushKind = 'approval' | 'question' | 'plan' | 'failure' | 'notice' | 'scheduled' | 'confirmation' | 'test' | 'snooze' | BriefKind;
 export interface PushRecord {
   key: string;
   at: string;
@@ -27,7 +27,7 @@ export interface PushRecord {
   reason: string | null;
 }
 const defaults: PushSettings = { enabled: false, recipient: '', baseUrl: '', waiting: true, failure: true, notice: true, scheduled: false };
-const labels: Record<PushKind, string> = { approval: '等你批准', question: '等你回答', plan: '计划待确认', failure: '一轮失败', notice: '通知你', scheduled: '定时任务完成', confirmation: '待你确认', test: '测试推送', morning: '早报', evening: '晚报' };
+const labels: Record<PushKind, string> = { approval: '等你批准', question: '等你回答', plan: '计划待确认', failure: '一轮失败', notice: '通知你', scheduled: '定时任务完成', confirmation: '待你确认', test: '测试推送', snooze: '稍后提醒到了', morning: '早报', evening: '晚报' };
 type Identity = { cli: boolean; botReady: boolean; recipient: string; reason: string | null };
 type Item = { record: PushRecord; body: string; settings: PushSettings; briefText?: string };
 
@@ -106,10 +106,65 @@ export class PushService {
   async status(summary = false) { return { ...await this.identity(), records: (summary ? this.records.slice(0, 1) : this.records).map(r => ({ ...r })), dropped: this.dropped }; }
   test(): PushRecord { return this.enqueue('test', null, randomUUID()); }
 
+  /** A snooze the person set has run out: they asked to be reminded, so the master switch is the only gate. */
+  snoozeWake(threadId: string, wokeFrom: string): PushRecord | null {
+    if (this.stopped || !this.settings().enabled) return null;
+    return this.enqueue('snooze', threadId, `${threadId}:snooze:${wokeFrom}`);
+  }
+
   /** A deterministic digest is a hub message, not an agent notice. Respect the push master switch. */
   brief(kind: BriefKind, brief: PersonalBrief, key: string): PushRecord | null {
     if (this.stopped || !this.settings().enabled) return null;
     return this.enqueue(kind, null, key, undefined, brief);
+  }
+
+  /** Whether a real push for this thread succeeded since `sinceMs`. */
+  hasSentPush(threadId: string, sinceMs = 0): boolean {
+    return this.records.some(r => r.threadId === threadId && r.result === 'sent' && Date.parse(r.at) >= sinceMs);
+  }
+
+  /** Sends a rich structured DecisionBrief (up to 2,000 chars) through the normal push pipeline. */
+  sendDecisionBrief(key: string, title: string, body: string, assistantThreadId: string | null): PushRecord | null {
+    if (this.stopped || !this.settings().enabled) return null;
+    const settings = this.settings(), now = this.now();
+    const record: PushRecord = { key, at: new Date(now).toISOString(), kind: 'notice', threadId: assistantThreadId, title, result: 'queued', reason: null };
+    this.records.unshift(record); this.records.splice(20);
+    this.hourly = this.hourly.filter(t => now - t < 3600000);
+    if (this.hourly.length >= 30) {
+      record.result = 'dropped'; record.reason = 'hourly_rate_limit'; this.dropped++;
+      console.warn('[push] hourly_rate_limit');
+      return record;
+    }
+    this.hourly.push(now);
+    const bounded = [...body.trim()].slice(0, 2000).join('');
+    this.queue.push({ record, body: bounded, settings });
+    void this.drain();
+    return record;
+  }
+
+  /** Sends one consolidated SuperAgent decision/review batch through the normal push pipeline. */
+  sendSuperagentBatch(key: string, title: string, body: string, assistantThreadId: string | null): PushRecord | null {
+    if (this.stopped || !this.settings().enabled) return null;
+    const settings = this.settings(), now = this.now();
+    const record: PushRecord = { key, at: new Date(now).toISOString(), kind: 'notice', threadId: assistantThreadId, title, result: 'queued', reason: null };
+    this.records.unshift(record); this.records.splice(20);
+    this.hourly = this.hourly.filter(t => now - t < 3600000);
+    if (this.hourly.length >= 30) {
+      record.result = 'dropped'; record.reason = 'hourly_rate_limit'; this.dropped++;
+      console.warn('[push] hourly_rate_limit');
+      return record;
+    }
+    this.hourly.push(now);
+    const time = new Date(now).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+    const fullBody = [
+      `[Calli] 助手汇总 · ${title}`,
+      `助手 · ${time}`,
+      body,
+      ...(settings.baseUrl ? [`打开助手：${settings.baseUrl}/#/desk`] : []),
+    ].join('\n');
+    this.queue.push({ record, body: fullBody, settings });
+    void this.drain();
+    return record;
   }
 
   private onEvent(ev: StoredEvent) {
@@ -117,7 +172,9 @@ export class PushService {
     const end = turnOutcome(ev);
     if (end || ev.type === 'turn.started') this.waits.delete(ev.threadId);
     if (ev.type === 'approval.resolved' || ev.type === 'input.resolved') {
-      this.waits.get(ev.threadId)?.delete(String(ev.data.approvalId ?? ev.data.inputId));
+      const resolvedId = String(ev.data.approvalId ?? ev.data.inputId);
+      this.waits.get(ev.threadId)?.delete(resolvedId);
+      this.manager.personal.supervision.clearFallbackTimer(resolvedId);
       return;
     }
     if (!end && !['approval.request', 'input.request', 'agent.notice'].includes(ev.type)) return;
@@ -145,6 +202,12 @@ export class PushService {
     } else if (end?.outcome === 'error' && settings.failure && origin.initiator !== 'coordination') kind = 'failure';
     else if (!proactive && end?.outcome === 'ok' && started?.data.review !== true && ev.data.quiet !== true && settings.scheduled && origin.initiator === 'schedule') kind = 'scheduled';
     else if (ev.type === 'agent.notice' && settings.notice && !proactive) kind = ev.data.confirmation ? 'confirmation' : 'notice';
+    // A snoozed thread asked not to be heard from until it wakes; a failure still is worth hearing.
+    if (kind && kind !== 'failure') {
+      const snoozed = this.store.getThread(ev.threadId)?.snoozedUntil;
+      if (snoozed && Date.parse(snoozed) > this.now()) return;
+    }
+    if (kind && this.manager.personal.supervision.shouldDeferRawPush(ev.threadId, kind, ev)) return;
     if (kind) this.enqueue(kind, ev.threadId, `${ev.threadId}:${ev.seq}`, (kind === 'notice' || kind === 'confirmation') ? String(ev.data.text ?? '') : undefined);
   }
   private enqueue(kind: PushKind, threadId: string | null, key: string, notice?: string, brief?: PersonalBrief): PushRecord {

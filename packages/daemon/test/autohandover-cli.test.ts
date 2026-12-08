@@ -72,10 +72,8 @@ test('calli autohandover reads and controls a thread over the HTTP API', async (
     // Member migration belongs to a collaboration root; a lone thread is rejected, as on the web.
     await assert.rejects(calli(id, 'members', 'off'), /invalid collaboration handover setting/);
 
-    // Detaching a thread that never took over is refused, as the chain dialog is.
-    await assert.rejects(calli(id, 'detach'), /already independent/);
-
-    // Unknown shapes point at the usage line.
+    // Unknown shapes point at the usage line (removed legacy detach subcommand included).
+    await assert.rejects(calli(id, 'detach'), /Use calli autohandover THREAD/);
     await assert.rejects(calli(id, 'sometimes'), /Use calli autohandover THREAD/);
     await assert.rejects(calli(), /Use calli autohandover THREAD/);
   } finally {
@@ -116,9 +114,14 @@ test('calli autohandover giveback returns a moved collaboration to its source th
     const source = await manager.createThread({ agent: 'claude-1', cwd, title: '原会话' });
     await coordination.enable(source.id);
     const spawned = await coordination.command(source.id, { op: 'spawn', name: 'ratchet', agent: 'claude-1', text: '开始', requestId: 'r1' }) as { to: string };
-    // The handover: the taker thread continues the collaboration and the source retires.
-    const taker = await manager.createHandoverThread(source.id, 'claude-2', undefined, 'continue', 'summary');
-    coordination.replaceHandoverMember(source.id, taker.id, 'turn-1');
+    // The auto-fork: the taker thread claims the collaboration seat and the source retires.
+    const taker = await manager.forkThread(source.id, {
+      agent: 'claude-2',
+      lightweight: true,
+      continueFromSource: true,
+      claimCollaboration: true,
+      awaitStart: true,
+    });
     assert.equal(coordination.metadata(source.id)?.retired, true);
     assert.equal(coordination.metadata(taker.id)?.rootId, taker.id);
     assert.equal(coordination.metadata(spawned.to)?.rootId, taker.id);

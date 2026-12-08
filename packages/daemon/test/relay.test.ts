@@ -5,6 +5,7 @@ import { createServer, request, type Server } from 'node:http';
 import { connect, type AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Duplex } from 'node:stream';
 import { createHttpServer } from '../src/http.js';
 import { HostRegistry, type HostInfo } from '../src/hosts.js';
 import { RelayClient } from '../src/relay-client.js';
@@ -127,6 +128,48 @@ test('the machine connects out and comes online with its version and name', asyn
   const online = await waitFor(async () => (await listHosts()).find((h) => h.id === 'build-box' && h.status === 'online'));
   assert.equal(online.version, 'node-test');
   assert.ok(online.target);
+});
+
+test('a silent WebSocket handshake times out, reconnects and serves requests', async () => {
+  const stalled = new Set<Duplex>();
+  let attempts = 0;
+  const gateway = createServer((req, res) => hubServer.emit('request', req, res));
+  gateway.on('upgrade', (req, socket, head) => {
+    attempts++;
+    if (attempts === 1) {
+      stalled.add(socket);
+      socket.on('close', () => stalled.delete(socket));
+      socket.on('end', () => socket.destroy());
+      socket.resume();
+      return;
+    }
+    hubServer.emit('upgrade', req, socket, head);
+  });
+  await new Promise<void>((resolve) => gateway.listen(0, '127.0.0.1', resolve));
+  const joined = hosts.add({ label: 'Handshake box' });
+  const retrying = new RelayClient({
+    hubUrl: `http://127.0.0.1:${(gateway.address() as AddressInfo).port}`,
+    token: joined.token,
+    socket: nodeSocket,
+    version: 'node-test',
+    retryMs: 10,
+    handshakeTimeoutMs: 250,
+  });
+  try {
+    retrying.start();
+    await waitFor(() => attempts >= 2, 2_000);
+    await waitFor(() => hosts.list().find((host) => host.id === joined.id && host.status === 'online'));
+    await waitFor(() => stalled.size === 0);
+    const response = await fetch(`${hubBase}/api/hosts/${joined.id}/proxy/agents`, { headers: auth });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), [{ id: 'pi', seen: null }]);
+  } finally {
+    retrying.stop();
+    hosts.remove(joined.id);
+    for (const socket of stalled) socket.destroy();
+    gateway.closeAllConnections();
+    await new Promise<void>((resolve) => gateway.close(() => resolve()));
+  }
 });
 
 test('requests pass through without the hub token, bodies and headers both ways', async () => {

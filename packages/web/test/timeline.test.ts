@@ -15,10 +15,12 @@ import {
   splitThinking,
   splitUserQuote,
   stepDurationLabel,
+  stepFile,
   stepStatusLabel,
   stepTitle,
   toMarkdown,
   turnPreviews,
+  workHasFollowingOutput,
   workSections,
   withQuote,
   withNotes,
@@ -121,6 +123,7 @@ test('a delivered message is split into who sent it, how it went and its text', 
   assert.deepEqual(coordinationNote('来自 w 的结果\n\n无法启动任务：x'), { note: { from: 'w', kind: 'result', failed: false }, text: '无法启动任务：x' });
   assert.deepEqual(coordinationNote('something else'), { note: { from: '', kind: 'result', failed: false }, text: 'something else' });
   assert.equal(deliveredPreview('## 结论\n\n- **没有**问题\n| a | b |\n|---|---|\n1. `x` 要改'), '结论 没有问题 x 要改');
+  assert.equal(deliveredPreview('已在 [api.test.ts:3426](/tmp/x/api.test.ts#L3426) 补上 ![图](a.png)'), '已在 api.test.ts:3426 补上 图');
 });
 
 test('user text and streamed assistant text are grouped per turn', () => {
@@ -191,6 +194,37 @@ test('a command that surfaced as "Terminal" takes its name and input from the up
   assert.equal(step?.output, '2 passing');
   assert.equal(stepCommand({ kind: 'read', input: { command: 'x' } }), null, 'only a command run has a command line');
   assert.equal(stepCommand({ kind: 'execute', input: {} }), null);
+});
+
+test('a row offers the one file its call read or wrote, and nothing for several, none or another kind of call', () => {
+  const diffs = [{ path: '/work/a.ts', oldText: null, newText: 'x', added: 1, removed: 0 }];
+  assert.equal(stepFile({ kind: 'read', input: { file_path: '/work/a.ts', offset: 12 }, diffs: [] }), '/work/a.ts');
+  assert.equal(stepFile({ kind: 'edit', input: { path: 'src/a.ts' }, diffs: [{ ...diffs[0]!, path: 'src/a.ts' }] }), 'src/a.ts');
+  assert.equal(stepFile({ kind: 'edit', diffs }), '/work/a.ts', 'a change shown as its diff names its file where the input is a list');
+  assert.equal(stepFile({ kind: 'edit', input: { changes: [{ path: '/work/a.ts' }, { path: '/work/b.ts' }] }, diffs: [...diffs, { ...diffs[0]!, path: '/work/b.ts' }] }), null);
+  assert.equal(stepFile({ kind: 'create', input: { revisedPrompt: 'a cat' }, diffs: [] }), null, 'a generated picture is no file on disk');
+  assert.equal(stepFile({ kind: 'search', input: { path: '/work', pattern: 'goalId' }, diffs: [] }), null);
+  assert.equal(stepFile({ kind: 'execute', input: { command: 'cat a.ts', cwd: '/work' }, diffs: [] }), null);
+  assert.equal(stepFile({ kind: 'read', diffs: [] }), null);
+});
+
+test('a finished call read back from the history, which keeps a title and no input, still offers its file', () => {
+  const change = (path: string) => ({ path, added: 1, removed: 0, detail: { turnId: 't1', id: 9, version: 10 } });
+  assert.equal(stepFile({ kind: 'read', title: 'packages/web/src/App.tsx', diffs: [] }), 'packages/web/src/App.tsx');
+  assert.equal(stepFile({ kind: 'edit', title: '/work/a.ts', files: [change('/work/a.ts')], diffs: [] }), '/work/a.ts');
+  assert.equal(stepFile({ kind: 'edit', title: '/work/a.ts, /work/b.ts 等 2 个文件', files: [change('/work/a.ts'), change('/work/b.ts')], diffs: [] }), null, 'a change to several files offers none of them');
+  assert.equal(stepFile({ kind: 'edit', title: 'Edit notes.md', diffs: [] }), null, 'a title that says more than the path is not followed');
+  assert.equal(stepFile({ kind: 'read', title: 'ls src', input: { path: 'src' }, diffs: [] }), null, 'a listed folder is no file to open');
+  assert.equal(stepFile({ kind: 'create', title: '图片', diffs: [] }), null);
+  assert.equal(stepFile({ kind: 'read', title: 'src/Makefile', diffs: [] }), 'src/Makefile');
+  seq = 0;
+  const tl = buildTimeline([
+    ev('turn.started', { text: 'look' }),
+    ev('history.tool.start', { id: 'h1', kind: 'read', title: 'packages/web/src/App.tsx', status: 'completed' }),
+    ev('turn.done', { stopReason: 'end_turn' }),
+  ]);
+  const work = tl.items.find((item) => item.kind === 'work');
+  assert.equal(work?.kind === 'work' && stepFile(work.steps[0]!), 'packages/web/src/App.tsx', 'the row the history builds offers the file its title names');
 });
 
 test('approval is shown and its decision is attached when resolved', () => {
@@ -522,7 +556,7 @@ test('imagePathsIn finds local image files in an answer and leaves web addresses
   assert.deepEqual(imagePathsIn('https://example.com/pic.png and http://x.test/a/b.jpg'), [], 'part of a URL is not a path');
   assert.deepEqual(imagePathsIn('edit main.ts and style.css, then run npm test'), []);
   assert.deepEqual(imagePathsIn('a.png a.png A.PNG'), ['a.png', 'A.PNG'], 'each file once');
-  assert.equal(imagePathsIn(Array.from({ length: 20 }, (_, i) => `shot-${i}.png`).join(' ')).length, 6, 'no more than six');
+  assert.equal(imagePathsIn(Array.from({ length: 20 }, (_, i) => `shot-${i}.png`).join(' ')).length, 16, 'no more than sixteen');
   assert.deepEqual(imagePathsIn(''), []);
   assert.deepEqual(imagePathsIn('[截图](</tmp/report/截图 (1).png>)'), ['/tmp/report/截图 (1).png']);
   assert.deepEqual(imagePathsIn('[截图](/tmp/report/a%20b.png) [missing.png](https://example.com/a.png)'), ['/tmp/report/a b.png']);
@@ -899,21 +933,28 @@ test('withNotes numbers each passage, with its comment when there is one, and sp
   assert.deepEqual(splitNotes('see [注释 1] above'), { notes: [], body: 'see [注释 1] above' });
 });
 
-test('a stopped turn says so, keeps what was said, and offers nothing to copy or fork from', () => {
+test('a stopped turn says so, keeps already-streamed text in place, and offers no completed-turn actions', () => {
   seq = 0;
   const tl = buildTimeline([
     // Stopped at once: only the line.
     ev('turn.started', { text: '你好' }, 't1', '2026-10-10T00:00:00.000Z'),
     ev('turn.done', { stopReason: 'cancelled' }, 't1', '2026-10-10T00:00:00.400Z'),
-    // Stopped mid-answer: the words so far are process output, not a final answer.
+    // Stopped mid-answer with no work: stopped marker sits above the partial answer kept in place.
     ev('turn.started', { text: 'hhh' }, 't2', '2026-10-10T00:00:01.000Z'),
     ev('message.delta', { text: '半句' }, 't2', '2026-10-10T00:00:02.000Z'),
     ev('turn.done', { stopReason: 'cancelled' }, 't2', '2026-10-10T00:00:04.000Z'),
-    // Stopped while working: the work block says it and keeps the latest process note.
+    // Stopped after work + trailing text (e.g. a schedule timer with a report already printed):
+    // work stays stopped and trailing text stays visible in the main conversation below it.
     ev('turn.started', { text: 'run' }, 't3', '2026-10-10T00:00:05.000Z'),
     ev('tool.start', { id: 'a', title: 'ls', kind: 'execute', status: 'in_progress' }, 't3', '2026-10-10T00:00:06.000Z'),
     ev('message.delta', { text: '还在处理' }, 't3', '2026-10-10T00:00:06.500Z'),
+    ev('tool.end', { id: 'a', status: 'completed' }, 't3', '2026-10-10T00:00:06.900Z'),
     ev('turn.done', { stopReason: 'cancelled' }, 't3', '2026-10-10T00:00:07.000Z'),
+    // Stopped mid-work after an earlier intermediate note: the earlier note stays inside work in order.
+    ev('turn.started', { text: 'mid' }, 't3b', '2026-10-10T00:00:07.100Z'),
+    ev('message.delta', { text: '过程备注' }, 't3b', '2026-10-10T00:00:07.200Z'),
+    ev('tool.start', { id: 'b', title: 'wait', kind: 'execute', status: 'in_progress' }, 't3b', '2026-10-10T00:00:07.300Z'),
+    ev('turn.done', { stopReason: 'cancelled' }, 't3b', '2026-10-10T00:00:07.500Z'),
     // A turn that finished as usual still gets its row.
     ev('turn.started', { text: 'again' }, 't4', '2026-10-10T00:00:08.000Z'),
     ev('message.delta', { text: 'answer' }, 't4', '2026-10-10T00:00:09.000Z'),
@@ -921,15 +962,18 @@ test('a stopped turn says so, keeps what was said, and offers nothing to copy or
   ]);
   assert.deepEqual(
     tl.items.map((i) => i.kind),
-    ['user', 'stopped', 'user', 'work', 'user', 'work', 'user', 'assistant', 'actions'],
+    ['user', 'stopped', 'user', 'stopped', 'assistant', 'user', 'work', 'assistant', 'user', 'work', 'user', 'assistant', 'actions'],
   );
-  const noteOnly = tl.items[3];
-  assert.equal(noteOnly.kind === 'work' && noteOnly.stopped, true);
-  assert.ok(noteOnly.kind === 'work' && noteOnly.entries.some(e => e.kind === 'note' && e.text === '半句'));
-  const work = tl.items[5];
-  assert.equal(work.kind === 'work' && work.stopped, true);
-  assert.ok(work.kind === 'work' && work.entries.some(e => e.kind === 'note' && e.text === '还在处理'));
-  assert.ok(!tl.items.some(i => i.kind === 'assistant' && (i.text === '半句' || i.text === '还在处理')));
+  const partial = tl.items[4];
+  assert.equal(partial.kind === 'assistant' && partial.text, '半句');
+  assert.equal(partial.kind === 'assistant' && partial.done, true);
+  const workWithTrailing = tl.items[6];
+  const trailingAnswer = tl.items[7];
+  assert.equal(workWithTrailing.kind === 'work' && workWithTrailing.stopped, true);
+  assert.equal(trailingAnswer.kind === 'assistant' && trailingAnswer.text, '还在处理');
+  const midWork = tl.items[9];
+  assert.equal(midWork.kind === 'work' && midWork.stopped, true);
+  assert.ok(midWork.kind === 'work' && midWork.entries.some(e => e.kind === 'note' && e.text === '过程备注'));
   assert.equal(tl.items.filter((i) => i.kind === 'actions').length, 1);
 });
 
@@ -1180,4 +1224,50 @@ test('single channels are one quiet line, and a batch that cannot say what it ho
   assert.equal(turnChannel({ kind: 'mixed', count: 2 }), null);
   assert.equal(turnChannel({ kind: 'mixed', count: 2, parts: [{ kind: 'nonsense' }] }), null);
   assert.deepEqual(turnChannel({ kind: 'mixed', count: 2, parts: [{ kind: 'nonsense' }, { kind: 'person', text: '话' }] })!.parts, [{ kind: 'person', text: '话' }]);
+});
+
+test("an agent program's own warning is a quiet line, not part of the answer", () => {
+  const timeline = buildTimeline([
+    ev('turn.started', { text: 'continue' }),
+    ev('agent.warning', { level: 'warning', text: 'Model "x" is restricted by your organization\'s settings.' }),
+    ev('message.delta', { text: 'answer' }),
+    ev('turn.done', {}),
+  ]);
+  const warning = timeline.items.find(item => item.kind === 'agent-warning');
+  assert.ok(warning?.kind === 'agent-warning' && warning.warning);
+  const answer = timeline.items.find(item => item.kind === 'assistant');
+  assert.ok(answer?.kind === 'assistant' && answer.text === 'answer');
+});
+
+test('workHasFollowingOutput stops labelling an earlier thought as Thinking once text follows in the same turn', () => {
+  const thinking = buildTimeline([
+    ev('turn.started', { text: 'go' }),
+    ev('tool.start', { id: 'c1', kind: 'execute', title: 'npm test', status: 'in_progress' }),
+    ev('reasoning.delta', { text: 'Drafting update' }),
+  ]).items;
+  const w1 = thinking.findIndex(i => i.kind === 'work');
+  assert.equal(workHasFollowingOutput(thinking, w1, 't1'), false, 'no output after thought yet');
+
+  // Agent streams an answer while the background tool finishes; the earlier thought is no longer live.
+  const answered = buildTimeline([
+    ev('turn.started', { text: 'go' }),
+    ev('tool.start', { id: 'c1', kind: 'execute', title: 'npm test', status: 'in_progress' }),
+    ev('reasoning.delta', { text: 'Drafting update' }),
+    ev('message.delta', { text: 'Tests are running.' }),
+    ev('tool.end', { id: 'c1', status: 'completed' }),
+  ]).items;
+  const w2 = answered.findIndex(i => i.kind === 'work');
+  assert.equal(workHasFollowingOutput(answered, w2, 't1'), true, 'streamed answer follows the work block');
+
+  // Once a new thought arrives, the previous answer folds into work as a note and the new thought is live again.
+  const resumed = buildTimeline([
+    ev('turn.started', { text: 'go' }),
+    ev('tool.start', { id: 'c1', kind: 'execute', title: 'npm test', status: 'in_progress' }),
+    ev('reasoning.delta', { text: 'Drafting update' }),
+    ev('message.delta', { text: 'Tests are running.' }),
+    ev('tool.end', { id: 'c1', status: 'completed' }),
+    ev('reasoning.delta', { text: 'Checking test failure' }),
+  ]).items;
+  const w3 = resumed.findIndex(i => i.kind === 'work');
+  assert.equal(workHasFollowingOutput(resumed, w3, 't1'), false, 'new thought is active again');
 });

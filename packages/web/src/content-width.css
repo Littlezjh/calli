@@ -1,0 +1,66 @@
+/*
+ * Adaptive desktop reading measure (Option A):
+ * When no split side panel is open, widen the conversation column and composer from 780px up to
+ * 960px while keeping comfortable gutters for the left turn ruler and right tool rail. When only
+ * the floating 340px overview dock opens, keep as much of that width as fits beside the dock
+ * (staying wide on large screens instead of snapping back to 780px); full-height split side panels
+ * restore the 780px measure, and writing-mode articles keep their fixed measure in styles.css.
+ */
+@media (min-width: 900px) {
+  .app:not(:has(
+    .shell > .dock-panel,
+    .shell > .files-panel:not(.phone),
+    .shell > .git-panel:not(.phone),
+    .shell > .trace-side:not(.phone),
+    .shell > .agent-panel,
+    .shell > .desktop-side:not([hidden]):not(.desktop-side-page),
+    > .dock-panel
+  )) .shell > .main.glass-chat:not(.overview-room) {
+    --content-w: clamp(780px, calc(var(--main-w, calc(100vw - var(--sidebar-w))) - 160px), 960px);
+  }
+
+  .app.sidebar-hidden:not(:has(
+    .shell > .dock-panel,
+    .shell > .files-panel:not(.phone),
+    .shell > .git-panel:not(.phone),
+    .shell > .trace-side:not(.phone),
+    .shell > .agent-panel,
+    .shell > .desktop-side:not([hidden]):not(.desktop-side-page),
+    > .dock-panel
+  )) .shell > .main.glass-chat:not(.overview-room) {
+    --content-w: clamp(780px, calc(var(--main-w, 100vw) - 160px), 960px);
+  }
+
+  /* Overview dock open: stay as wide as fits beside the 340px card (370px right room + ~40px left
+     margin), computing the shift from the live --content-w rather than styles.css's fixed 780px. */
+  .app:not(:has(
+    .shell > .dock-panel,
+    .shell > .files-panel:not(.phone),
+    .shell > .git-panel:not(.phone),
+    .shell > .trace-side:not(.phone),
+    .shell > .agent-panel,
+    .shell > .desktop-side:not([hidden]):not(.desktop-side-page),
+    > .dock-panel
+  )) .shell > .main.glass-chat.overview-room {
+    --content-w: clamp(780px, calc(var(--main-w, calc(100vw - var(--sidebar-w))) - 410px), 960px);
+    --column-shift: max(var(--lean-shift, 0px), clamp(0px, calc(var(--content-w) / 2 + 370px - var(--main-w, 0px) / 2), 174px));
+  }
+
+  .app.sidebar-hidden:not(:has(
+    .shell > .dock-panel,
+    .shell > .files-panel:not(.phone),
+    .shell > .git-panel:not(.phone),
+    .shell > .trace-side:not(.phone),
+    .shell > .agent-panel,
+    .shell > .desktop-side:not([hidden]):not(.desktop-side-page),
+    > .dock-panel
+  )) .shell > .main.glass-chat.overview-room {
+    --content-w: clamp(780px, calc(var(--main-w, 100vw) - 410px), 960px);
+    --column-shift: max(0px, calc(var(--content-w) / 2 + 370px - var(--main-w, 0px) / 2));
+  }
+
+  /* Keep the left turn ruler clear of the widened column when .main leans left. */
+  .main.lean .turn-ruler {
+    left: clamp(6px, calc(50% - var(--column-shift, 0px) - var(--content-w) / 2 - 48px), 44px);
+  }
+}

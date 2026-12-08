@@ -433,6 +433,7 @@ test('imported and terminal-synced member turns never deliver collaboration resu
 });
 
 test('running unconfigured threads queue collaboration without refreshing until earlier turns finish', async () => {
+  // Queued turns still start in order when cancellation adds a hidden request envelope.
   const h = await setup();
   try {
     await h.manager.startTurn(h.root.id, { text: 'slow' });
@@ -449,8 +450,9 @@ test('running unconfigured threads queue collaboration without refreshing until 
     const queued = await response.json() as { id: string };
     assert.equal(h.team.view(h.root.id), null);
     assert.equal(h.manager.threadView(h.root.id).status, 'running');
-    assert.deepEqual(h.manager.threadView(h.root.id).queued[1].targets, ['Claude Code']);    await h.manager.cancelTurn(h.root.id, { keepQueue: true });
-    await wait(() => h.store.listEvents(h.root.id, 0, -1).some(e => e.type === 'turn.started' && e.data.text === 'slow earlier'));
+    assert.deepEqual(h.manager.threadView(h.root.id).queued[1].targets, ['Claude Code']);
+    await h.manager.cancelTurn(h.root.id, { keepQueue: true });
+    await wait(() => h.store.listEvents(h.root.id, 0, -1).some(e => e.type === 'turn.started' && (e.data.displayText ?? e.data.text) === 'slow earlier'));
     assert.equal(h.team.view(h.root.id), null, 'an earlier queued turn must not gain collaboration');
     await h.manager.cancelTurn(h.root.id, { keepQueue: true });
     await wait(() => h.store.listEvents(h.root.id, 0, -1).some(e => e.type === 'turn.started' && String(e.data.text).includes('一起分析')));
@@ -484,6 +486,7 @@ test('unconfigured queued collaboration can be withdrawn with all targets and pe
 });
 
 test('failed collaboration does not block queued work or new messages while idle, and can be retried', async () => {
+  // Hidden carry-over must not change visible messages or the queue's error/retry behavior.
   const h = await setup();
   try {
     await h.manager.startTurn(h.root.id, { text: 'slow' });
@@ -494,7 +497,7 @@ test('failed collaboration does not block queued work or new messages while idle
     const enable = h.team.enable.bind(h.team);
     h.team.enable = async () => { throw new Error('setup unavailable'); };
     await h.manager.cancelTurn(h.root.id, { keepQueue: true });
-    await wait(() => h.store.listEvents(h.root.id, 0, -1).some(e => e.type === 'turn.started' && e.data.text === 'next message'));
+    await wait(() => h.store.listEvents(h.root.id, 0, -1).some(e => e.type === 'turn.started' && (e.data.displayText ?? e.data.text) === 'next message'));
     await wait(() => h.manager.threadView(h.root.id).status !== 'running');
     const queue = h.manager.threadView(h.root.id).queued;
     assert.equal(queue.length, 1);
@@ -515,6 +518,7 @@ test('failed collaboration does not block queued work or new messages while idle
 });
 
 test('withdrawing an idle failed item restores mentions and the remaining queued message starts', async () => {
+  // Withdrawal still releases the next visible request after an interrupted turn.
   const h = await setup();
   let unsubscribe = () => {};
   try {
@@ -535,7 +539,7 @@ test('withdrawing an idle failed item restores mentions and the remaining queued
       taken = h.manager.removeQueued(h.root.id, queued.id);
     });
     await h.manager.cancelTurn(h.root.id, { keepQueue: true });
-    await wait(() => h.store.listEvents(h.root.id, 0, -1).some(e => e.type === 'turn.started' && e.data.text === 'after withdrawal'));
+    await wait(() => h.store.listEvents(h.root.id, 0, -1).some(e => e.type === 'turn.started' && (e.data.displayText ?? e.data.text) === 'after withdrawal'));
     assert.deepEqual(taken, { text: 'review this', images: [], mentions });
     await wait(() => h.manager.threadView(h.root.id).status !== 'running');
     assert.equal(h.manager.threadView(h.root.id).queued.length, 0);
@@ -820,6 +824,77 @@ test('messages for a machine that is away wait for it, and the user can @ an ins
   } finally { await h.close(); await far.close(); }
 });
 
+test('a mid-flight letter waits in the mailbox, and one wake letter carries every piled-up letter in a single turn', async () => {
+  const h = await setup();
+  try {
+    await h.team.enable(h.root.id);
+    const worker = (await h.team.command(h.root.id, spawn('worker', 'claude', 'CALLI_PROGRESS_WORK')) as { to: string }).to;
+    const leadTurns = () => h.store.listEvents(h.root.id, 0, -1).filter(e => e.type === 'turn.started').length;
+    const letters = () => h.team.view(h.root.id)!.messages.filter(d => d.to === h.root.id && d.kind === 'result');
+    // Each mid-flight return lands in the mailbox and wakes nobody.
+    await wait(() => letters().length >= 1 && letters()[0].wake === false);
+    await h.team.command(h.root.id, { op: 'send', target: 'worker', text: 'CALLI_PROGRESS_WORK', requestId: 'w2' });
+    await wait(() => letters().length >= 2 && letters()[1].wake === false && h.manager.threadView(worker).status === 'idle');
+    const before = leadTurns();
+    await new Promise(r => setTimeout(r, 400));
+    assert.equal(leadTurns(), before, 'mid-flight letters never wake the lead');
+    assert.equal(letters().every(d => d.state === 'queued'), true);
+    // A letter that needs the lead wakes it once, with the piled-up notices folded into the same turn.
+    await h.team.command(h.root.id, { op: 'send', target: 'worker', text: 'CALLI_PROGRESS_DONE', requestId: 'w3' });
+    await wait(() => leadTurns() > before);
+    assert.equal(leadTurns(), before + 1, 'one turn for the whole mailbox, not one per letter');
+    const batch = h.store.listEvents(h.root.id, 0, -1).filter(e => e.type === 'turn.started').at(-1)!;
+    // The batch prompt is the letters themselves, in the same shape one letter at a time had.
+    const body = String(batch.data.text);
+    assert.match(body, /^\[协作消息/);
+    assert.equal((body.match(/\[协作消息/g) ?? []).length, 3, 'all three letters ride the one turn');
+    assert.match(body, /\[进度\] 进行中/);
+    assert.match(body, /\[进度\] 待验收/);
+    assert.equal((batch.data.coordination as { from: string }).from, 'worker');
+    // Every claimed letter closes with the one answer it rode in on.
+    await wait(() => letters().every(d => d.state === 'returned') && h.manager.threadView(h.root.id).status === 'idle');
+  } finally { await h.close(); }
+});
+
+test('member instructions teach the mailbox wake rule for the progress line; the lead gets none of it', async () => {
+  const h = await setup();
+  try {
+    await h.team.enable(h.root.id);
+    const worker = (await h.team.command(h.root.id, spawn('worker')) as { to: string }).to;
+    const member = h.team.instructions(worker, 'hello');
+    assert.match(member, /交回末尾的 \[进度\] 行决定要不要叫醒主控/);
+    assert.match(member, /纯确认、收尾、没有新东西的回复写 进行中/);
+    const lead = h.team.instructions(h.root.id, 'hello');
+    assert.match(lead, /信件可能多封并成一轮/);
+    assert.doesNotMatch(lead, /交回末尾的 \[进度\] 行/);
+  } finally { await h.close(); }
+});
+
+test('a queued notice rides the person’s own turn as read-only context, once', async () => {  const h = await setup();
+  try {
+    await h.team.enable(h.root.id);
+    const worker = (await h.team.command(h.root.id, spawn('worker', 'claude', 'CALLI_PROGRESS_WORK')) as { to: string }).to;
+    const leadTurns = () => h.store.listEvents(h.root.id, 0, -1).filter(e => e.type === 'turn.started').length;
+    const letters = () => h.team.view(h.root.id)!.messages.filter(d => d.to === h.root.id && d.kind === 'result');
+    await wait(() => letters().length >= 1 && letters()[0].wake === false);
+    // The person speaks: the letter is context on that turn, not a turn of its own.
+    const before = leadTurns();
+    await h.manager.startTurn(h.root.id, { text: 'how is it going' });
+    await wait(() => h.manager.threadView(h.root.id).status === 'idle');
+    assert.equal(leadTurns(), before + 1);
+    const turn = h.store.listEvents(h.root.id, 0, -1).filter(e => e.type === 'turn.started').at(-1)!;
+    assert.match(String(turn.data.text), /成员交回的进行中通报/);
+    assert.match(String(turn.data.text), /\[进度\] 进行中/);
+    await wait(() => letters()[0].state === 'returned' && letters()[0].noticed === true);
+    // Told once, it does not repeat on the next turn.
+    await h.manager.startTurn(h.root.id, { text: 'and now' });
+    await wait(() => h.manager.threadView(h.root.id).status === 'idle');
+    const later = h.store.listEvents(h.root.id, 0, -1).filter(e => e.type === 'turn.started').at(-1)!;
+    assert.doesNotMatch(String(later.data.text), /进行中通报/);
+    assert.equal(h.manager.threadView(worker).status, 'idle');
+  } finally { await h.close(); }
+});
+
 test('the person talking to a member directly is answered there and told to the lead once, without waking it', async () => {
   const h = await setup();
   try {
@@ -884,5 +959,17 @@ test('a message the person queues behind a member\'s task is still theirs when i
     await h.api(`/api/threads/${h.root.id}/turns`, { text: 'lead turn' });
     await wait(() => h.manager.threadView(h.root.id).status === 'idle');
     assert.equal(h.store.listEvents(h.root.id, 0, -1).filter(e => e.type === 'turn.started').at(-1)!.data.fromUser, undefined);
+  } finally { await h.close(); }
+});
+
+test('a key whose seat moved with a handover says where the seat went', async () => {
+  const h = await setup();
+  try {
+    await h.team.enable(h.root.id);
+    const key = h.team.environment(h.root.id)!.CALLI_TEAM_KEY;
+    assert.equal(h.team.caller(key), h.root.id);
+    (h.team as any).forgetSeat(h.root.id, h.root.id.replace(/^./, 'f'));
+    assert.throws(() => h.team.caller(key), (error: any) => error.status === 409 && /协作已随交接转到/.test(error.message));
+    assert.throws(() => h.team.caller('wrong'), (error: any) => error.status === 401 && /接手的那一段/.test(error.message));
   } finally { await h.close(); }
 });

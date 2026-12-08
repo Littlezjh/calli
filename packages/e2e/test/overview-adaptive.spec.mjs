@@ -59,8 +59,13 @@ test('adaptive overview waits at its trigger, fits without scrolling and preserv
           };
           sample();
         });
-        if (mobile) await page.locator('.topbar-overview').click();
-        await page.waitForFunction(() => document.querySelector('.topbar-overview')?.getAttribute('aria-busy') === 'true');
+        const openOv = async () => {
+          if (mobile) { await page.locator('.topbar-overview').click(); return; }
+          await page.locator('.right-rail-overview').click();
+        };
+        const ovSelector = mobile ? '.topbar-overview' : '.right-rail-overview';
+        await openOv();
+        await page.waitForFunction((sel) => document.querySelector(sel)?.getAttribute('aria-busy') === 'true', ovSelector);
         assert.equal(await page.locator('.overview-panel:visible').count(), 0, 'cold load stays at the existing button');
         await answer();
         const panel = page.locator('.overview-panel');
@@ -76,9 +81,9 @@ test('adaptive overview waits at its trigger, fits without scrolling and preserv
         assert.equal(pictures.length, mobile ? 1 : 3, 'only previewed images are read');
         if (shots) await page.screenshot({ path: `${shots}/overview-${width}-${theme}.png` });
         // Reopening uses cached output immediately, without showing the cold loading state.
-        if (mobile) await page.keyboard.press('Escape'); else await page.locator('.topbar-overview').click();
+        if (mobile) await page.keyboard.press('Escape'); else await panel.locator('.overview-close').click();
         await panel.waitFor({ state: 'detached' });
-        await page.locator('.topbar-overview').click();
+        await openOv();
         await panel.locator('.thread-overview[data-ready="true"]').waitFor();
         await page.waitForTimeout(180);
         sameFrame(before, await geometry(page));
@@ -108,7 +113,7 @@ test('adaptive overview waits at its trigger, fits without scrolling and preserv
         if (shots && width !== 320) await page.screenshot({ path: `${shots}/overview-files-${width}-${theme}.png` });
         await detail.locator('.overview-row').hover();
         await detail.locator('.overview-preview').click();
-        await page.locator('.preview-scrim').waitFor();
+        await page.locator('.preview-scrim, .dock-panel .preview').waitFor();
         await page.locator('.preview-bar').getByRole('button', { name: '关闭预览' }).click();
         assert.equal(await detail.locator('input').inputValue(), 'report-7');
         if (mobile) await detail.locator('.overview-details-head button').click();
@@ -211,7 +216,11 @@ test('five categories retain important summaries and extremely short windows can
         await page.goto(daemon.base);
         if (mobile) await page.locator('.menu-btn').click();
         await page.locator('.thread-row', { hasText: '上线前收尾' }).click();
-        if (mobile) await page.locator('.topbar-overview').click();
+        if (mobile) {
+          await page.locator('.topbar-overview').click();
+        } else {
+          await page.locator('.right-rail-overview').click();
+        }
         const panel = page.locator('.overview-panel');
         await panel.locator('.thread-overview[data-ready="true"]').waitFor();
         await page.waitForTimeout(200);

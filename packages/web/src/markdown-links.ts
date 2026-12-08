@@ -134,7 +134,11 @@ function linkMentions(value: string, index: ThreadLinkIndex): PhrasingContent[] 
     const id = match[0].toLowerCase();
     if (index.ids.has(id)) found.push({ at: match.index!, end: match.index! + match[0].length, node: threadLink(index, id, match[0]) });
   }
-  if (!found.length) return null;
+  return found.length ? cutAt(value, found) : null;
+}
+
+/** One text node cut at the places found in it, each place's own node between the cuts. */
+function cutAt(value: string, found: Array<{ at: number; end: number; node: PhrasingContent }>): PhrasingContent[] | null {
   found.sort((a, b) => a.at - b.at);
   const out: PhrasingContent[] = [];
   let at = 0;
@@ -149,31 +153,66 @@ function linkMentions(value: string, index: ThreadLinkIndex): PhrasingContent[] 
 }
 
 /**
- * Turns plain mentions of other threads into jump links: a corner-bracketed title with an id
- * prefix where both name the same thread, and a whole id the daemon is known to have. A link's
- * own label is left alone, so a web address that happens to contain an id is not rewired.
+ * Rewrites the plain text of an answer wherever `replace` finds something in it. The words of a
+ * link are left alone, since they already go somewhere, and code is not prose: neither is looked at.
  */
-export function threadMentions(index: ThreadLinkIndex) {
+function textLinks(replace: (value: string) => PhrasingContent[] | null) {
+  const descend = (node: Content | Root) => {
+    const children = 'children' in node ? (node.children as Content[]) : undefined;
+    if (!children) return;
+    for (const child of children) {
+      if (child.type === 'link' || child.type === 'linkReference') continue;
+      descend(child);
+    }
+    const next: Content[] = [];
+    let changed = false;
+    for (const child of children) {
+      if (child.type === 'text') {
+        const replaced = replace(child.value);
+        if (replaced) { next.push(...(replaced as Content[])); changed = true; continue; }
+      }
+      next.push(child);
+    }
+    if (changed) (node as { children: Content[] }).children = next;
+  };
   return () => (tree: Root) => {
-    descend(tree, index);
+    descend(tree);
   };
 }
 
-function descend(node: Content | Root, index: ThreadLinkIndex) {
-  const children = 'children' in node ? (node.children as Content[]) : undefined;
-  if (!children) return;
-  for (const child of children) {
-    if (child.type === 'link') continue; // its label already goes somewhere
-    descend(child, index);
+/**
+ * Turns plain mentions of other threads into jump links: a corner-bracketed title with an id
+ * prefix where both name the same thread, and a whole id the daemon is known to have.
+ */
+export function threadMentions(index: ThreadLinkIndex) {
+  return textLinks((value) => linkMentions(value, index));
+}
+
+/**
+ * An absolute path to a file, written straight into a sentence as agents cite what they read or
+ * changed: its folders from the root, then a name with its extension, then the place in it when
+ * one is written (`:12`, `:12:5`, `#L12-L20`). The slash has to start a word, so it cannot be
+ * the rest of an address (`scheme://host/a/b.md`), of a relative path or of a word. A folder, a
+ * route such as `/api/threads` and a name without an extension are left as they are written.
+ */
+const SEGMENT = String.raw`[\w.\-+@]+`;
+const BARE_PATH = new RegExp(
+  String.raw`(^|[^\w./@+\-~:\\])(/` + SEGMENT + String.raw`(?:/` + SEGMENT + String.raw`)+\.[A-Za-z0-9]{1,12}(?::\d+(?::\d+)?|#L\d+(?:-L?\d+)?)?)(?![\w\/-]|\.\w)`,
+  'g',
+);
+
+/** Splits one text node into text and file links for every bare path it carries. */
+function linkPaths(value: string): PhrasingContent[] | null {
+  const found: Array<{ at: number; end: number; node: PhrasingContent }> = [];
+  for (const match of value.matchAll(BARE_PATH)) {
+    const path = match[2]!;
+    const at = match.index! + match[1]!.length;
+    found.push({ at, end: at + path.length, node: { type: 'link', url: path, children: [{ type: 'text', value: path }] } });
   }
-  const next: Content[] = [];
-  let changed = false;
-  for (const child of children) {
-    if (child.type === 'text') {
-      const replaced = linkMentions(child.value, index);
-      if (replaced) { next.push(...(replaced as Content[])); changed = true; continue; }
-    }
-    next.push(child);
-  }
-  if (changed) (node as { children: Content[] }).children = next;
+  return found.length ? cutAt(value, found) : null;
+}
+
+/** Turns the paths an answer writes out into links, which open the file where they point. */
+export function pathLinks() {
+  return textLinks(linkPaths);
 }
